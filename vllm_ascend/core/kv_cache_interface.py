@@ -194,6 +194,11 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     sfa_dcp_replicated_indexer_size: int = 1
 
     @property
+    def state_content_size_bytes(self) -> int:
+        # Keep upstream state geometry consistent with scales and DCP replicas.
+        return self.real_page_size_bytes // (self.block_size * self.num_kv_heads)
+
+    @property
     def page_size_bytes(self) -> int:
         return self.real_page_size_bytes
 

@@ -246,23 +246,29 @@ def build_layerwise_reuse_layout(
             extra_main_specs=extra_specs,
         )
 
-    signature_buckets: list[tuple[KVCacheSpec, list[int]]] = []
+    signature_buckets: list[tuple[KVCacheSpec, KVCacheSpec | None, list[int]]] = []
     for physical_layer in physical_layers:
         if physical_layer in independent_layer_set:
             continue
-        # TODO(lf): Plan shared buffers independently for every cache spec.
-        # Slots are grouped by main spec. Indexer specs are validated separately.
+        # Indexer-free layers can reuse a slot, but two different indexer
+        # formats (e.g. BF16 and C8) must never share its physical buffers.
         signature = layer_cache_specs[physical_layer].main.spec
-        for bucket_signature, bucket_layers in signature_buckets:
-            if signature == bucket_signature:
+        indexer = layer_cache_specs[physical_layer].indexer
+        indexer_signature = indexer.spec if indexer is not None else None
+        for bucket_index, (bucket_signature, bucket_indexer, bucket_layers) in enumerate(signature_buckets):
+            if signature == bucket_signature and (
+                indexer_signature is None or bucket_indexer is None or indexer_signature == bucket_indexer
+            ):
                 bucket_layers.append(physical_layer)
+                if bucket_indexer is None:
+                    signature_buckets[bucket_index] = (bucket_signature, indexer_signature, bucket_layers)
                 break
         else:
-            signature_buckets.append((signature, [physical_layer]))
+            signature_buckets.append((signature, indexer_signature, [physical_layer]))
 
     buffer_slots: list[tuple[int, ...]] = [(layer,) for layer in independent_layers]
     prefetch_layer_map: dict[int, int] = {}
-    for _, bucket_layers in signature_buckets:
+    for _, _, bucket_layers in signature_buckets:
         num_shared_buffers = min(base_layout.num_shared_buffers, len(bucket_layers))
         for buffer_index in range(num_shared_buffers):
             layers_sharing_buffer = tuple(bucket_layers[buffer_index::num_shared_buffers])
@@ -304,7 +310,7 @@ def apply_layerwise_kv_cache_plan(
         return
 
     old_tensors = kv_cache_config.kv_cache_tensors
-    if len(old_tensors) <= 1:
+    if not old_tensors:
         return
 
     base_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
@@ -317,13 +323,36 @@ def apply_layerwise_kv_cache_plan(
     actual_layers = len(reuse_layout.layer_cache_specs)
     if not reuse_layout.has_layer_reuse:
         return
-    if any(
-        len(get_kv_cache_tensor_layers(tensor)) != 1 or tensor.offset != 0 or tensor.block_stride != 0
-        for tensor in old_tensors
-    ):
-        raise NotImplementedError(
-            "Layerwise KV cache reuse does not support pre-shared or packed KV cache tensor descriptors."
-        )
+    # Main describes regions in one backing allocation, not private tensors.
+    # No cache data exists yet: normalize layer-/block-outer geometry before
+    # allocating private contiguous reusable slots.
+    layer_sizes: dict[str, int] = {}
+    for tensor in old_tensors:
+        names = get_kv_cache_tensor_layers(tensor)
+        legacy = tensor.offset == tensor.layer_stride == tensor.block_stride == 0
+        if legacy and len(names) != 1:
+            raise NotImplementedError("Layerwise KV cache reuse does not support pre-shared or packed descriptors.")
+        for index, name in enumerate(names):
+            if name not in layer_specs or name in layer_sizes:
+                raise ValueError(f"Unknown or duplicate layerwise KV cache layer: {name}")
+            size = tensor.size
+            if not legacy:
+                page_size = layer_specs[name].page_size_bytes
+                if tensor.block_stride < page_size:
+                    raise NotImplementedError("Layerwise KV cache reuse does not support pre-shared or packed blocks.")
+                size = kv_cache_config.num_blocks * page_size
+                start = tensor.offset + index * tensor.layer_stride
+                span = (kv_cache_config.num_blocks - 1) * tensor.block_stride + page_size
+                layer_outer = tensor.layer_stride >= span
+                block_outer = (
+                    tensor.layer_stride >= page_size
+                    and tensor.block_stride >= (len(names) - 1) * tensor.layer_stride + page_size
+                )
+                if (len(names) > 1 and not (layer_outer or block_outer)) or start < 0 or start + span > tensor.size:
+                    raise ValueError(f"Invalid layerwise KV cache region for {name}")
+            layer_sizes[name] = size
+    if set(layer_sizes) != set(layer_specs):
+        raise ValueError("Layerwise KV cache descriptors must cover every cache layer.")
 
     if actual_layers < base_layers:
         logger.warning(
@@ -339,12 +368,9 @@ def apply_layerwise_kv_cache_plan(
             actual_layers - base_layers,
         )
 
-    tensors_by_name = {get_kv_cache_tensor_layers(tensor)[0]: tensor for tensor in old_tensors}
-
     def _merge_specs(named_specs: list[NamedKVCacheSpec]) -> None:
         shared_by = [named_spec.layer_name for named_spec in named_specs]
-        cache_tensors = [tensors_by_name[layer_name] for layer_name in shared_by]
-        tensor_sizes = {tensor.size for tensor in cache_tensors}
+        tensor_sizes = {layer_sizes[layer_name] for layer_name in shared_by}
         if len(tensor_sizes) != 1:
             raise ValueError("Layers sharing layerwise KV buffers must have equal tensor sizes for every cache spec.")
         reference_spec = layer_specs[shared_by[0]]
@@ -355,10 +381,9 @@ def apply_layerwise_kv_cache_plan(
         new_tensors.append(
             KVCacheTensor(
                 layers=shared_by,
-                size=cache_tensors[0].size,
-                layer_stride=cache_tensors[0].layer_stride,
-                block_stride=cache_tensors[0].block_stride,
-                offset=cache_tensors[0].offset,
+                size=layer_sizes[shared_by[0]],
+                layer_stride=0,
+                block_stride=0,
             )
         )
 

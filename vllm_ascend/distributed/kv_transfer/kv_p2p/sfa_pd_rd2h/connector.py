@@ -130,6 +130,11 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
+        if self.is_producer and hasattr(scheduler_output, "has_sync_kv_loads"):
+            # Producer start_load_kv prepares per-step layer dispatch state and
+            # TP-specific destination ports. Layer-wise sends during forward
+            # require this setup before forward, even though P loads no KV.
+            scheduler_output.has_sync_kv_loads = True
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:

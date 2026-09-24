@@ -854,6 +854,10 @@ class KVPoolWorker:
         gbl = self.group_block_len.get(group_id) or []
         if not gbl:
             return self.page_size_bytes
+        # A non-PP group can contain mixed BF16/C8 indexers. Dividing its
+        # total by the layer count truncates bytes needed by the final layer.
+        if getattr(self, "pp_size", 1) == 1:
+            return sum(gbl)
         # Backward compatibility: when total_layers is not set (unit tests,
         # partial init), fall back to the LOCAL sum (pre-PP behavior).
         total_layers = getattr(self, "total_layers", None)
@@ -2241,30 +2245,35 @@ class KVPoolWorker:
                         task.cached_process_tokens = cached
 
     def _build_shared_load_data(self) -> None:
-        """Build shared block data once and attach to all layer load tasks.
-
-        In multi-group mode, shared data is built per-group because each
-        group has different block_ranges (different effective_block_size).
-        """
+        """Share block data only when a group's layer load ranges agree."""
         if not isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
             return
         for group_id in range(self.num_kv_cache_groups):
-            first_task = None
-            for layer_id in range(self.num_layers):
-                for task in self.layer_load_tasks[layer_id]:
-                    if task.group_id == group_id:
-                        first_task = task
-                        break
-                if first_task:
-                    break
-            if first_task is None:
+            tasks = [
+                task
+                for layer_id in range(self.num_layers)
+                for task in self.layer_load_tasks[layer_id]
+                if task.group_id == group_id
+            ]
+            if not tasks:
+                continue
+            first_task = tasks[0]
+            ranges = [
+                (id(r.request), r.start_block, r.end_block, r.partial_block_index) for r in first_task.block_ranges
+            ]
+            # Independent layers retain local prefix KV; reused layers must
+            # restore it. Different ranges need the existing per-task builder.
+            if any(
+                task.use_key_major_ranges != first_task.use_key_major_ranges
+                or [(id(r.request), r.start_block, r.end_block, r.partial_block_index) for r in task.block_ranges]
+                != ranges
+                for task in tasks[1:]
+            ):
                 continue
             shared = self.kv_recv_thread.build_shared_data(first_task)
             if shared is not None:
-                for layer_id in range(self.num_layers):
-                    for task in self.layer_load_tasks[layer_id]:
-                        if task.group_id == group_id:
-                            task.shared_block_data = shared
+                for task in tasks:
+                    task.shared_block_data = shared
 
     def _compute_reachable_store_masks(
         self,

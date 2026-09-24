@@ -4801,6 +4801,8 @@ class NPUModelRunner(GPUModelRunner):
 
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             shared_layers = get_kv_cache_tensor_layers(kv_cache_tensor)
+            # Zero-stride private slots alias; upstream packed regions do not.
+            reuse_slot = kv_cache_tensor.layer_stride == kv_cache_tensor.block_stride == kv_cache_tensor.offset == 0
             use_mamba = False
             use_compressed_cache = False
             for layer_name in shared_layers:
@@ -4875,8 +4877,10 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         scale_tensor_size = None
-                    # main: every layer owns its own region.
                     for layer_name_inner in shared_layers:
+                        if reuse_slot and layer_name_inner != shared_layers[0]:
+                            kv_cache_raw_tensors[layer_name_inner] = kv_cache_raw_tensors[shared_layers[0]]
+                            continue
                         if scale_tensor_size is not None:
                             kv_cache_raw_tensors[layer_name_inner] = self._allocate_sparse_c8_indexer_tensors(
                                 dsa_k_tensor_size=k_tensor_size,
@@ -4943,10 +4947,11 @@ class NPUModelRunner(GPUModelRunner):
                                     )
                                 )
                         continue
-                    # main: every layer owns its own region; give each layer a
-                    # private (k, v) so block indices don't collide across layers.
                     for layer_name_inner in shared_layers:
                         if "attn" in layer_name_inner and "linear_attn" not in layer_name_inner:
+                            if reuse_slot and layer_name_inner != shared_layers[0]:
+                                kv_cache_raw_tensors[layer_name_inner] = kv_cache_raw_tensors[shared_layers[0]]
+                                continue
                             k_tensor = self._allocate_int8_cache_tensor(
                                 k_tensor_size,
                                 alignment,
