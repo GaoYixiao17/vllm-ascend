@@ -41,6 +41,8 @@
 #include "attention/lightning_indexer/lightning_indexer_torch_adpt.h"
 #include "moe/moe_gating_top_k/moe_gating_top_k_torch_adpt.h"
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
+#include "attention/dsa_lookup/dsa_lookup_torch_adpt.h"
+#include "attention/dsa_maintain/dsa_maintain_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
@@ -3171,6 +3173,48 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_sparse_flash_attention);
+
+    ops.def(
+        "dsa_lookup(Tensor(a!) token_position_to_resident_slot,"
+        "           Tensor(b!) resident_slot_to_token_position,"
+        "           Tensor(c!) free_resident_slots, Tensor(d!) free_list_state,"
+        "           Tensor request_pool_indices, Tensor topk_token_positions,"
+        "           Tensor request_modes, Tensor sequence_tail_block_starts,"
+        "           Tensor resident_tail_block_starts, int num_requests, int mtp)"
+        " -> (Tensor resident_slots, Tensor miss_mask, Tensor attention_slots)"
+    );
+    ops.impl("dsa_lookup", torch::kPrivateUse1, &vllm_ascend::dsa_lookup);
+
+    ops.def(
+        "dsa_lookup_functional(Tensor token_position_to_resident_slot,"
+        "                      Tensor resident_slot_to_token_position,"
+        "                      Tensor free_resident_slots, Tensor free_list_state,"
+        "                      Tensor request_pool_indices, Tensor topk_token_positions,"
+        "                      Tensor request_modes, Tensor sequence_tail_block_starts,"
+        "                      Tensor resident_tail_block_starts, int num_requests, int mtp)"
+        " -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
+    );
+    ops.impl("dsa_lookup_functional", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_functional);
+
+    ops.def(
+        "dsa_maintain(Tensor(a!) token_position_to_resident_slot,"
+        "             Tensor(b!) resident_slot_to_token_position,"
+        "             Tensor(c!) free_resident_slots, Tensor(d!) free_list_state,"
+        "             Tensor request_pool_indices, Tensor resident_slots,"
+        "             Tensor request_modes, int num_requests, int eviction_seed, int mtp)"
+        " -> (Tensor(a!), Tensor(b!), Tensor(c!), Tensor(d!))"
+    );
+    ops.impl("dsa_maintain", torch::kPrivateUse1, &vllm_ascend::dsa_maintain);
+
+    ops.def(
+        "dsa_maintain_functional(Tensor token_position_to_resident_slot,"
+        "                        Tensor resident_slot_to_token_position,"
+        "                        Tensor free_resident_slots, Tensor free_list_state,"
+        "                        Tensor request_pool_indices, Tensor resident_slots,"
+        "                        Tensor request_modes, int num_requests, int eviction_seed, int mtp)"
+        " -> (Tensor, Tensor, Tensor, Tensor)"
+    );
+    ops.impl("dsa_maintain_functional", torch::kPrivateUse1, &vllm_ascend::dsa_maintain_functional);
 
     ops.def(
         "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "

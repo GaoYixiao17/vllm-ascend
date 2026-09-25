@@ -530,6 +530,106 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup_meta(
+    at::Tensor& token_position_to_resident_slot,
+    at::Tensor& resident_slot_to_token_position,
+    at::Tensor& free_resident_slots,
+    at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& topk_token_positions,
+    const at::Tensor& request_modes,
+    const at::Tensor& sequence_tail_block_starts,
+    const at::Tensor& resident_tail_block_starts,
+    int64_t num_requests,
+    int64_t mtp)
+{
+    (void)token_position_to_resident_slot;
+    (void)resident_slot_to_token_position;
+    (void)free_resident_slots;
+    (void)free_list_state;
+    (void)request_pool_indices;
+    (void)request_modes;
+    (void)sequence_tail_block_starts;
+    (void)resident_tail_block_starts;
+    (void)num_requests;
+    (void)mtp;
+    return {at::empty_like(topk_token_positions), at::empty_like(topk_token_positions),
+            at::empty_like(topk_token_positions)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+           at::Tensor, at::Tensor, at::Tensor>
+dsa_lookup_functional_meta(
+    const at::Tensor& token_position_to_resident_slot,
+    const at::Tensor& resident_slot_to_token_position,
+    const at::Tensor& free_resident_slots,
+    const at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& topk_token_positions,
+    const at::Tensor& request_modes,
+    const at::Tensor& sequence_tail_block_starts,
+    const at::Tensor& resident_tail_block_starts,
+    int64_t num_requests,
+    int64_t mtp)
+{
+    (void)request_pool_indices;
+    (void)request_modes;
+    (void)sequence_tail_block_starts;
+    (void)resident_tail_block_starts;
+    (void)num_requests;
+    (void)mtp;
+    return {at::empty_like(token_position_to_resident_slot),
+            at::empty_like(resident_slot_to_token_position),
+            at::empty_like(free_resident_slots), at::empty_like(free_list_state),
+            at::empty_like(topk_token_positions), at::empty_like(topk_token_positions),
+            at::empty_like(topk_token_positions)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_meta(
+    at::Tensor& token_position_to_resident_slot,
+    at::Tensor& resident_slot_to_token_position,
+    at::Tensor& free_resident_slots,
+    at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& resident_slots,
+    const at::Tensor& request_modes,
+    int64_t num_requests,
+    int64_t eviction_seed,
+    int64_t mtp)
+{
+    (void)request_pool_indices;
+    (void)resident_slots;
+    (void)request_modes;
+    (void)num_requests;
+    (void)eviction_seed;
+    (void)mtp;
+    return {token_position_to_resident_slot, resident_slot_to_token_position,
+            free_resident_slots, free_list_state};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_functional_meta(
+    const at::Tensor& token_position_to_resident_slot,
+    const at::Tensor& resident_slot_to_token_position,
+    const at::Tensor& free_resident_slots,
+    const at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& resident_slots,
+    const at::Tensor& request_modes,
+    int64_t num_requests,
+    int64_t eviction_seed,
+    int64_t mtp)
+{
+    (void)request_pool_indices;
+    (void)resident_slots;
+    (void)request_modes;
+    (void)num_requests;
+    (void)eviction_seed;
+    (void)mtp;
+    return {at::empty_like(token_position_to_resident_slot),
+            at::empty_like(resident_slot_to_token_position),
+            at::empty_like(free_resident_slots), at::empty_like(free_list_state)};
+}
+
 std::tuple<at::Tensor,at::Tensor, at::Tensor> moe_gating_top_k_meta(
     const at::Tensor& x,
     int64_t k,
@@ -2195,6 +2295,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_lightning_indexer", &vllm_ascend::meta::npu_lightning_indexer_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
+    ops.impl("dsa_lookup", &vllm_ascend::meta::dsa_lookup_meta);
+    ops.impl("dsa_lookup_functional", &vllm_ascend::meta::dsa_lookup_functional_meta);
+    ops.impl("dsa_maintain", &vllm_ascend::meta::dsa_maintain_meta);
+    ops.impl("dsa_maintain_functional", &vllm_ascend::meta::dsa_maintain_functional_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_sparse_attention_score", &vllm_ascend::meta::npu_sparse_attention_score_meta);

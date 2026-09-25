@@ -1,0 +1,25 @@
+{
+    "DsaMaintain": {
+        "input0": {"format": "ND", "name": "token_position_to_resident_slot", "type": "DT_INT32"},
+        "input1": {"format": "ND", "name": "resident_slot_to_token_position", "type": "DT_INT32"},
+        "input2": {"format": "ND", "name": "free_resident_slots", "type": "DT_INT32"},
+        "input3": {"format": "ND", "name": "free_list_state", "type": "DT_INT32"},
+        "input4": {"format": "ND", "name": "request_pool_indices", "type": "DT_INT32"},
+        "input5": {"format": "ND", "name": "resident_slots", "type": "DT_INT32"},
+        "input6": {"format": "ND", "name": "request_modes", "type": "DT_INT32"},
+        "opInfo": {
+            "computeCost": "100",
+            "engine": "DNN_VM_AICPU",
+            "flagAsync": "False",
+            "flagPartial": "False",
+            "functionName": "RunCpuKernel",
+            "kernelSo": "libtransformer_aicpu_kernels.so",
+            "opKernelLib": "CUSTAICPUKernel",
+            "userDefined": "True"
+        },
+        "output0": {"format": "ND", "name": "token_position_to_resident_slot_out", "type": "DT_INT32"},
+        "output1": {"format": "ND", "name": "resident_slot_to_token_position_out", "type": "DT_INT32"},
+        "output2": {"format": "ND", "name": "free_resident_slots_out", "type": "DT_INT32"},
+        "output3": {"format": "ND", "name": "free_list_state_out", "type": "DT_INT32"}
+    }
+}

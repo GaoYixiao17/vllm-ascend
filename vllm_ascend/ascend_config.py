@@ -27,6 +27,8 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
@@ -1471,6 +1473,7 @@ class SparseKVOffloadConfig:
     """
 
     enabled: bool = False
+    lookup_backend: Literal["cpu", "npu"] = "cpu"
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
@@ -1498,6 +1501,16 @@ class SparseKVOffloadConfig:
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
+
+        if self.lookup_backend == "npu":
+            if get_ascend_device_type() != AscendDeviceType.A3:
+                raise ValueError("sparse_kv_offload_config.lookup_backend='npu' is supported on A3 only")
+            speculative_config = vllm_config.speculative_config
+            mtp = 0 if speculative_config is None else speculative_config.num_speculative_tokens
+            if not 0 <= mtp <= 3:
+                raise ValueError(
+                    f"sparse_kv_offload_config.lookup_backend='npu' supports MTP values 0 through 3, got {mtp}"
+                )
 
         if hasattr(vllm_config.model_config.hf_text_config, "compress_ratios"):
             raise ValueError("Sparse KV offload don't support compress now.")
