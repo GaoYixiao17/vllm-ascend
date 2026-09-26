@@ -249,6 +249,32 @@ On 950PR&950DT Products nodes, add `"memfabric_transfer_protocol": "device_urma"
 | `topk_buffer_size` | Device hot-buffer size. It must be at least `index_topk` and divisible by `block_size`. Twice `index_topk` is a practical starting point. |
 | `dram_size_per_dp_GB` | Host memory reserved per DP rank. It must hold the full KV cache. TP ranks share this pool. |
 | `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
+| `lookup_backend` | `"cpu"` (default) or `"npu"`. The NPU backend is available on A3 and uses an external routing plan with fused sparse attention. |
+| `use_fused_overlap` | Enable fused KV gathering and sparse attention. Selecting `lookup_backend="npu"` enables it automatically; explicitly setting it to `false` with that backend is rejected. |
+| `async_maintain` | NPU backend only; defaults to `false`. Overlap metadata maintenance with fused attention, joining at the end of each IndexShare group before slots can be reused. |
+
+### A3 NPU Lookup Backend
+
+To select the NPU backend, add `"lookup_backend": "npu"` to
+`sparse_kv_offload_config`. It requires `index_topk=2048`,
+`max_model_len <= 131072`, and zero to three speculative tokens. Existing
+Decode-only deployment and Model Runner V1 requirements still apply.
+Context parallelism and pipeline parallelism are not supported.
+Rebuild the custom operators together with the Python implementation; startup
+rejects an older Maintain kernel that lacks metadata-only maintenance support.
+
+For this backend, the physical hot-cache size is fixed by the speculative width:
+`8192 + (num_speculative_tokens + 1) * 2048` slots per request and layer,
+plus block-aligned current-token and padding storage. It is not selected by
+`topk_buffer_size`; that field must still satisfy the configuration checks above.
+For three speculative tokens, the resident/free layout therefore uses 16384
+slots before tail storage. Include these per-layer buffers and the lookup state
+when planning device memory.
+
+IndexShare layers reuse a routing plan and lookup state within each group,
+while each layer retains its own KV payload. `async_maintain=true` allows
+metadata maintenance to overlap those layer reads. Keep the default synchronous
+mode as a baseline when measuring the effect on your workload.
 
 ## 4. Start the P/D Proxy
 

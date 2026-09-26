@@ -4137,8 +4137,10 @@ class NPUModelRunner(GPUModelRunner):
 
     def profile_run(self) -> None:
         self.eplb_warmup()
+        offload_profile_buffers = None
         if self.sparse_kv_offload_enabled:
-            allocate_kv_offload_topk_profile_buffers(
+            # Keep cache/state reservations alive alongside activation profiling.
+            offload_profile_buffers = allocate_kv_offload_topk_profile_buffers(
                 getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec(),
                 self.vllm_config,
                 self.sparse_kv_offload_config,
@@ -4152,6 +4154,7 @@ class NPUModelRunner(GPUModelRunner):
             with disable_compilation(self.get_model()):
                 self._dummy_run(mc2_tokens_capacity, with_prefill=True, is_profile=True)
         super().profile_run()
+        del offload_profile_buffers
 
     def eplb_warmup(self):
         if self.dynamic_eplb and not self.is_eplb_warmuped:

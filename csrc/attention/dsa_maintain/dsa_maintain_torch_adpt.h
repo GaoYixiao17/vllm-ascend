@@ -14,6 +14,12 @@
 
 namespace vllm_ascend {
 
+// request_modes: 2 preserves every current resident slot; 3 permits metadata
+// eviction from current slots only when a physical half cannot meet its 4K
+// resident budget otherwise. Mode 3 requires an immutable attention plan and
+// a stream join before any subsequent lookup, pool reset or payload reuse.
+// All active rows of a pool must use the same protection mode.
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 dsa_maintain(at::Tensor& token_position_to_resident_slot,
              at::Tensor& resident_slot_to_token_position,

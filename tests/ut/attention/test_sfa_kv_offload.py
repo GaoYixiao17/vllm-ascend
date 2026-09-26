@@ -110,6 +110,7 @@ def test_pd_decode_consumer_still_rejects_long_prefill_classification():
 
 def _make_fused_overlap_impl() -> AscendSFAKVOffloadImpl:
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    impl.lookup_backend = "cpu"
     impl.block_size = 4
     impl.local_num_heads = 2
     impl.lru_resident_capacity = 8

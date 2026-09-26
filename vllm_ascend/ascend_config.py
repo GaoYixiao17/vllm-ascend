@@ -1472,13 +1472,19 @@ class SparseKVOffloadConfig:
     Configuration for the Sparse KV cache offloading.
     """
 
+    _NPU_LOOKUP_TOPK: ClassVar[int] = 2048
+    _NPU_LOOKUP_INDEX_WIDTH: ClassVar[int] = 128 * 1024
+
     enabled: bool = False
+    # The NPU backend uses External Plan mode in fused sparse attention.
     lookup_backend: Literal["cpu", "npu"] = "cpu"
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
+    # Overlap metadata-only Maintain with fused KV reads; join at group end.
+    async_maintain: bool = False
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1486,6 +1492,8 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if self.async_maintain and self.lookup_backend != "npu":
+            raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='npu'")
         return self
 
     @classmethod
@@ -1495,6 +1503,13 @@ class SparseKVOffloadConfig:
                 f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
             )
         config = cls(**user_config)  # type: ignore[call-arg]
+        if config.enabled and config.lookup_backend == "npu":
+            if "use_fused_overlap" in user_config and not config.use_fused_overlap:
+                raise ValueError(
+                    "sparse_kv_offload_config.lookup_backend='npu' requires use_fused_overlap=true; "
+                    "omit use_fused_overlap to enable it automatically"
+                )
+            config.use_fused_overlap = True
         config._validate_preconditions(vllm_config)
         return config
 
@@ -1539,6 +1554,18 @@ class SparseKVOffloadConfig:
             raise ValueError("Sparse KV offload doesn't support model_runner_v2 now.")
 
         self.topk = vllm_config.model_config.hf_text_config.index_topk
+        if self.lookup_backend == "npu":
+            if self.topk != self._NPU_LOOKUP_TOPK:
+                raise ValueError(
+                    "sparse_kv_offload_config.lookup_backend='npu' requires "
+                    f"model index_topk={self._NPU_LOOKUP_TOPK}, got {self.topk}"
+                )
+            if vllm_config.model_config.max_model_len > self._NPU_LOOKUP_INDEX_WIDTH:
+                raise ValueError(
+                    "sparse_kv_offload_config.lookup_backend='npu' requires "
+                    f"max_model_len <= {self._NPU_LOOKUP_INDEX_WIDTH}, "
+                    f"got {vllm_config.model_config.max_model_len}"
+                )
         if self.topk_buffer_size < self.topk:
             raise ValueError(
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "

@@ -35,6 +35,15 @@ constexpr uint32_t INDEX_SIZE = 128U * 1024U;
 constexpr uint32_t RESIDENT_SLOT_HALF = 4U * 1024U;
 constexpr uint32_t QUERY_COUNT = 2U * 1024U;
 constexpr int32_t SPARSE_ROW_MODE = 2;
+// Mode 3 is only for immutable External Plan consumers. Metadata may be
+// evicted from a current slot, but its KV payload must not be overwritten
+// until all readers finish. Mode 2 retains the original hard protection.
+constexpr int32_t METADATA_ONLY_ROW_MODE = 3;
+
+bool IsSparseRow(int32_t mode)
+{
+    return mode == SPARSE_ROW_MODE || mode == METADATA_ONLY_ROW_MODE;
+}
 constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B cache line（16 int32）
 constexpr uint32_t CLOCK_CURSOR_BASE = 6U;      // CLOCK 游标：head[6+half]（maintain 专用，lookup 不写）
 constexpr uint32_t PROTECTED_WORD_BITS = 64U;
@@ -82,6 +91,7 @@ enum MaintainInvariantCode : uint32_t {
     DUPLICATE_FREE_SLOT = 1114U,
     INSUFFICIENT_EMPTY_SLOT = 1115U,
     RESIDENT_COUNT_MISMATCH = 1116U,
+    MIXED_PROTECTION_MODES = 1117U,
     NO_CPU_WORKER = 1201U,
     PARALLEL_FOR_FAILED = 1202U,
 };
@@ -125,6 +135,8 @@ const char* InvariantName(uint32_t invariant_code)
             return "INSUFFICIENT_EMPTY_SLOT";
         case RESIDENT_COUNT_MISMATCH:
             return "RESIDENT_COUNT_MISMATCH";
+        case MIXED_PROTECTION_MODES:
+            return "MIXED_PROTECTION_MODES";
         case NO_CPU_WORKER:
             return "NO_CPU_WORKER";
         case PARALLEL_FOR_FAILED:
@@ -278,6 +290,7 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
                         int32_t* free_list_state,
                         uint64_t* modified_index_lines,
                         const uint64_t* protected_slots,
+                        bool metadata_only,
                         uint32_t pool_entry,
                         uint32_t half,
                         uint32_t req_id,
@@ -304,12 +317,13 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
         static_cast<uint32_t>(free_list_state[CLOCK_CURSOR_BASE + half]) %
             slot_range_size;
     uint32_t evicted = 0U;
+    bool allow_current_eviction = false;
     while (evicted < eviction_count) {
         bool released = false;
         for (uint32_t scanned = 0; scanned < 2U * slot_range_size; ++scanned) {
             const int32_t slot_state = resident_slot_to_token_position[slot];
             if (slot_state != NOT_FOUND &&
-                !IsProtectedSlot(protected_slots, slot)) {
+                (!IsProtectedSlot(protected_slots, slot) || allow_current_eviction)) {
                 if (IsReferenced(slot_state)) {
                     resident_slot_to_token_position[slot] =
                         ClearReferenced(slot_state);
@@ -350,6 +364,13 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
             }
         }
         if (!released) {
+            if (metadata_only && !allow_current_eviction) {
+                // Preserve current hits whenever possible. A skewed MTP union
+                // can exceed one half's resident budget; only mode-3 slots
+                // may lose metadata in this fallback. Payloads stay in place.
+                allow_current_eviction = true;
+                continue;
+            }
             KERNEL_LOG_ERROR(
                 "DsaMaintain invariant failed: "
                 "invariant_code=%u invariant_name=%s "
@@ -418,7 +439,7 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                             uint32_t eviction_seed,
                             const MaintainGeometry& geo)
 {
-    if (request_modes[req_id] != SPARSE_ROW_MODE) {
+    if (!IsSparseRow(request_modes[req_id])) {
         return MAINTAIN_OK;
     }
     const int32_t pool_entry_value = request_pool_indices[req_id];
@@ -447,17 +468,19 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
     {
         uint64_t modified_index_lines[INDEX_CACHE_WORD_COUNT];
         std::vector<uint64_t> protected_slots(geo.protected_word_count);
+        bool has_metadata_only_rows = false;
         ClearModifiedIndexLines(modified_index_lines);
         ClearProtectedSlots(protected_slots.data(), geo.protected_word_count);
 
         // Phase 0 + 1：处理该 pool 的所有行（3 行共享），孤儿回收 + 保护
         for (uint32_t r = 0U; r < num_requests; ++r) {
-            if (request_modes[r] != SPARSE_ROW_MODE) {
+            if (!IsSparseRow(request_modes[r])) {
                 continue;
             }
             if (static_cast<uint32_t>(request_pool_indices[r]) != pool_entry) {
                 continue;
             }
+            has_metadata_only_rows |= request_modes[r] == METADATA_ONLY_ROW_MODE;
             const int32_t* row_query_slots = resident_slots + r * QUERY_COUNT;
             FlushDataCacheNoSync(row_query_slots, QUERY_COUNT * sizeof(int32_t));
             DataCacheSyncBarrier();
@@ -529,6 +552,7 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 req_free_head,
                 modified_index_lines,
                 protected_slots.data(),
+                has_metadata_only_rows,
                 pool_entry,
                 half,
                 req_id,
@@ -573,8 +597,9 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
                           uint32_t eviction_seed,
                           const MaintainGeometry& geo)
 {
+    std::vector<int32_t> pool_modes(pool_capacity, 0);
     for (uint32_t req_id = 0; req_id < num_requests; ++req_id) {
-        if (request_modes[req_id] != SPARSE_ROW_MODE) {
+        if (!IsSparseRow(request_modes[req_id])) {
             continue;
         }
         const int32_t pool_entry = request_pool_indices[req_id];
@@ -591,6 +616,14 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
                 pool_capacity);
             return INVALID_POOL_ENTRY;
         }
+        // A pool has one consumer contract. Mixing soft and hard protection
+        // would make duplicate-miss canonicalization depend on row ordering.
+        if (pool_modes[pool_entry] != 0 &&
+            pool_modes[pool_entry] != request_modes[req_id]) {
+            KERNEL_LOG_ERROR("DsaMaintain pool %d mixes protection modes", pool_entry);
+            return MIXED_PROTECTION_MODES;
+        }
+        pool_modes[pool_entry] = request_modes[req_id];
     }
 
     if (num_requests == 1U) {
@@ -624,14 +657,14 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
             for (int64_t req_id = start; req_id < end; ++req_id) {
                 const uint32_t request_id =
                     static_cast<uint32_t>(req_id);
-                if (request_modes[request_id] != SPARSE_ROW_MODE) {
+                if (!IsSparseRow(request_modes[request_id])) {
                     continue;
                 }
                 const int32_t pool_entry =
                     request_pool_indices[request_id];
                 bool is_first_owner = true;
                 for (uint32_t prior = 0; prior < request_id; ++prior) {
-                    if (request_modes[prior] == SPARSE_ROW_MODE &&
+                    if (IsSparseRow(request_modes[prior]) &&
                         request_pool_indices[prior] == pool_entry) {
                         is_first_owner = false;
                         break;

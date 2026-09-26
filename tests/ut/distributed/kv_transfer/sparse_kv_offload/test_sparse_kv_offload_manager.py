@@ -268,6 +268,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             speculative_config=None,
         )
         offload_config = SimpleNamespace(
+            lookup_backend="cpu",
             topk_buffer_size=1,
             topk=1,
             use_fused_overlap=False,

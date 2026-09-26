@@ -201,6 +201,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.block_size = self.vllm_config.cache_config.block_size
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.use_fused_overlap = offload_cfg.use_fused_overlap
+        self.lookup_backend = offload_cfg.lookup_backend
         self.lru_resident_capacity = offload_cfg.topk_buffer_size
         self.sfa_sparse_topk = offload_cfg.topk
 
@@ -668,7 +669,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 "fused_overlap full_kv_actual_seq must have one entry per decode "
                 f"request: got {full_kv_actual_seq.numel()} for num_reqs={num_reqs}"
             )
-        if get_forward_context().capturing:
+        if get_forward_context().capturing or self.lookup_backend == "npu":
             return
         token_to_req = attn_metadata.token_to_req[:num_tokens]
         if token_to_req.numel() != num_tokens:
@@ -714,7 +715,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             .to(dtype=torch.int32)
             .contiguous()
         )
-        if not get_forward_context().capturing and bool((token_kv_lens <= 0).any().item()):
+        if (
+            self.lookup_backend != "npu"
+            and not get_forward_context().capturing
+            and bool((token_kv_lens <= 0).any().item())
+        ):
             raise RuntimeError(
                 "fused_overlap MTP flatten produced non-positive per-token kv lenses: "
                 f"token_kv_lens={token_kv_lens.detach().cpu().tolist()}"
@@ -732,6 +737,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         topk_indices_decode: torch.Tensor,
         actual_seq_lengths_query_decode: torch.Tensor,
         actual_seq_lengths_key_decode: torch.Tensor,
+        reuse_cached_inputs: bool = True,
     ) -> _FusedOverlapDecodeCommonInputs:
         if attn_metadata.token_to_req is None:
             raise RuntimeError("fused_overlap offload requires token_to_req metadata for topk masking")
@@ -760,7 +766,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             cache = {}
             forward_context._fsa_offload_decode_common_inputs = cache
         cached_inputs = cache.get(cache_key)
-        if cached_inputs is not None:
+        if reuse_cached_inputs and cached_inputs is not None:
             return cached_inputs
 
         device = topk_indices_decode.device
@@ -827,7 +833,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             full_q_actual_seq=full_q_actual_seq,
             full_kv_actual_seq=full_kv_actual_seq,
         )
-        if num_tokens != num_reqs:
+        # Equal tensor extents do not imply one query per request: a padded
+        # request can coexist with two queries belonging to a real request.
+        if self.lookup_backend == "npu" or num_tokens != num_reqs:
             full_q_actual_seq, full_kv_actual_seq, full_kv_block_table = self._flatten_fused_overlap_mtp_to_token_batch(
                 attn_metadata,
                 num_tokens=num_tokens,
@@ -859,8 +867,92 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             full_kv_actual_seq=full_kv_actual_seq,
             full_q_actual_seq=full_q_actual_seq,
         )
-        cache[cache_key] = common_inputs
+        if reuse_cached_inputs:
+            cache[cache_key] = common_inputs
         return common_inputs
+
+    def _execute_npu_fused_overlap_offload_decode(
+        self,
+        ql_nope_decode: torch.Tensor,
+        q_pe_decode: torch.Tensor,
+        topk_indices_decode: torch.Tensor,
+        attn_metadata: M,
+        actual_seq_lengths_query_decode: torch.Tensor,
+        actual_seq_lengths_key_decode: torch.Tensor,
+        layer_name: str,
+    ) -> torch.Tensor:
+        """Consume one group plan with this layer's independently stored KV."""
+        num_tokens = ql_nope_decode.shape[0]
+        num_reqs = int(getattr(attn_metadata, "num_decodes", 0) or 0)
+        # Later draft iterations keep the verification graph's padded request
+        # extent, but execute one query per actual request.
+        if self._is_mtp_layer:
+            num_reqs = min(num_reqs, num_tokens)
+            actual_seq_lengths_query_decode = actual_seq_lengths_query_decode[:num_reqs]
+            actual_seq_lengths_key_decode = actual_seq_lengths_key_decode[:num_reqs]
+        if num_tokens <= 0 or num_reqs <= 0:
+            raise RuntimeError("NPU fused offload requires positive decode token and request counts")
+        manager = get_sparse_kv_offload_manager()
+        fused_op = self._require_custom_op("npu_fused_sparse_attention_overlap")
+        topk_indices_decode = self._normalize_fused_overlap_topk_indices(
+            topk_indices_decode, num_tokens, ql_nope_decode.device
+        )
+        if topk_indices_decode.shape[1] != 1:
+            raise ValueError("NPU fused offload requires one TopK head")
+        common_inputs = self._prepare_fused_overlap_decode_common_inputs(
+            attn_metadata,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            topk_indices_decode=topk_indices_decode,
+            actual_seq_lengths_query_decode=actual_seq_lengths_query_decode,
+            actual_seq_lengths_key_decode=actual_seq_lengths_key_decode,
+            # Draft iterations reuse the forward context and may update the
+            # same metadata buffers in place. Pointer identity is insufficient.
+            reuse_cached_inputs=not self._is_mtp_layer,
+        )
+        assert attn_metadata.token_to_req is not None
+        plan = manager.prepare_npu_fused_plan(
+            layer_name=layer_name,
+            topk_token_positions=topk_indices_decode.squeeze(1),
+            request_pool_ids=common_inputs.current_req_ids,
+            token_to_req=attn_metadata.token_to_req[:num_tokens],
+            cum_query_lens=actual_seq_lengths_query_decode[:num_reqs],
+            visible_seq_lens=common_inputs.full_kv_actual_seq[:num_tokens],
+            stable_prefix_lens=common_inputs.stable_prefix_lens,
+        )
+        layer_id = manager._get_offload_layer_id(layer_name)
+        selection_k = manager.topk_buffers_k[layer_id]
+        selection_v = manager.topk_buffers_v[layer_id]
+        # Physical cache rows belong to stable pools, while queries may contain
+        # several MTP rows per pool. The plan supplies the physical block table.
+        selection_k = selection_k.view(-1, self.block_size, selection_k.shape[-1])
+        selection_v = selection_v.view(-1, self.block_size, selection_v.shape[-1])
+        host_k, host_v = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        manager.inject_npu_current_kv(layer_name, plan, num_tokens)
+        attn_output = fused_op(
+            query=torch.cat([ql_nope_decode, q_pe_decode], dim=-1).contiguous(),
+            selection_k_rope=selection_v,
+            selection_kv_cache=selection_k,
+            selection_kv_block_table=plan.block_table,
+            selection_kv_block_status=plan.block_status,
+            selection_membership_map=plan.membership,
+            selection_topk_indices=plan.topk.unsqueeze(1),
+            full_k_rope=self._flatten_pa_cache(host_v).contiguous(),
+            full_kv_cache=self._flatten_pa_cache(host_k).contiguous(),
+            full_kv_block_table=common_inputs.full_kv_block_table,
+            full_kv_actual_seq=common_inputs.full_kv_actual_seq,
+            full_q_actual_seq=common_inputs.full_q_actual_seq,
+            scale_value=self.scale,
+            sparse_block_size=1,
+            selection_topk_block_size=1,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=3,
+        )
+        manager.finish_npu_fused_layer(layer_name, plan)
+        attn_output = attn_output[..., : ql_nope_decode.shape[-1]].contiguous()
+        manager.wait_for_current_kv_writeback(get_forward_context().capturing)
+        return attn_output
 
     def _execute_fused_overlap_offload_decode(
         self,
@@ -872,6 +964,16 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         actual_seq_lengths_key_decode: torch.Tensor,
         layer_name: str,
     ) -> torch.Tensor:
+        if self.lookup_backend == "npu":
+            return self._execute_npu_fused_overlap_offload_decode(
+                ql_nope_decode,
+                q_pe_decode,
+                topk_indices_decode,
+                attn_metadata,
+                actual_seq_lengths_query_decode,
+                actual_seq_lengths_key_decode,
+                layer_name,
+            )
         num_tokens = ql_nope_decode.shape[0]
         num_reqs = int(getattr(attn_metadata, "num_decodes", 0) or 0)
         if num_tokens <= 0 or num_reqs <= 0:
