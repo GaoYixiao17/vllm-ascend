@@ -1,4 +1,7 @@
 #include <iostream>
+#include <cstring>
+#include <mutex>
+#include <tuple>
 #include <string>
 #include "acl/acl.h"
 #include "kernel_tiling/kernel_tiling.h"
@@ -44,6 +47,9 @@ std::tuple<at::Tensor, uint32_t> batch_matmul_transpose_tiling(const at::Tensor 
                                      c10::optional<c10::string_view> format_mode,
                                      c10::optional<c10::string_view> quant_mode)
 {
+    TORCH_CHECK(tensor_a.device().type() == c10::DeviceType::PrivateUse1 &&
+                tensor_a.device() == tensor_b.device() && tensor_a.device() == tensor_c.device(),
+                "batch_matmul_transpose expects tensors on the same NPU device");
     auto tensorAShape = tensor_a.sizes();
     auto tensorBShape = tensor_b.sizes();
     auto tensorCShape = tensor_c.sizes();
@@ -100,22 +106,29 @@ std::tuple<at::Tensor, uint32_t> batch_matmul_transpose_tiling(const at::Tensor 
     GetPpMatmulTiling(mmInfo, hwInfo, block_dim, matmulTilingData);
     host_utils::PpMatmulTilingCheck(matmulTilingData);
 
-    // tiling
-    int32_t batchIdx = opShape.m - 1;
-    uint32_t tilingSize = sizeof(pp_matmul::PpMatmulTilingData);
-    static auto global_tiling_data = at::empty(
-        {tilingSize * MAX_CAPTURE_NUM}, at::TensorOptions().dtype(at::kByte).device(tensor_a.options().device()));
-    if (batchIdx >= 0 && batchIdx < MAX_CAPTURE_NUM) {
-        aclrtMemcpy(global_tiling_data.data_ptr<uint8_t>() + (tilingSize * batchIdx), tilingSize, &matmulTilingData,
-                    tilingSize, ACL_MEMCPY_HOST_TO_DEVICE);
-    } else {
-        // Handle the case where batchIdx is out of range
-        TORCH_CHECK(false, "batchIdx is out of range: ", batchIdx);
-    }
-    at::Tensor tiling_tensor =
-        at::from_blob(global_tiling_data.data_ptr<uint8_t>() + (tilingSize * batchIdx), tilingSize, at::kByte);
+    TORCH_CHECK(opShape.m > 0 && opShape.m <= MAX_CAPTURE_NUM,
+                "batchIdx is out of range: ", static_cast<int64_t>(opShape.m) - 1);
 
-    return std::make_tuple(tiling_tensor, block_dim);
+    // A queued kernel or captured graph may still read its tiling after this
+    // call returns. Cache immutable buffers by the complete configuration;
+    // never overwrite another invocation's buffer just because M matches.
+    using TilingKey = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t, int, int, int>;
+    const TilingKey key{tensor_a.get_device(), opShape.m, opShape.batchSize, opShape.k, opShape.n,
+                        static_cast<int>(aType), static_cast<int>(formatMode), static_cast<int>(quantMode)};
+    static std::mutex tiling_mutex;
+    static std::map<TilingKey, at::Tensor> tiling_cache;
+    std::lock_guard<std::mutex> lock(tiling_mutex);
+    auto cached = tiling_cache.find(key);
+    if (cached == tiling_cache.end()) {
+        const uint32_t tiling_size = sizeof(pp_matmul::PpMatmulTilingData);
+        // Upload through PyTorch so pending NPU tasks precede this copy,
+        // including writes to a buffer the caching allocator has just reused.
+        auto host_tiling = at::empty({tiling_size}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+        std::memcpy(host_tiling.data_ptr(), &matmulTilingData, tiling_size);
+        auto tiling_tensor = host_tiling.to(tensor_a.device(), /*non_blocking=*/false, /*copy=*/true);
+        cached = tiling_cache.emplace(key, std::move(tiling_tensor)).first;
+    }
+    return std::make_tuple(cached->second, block_dim);
 
 }
 

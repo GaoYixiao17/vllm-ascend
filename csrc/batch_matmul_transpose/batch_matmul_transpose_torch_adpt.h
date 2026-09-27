@@ -23,6 +23,9 @@ void batch_matmul_transpose(const at::Tensor &tensor_a, const at::Tensor &tensor
                                     c10::optional<c10::string_view> format_mode,
                                     c10::optional<c10::string_view> quant_mode)
 {
+    TORCH_CHECK(tensor_a.device().type() == c10::DeviceType::PrivateUse1,
+                "batch_matmul_transpose expects an NPU input");
+    const c10_npu::OptionalNPUGuard device_guard(tensor_a.device());
     auto [tiling_tensor, block_dim] = bmm_trans::batch_matmul_transpose_tiling(
         tensor_a,
         tensor_b,
@@ -38,7 +41,11 @@ void batch_matmul_transpose(const at::Tensor &tensor_a, const at::Tensor &tensor
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
-    cmd.Name("batch_matmul_transpose");
+    cmd.Name("batch_matmul_transpose")
+        .InputWithoutContiguous(tensor_a)
+        .InputWithoutContiguous(tensor_b)
+        .InputWithoutContiguous(tiling_tensor)
+        .Output(tensor_c);
 
     cmd.SetCustomHandler([stream, gm_a, gm_b, gm_c, gm_tiling_data,
                           block_dim]() -> int {
