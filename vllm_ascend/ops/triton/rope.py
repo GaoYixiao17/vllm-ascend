@@ -802,3 +802,89 @@ def _rope_forward_triton_fp8(
         FP8_MAX=_FP8_E4M3_MAX,
     )
     return q_out, k_out
+
+
+@triton.jit
+def _gather_cos_sin(
+    positions,
+    cos_cache,
+    sin_cache,
+    cos,
+    sin,
+    slot_output,
+    mapping,
+    request_ids,
+    cumulative,
+    ROWS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PREPARE_SLOTS: tl.constexpr,
+    MAPPED_TOKENS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SLOTS: tl.constexpr,
+    STRIDE: tl.constexpr,
+    POOLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    position = tl.load(positions + row)
+    position = tl.where(position < 0, position + ROWS, position)
+    col = tl.arange(0, BLOCK)
+    cv = tl.load(cos_cache + position * DIM + col, col < DIM, other=0)
+    sv = tl.load(sin_cache + position * DIM + col, col < DIM, other=0)
+    tl.store(cos + row * DIM + col, cv, col < DIM)
+    tl.store(sin + row * DIM + col, sv, col < DIM)
+    if PREPARE_SLOTS:
+        mapped = row < MAPPED_TOKENS
+        req = tl.load(mapping + row, mapped, other=0).to(tl.int32)
+        start = tl.load(cumulative + tl.maximum(req - 1, 0), mapped & (req > 0), other=0)
+        end = tl.load(cumulative + req, mapped, other=0)
+        pool = tl.load(request_ids + req, mapped, other=0).to(tl.int32) - 1
+        local = row - start
+        active = mapped & (pool >= 0) & (pool < POOLS) & (local >= 0) & (local < WIDTH) & (row < end)
+        sink = row // WIDTH * STRIDE + SLOTS + WIDTH + row % WIDTH
+        hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
+        tl.store(slot_output + row, hot)
+
+
+def gather_cos_sin(positions, cos_cache, sin_cache, outputs=None, prolog_slot_args=None):
+    n = positions.numel()
+    if prolog_slot_args is not None:
+        slot_output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args
+        if (
+            slot_output.shape != (n,)
+            or slot_output.dtype != torch.int64
+            or not slot_output.is_contiguous()
+            or slot_output.device != positions.device
+            or not 1 <= width <= 4
+            or n > pools * width
+            or stride < slots + 2 * width
+            or any(
+                t.ndim != 1
+                or not t.is_contiguous()
+                or t.device != positions.device
+                or t.dtype not in (torch.int32, torch.int64)
+                for t in (mapping, request_ids, cumulative)
+            )
+        ):
+            raise ValueError("Invalid metadata or output for fused Prolog slot preparation")
+    if outputs is None:
+        outputs = tuple(
+            torch.empty((n, 1, 1, cos_cache.shape[-1]), device=cos_cache.device, dtype=cos_cache.dtype)
+            for _ in range(2)
+        )
+    slot_args = prolog_slot_args or (positions, positions, positions, positions, 1, 0, 0, 0)
+    if n:
+        _gather_cos_sin[(n,)](
+            positions,
+            cos_cache,
+            sin_cache,
+            *outputs,
+            *slot_args[:4],
+            cos_cache.shape[0],
+            cos_cache.shape[-1],
+            triton.next_power_of_2(cos_cache.shape[-1]),
+            prolog_slot_args is not None,
+            slot_args[1].numel(),
+            *slot_args[4:],
+        )
+    return outputs

@@ -1,22 +1,12 @@
-"""Standalone SFA backend for Sparse KV offload.
+"""SFA backend for sparse KV offload.
 
-All Sparse KV offload related attention logic lives in this module and is selected by
-``AscendSFABackend.get_impl_cls()`` / ``get_builder_cls()`` when
-``sparse_kv_offload_config.enabled`` is set, keeping ``sfa_v1.py`` clean.
-
-Data plane (see zsc-sfa-kv-offload-merge-plan.md):
-
-- prefill (debug intermediate state, only reachable with
-  ``keep_device_kv_cache=True``): ``exec_kv`` writes the NPU paged main
-  cache as usual, then the layer's cache rows are committed D2H
-  (``cache_cpu[slot] = cache_npu[slot]``) through the manager;
-- decode: no NPU main K/V cache at all (indexer K cache only). The current
-  token's K/V is produced compute-only and committed D2H directly; top-k
-  misses are loaded H2D into the resident (topk) buffer and a single
-  resident SFA attention runs.
-- fused_overlap decode (optional via ``use_fused_overlap``): replace resident
-  onload + SFA with ``npu_fused_sparse_attention_overlap``, reading full KV
-  from the shared CPU pool while keeping a selection buffer on NPU.
+The NPU decode path keeps a per-layer hot cache and a shared Host KV pool.
+Grouped Lookup publishes the attention plan; the first layer consumes misses
+inside SFA, while IndexShare followers prefetch their own misses before SFA.
+The Prolog writes current KV into the hot cache and schedules its Host copy.
+Maintain updates the shared slot metadata after Lookup. Packed C8 uses the
+quantized SFA operator; BF16 uses the fused overlap operator for the owner.
+Prefill is available only with ``keep_device_kv_cache=True``.
 """
 
 from __future__ import annotations
@@ -30,7 +20,6 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
-from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -40,6 +29,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadata,
     AscendSFAMetadataBuilder,
     PreprocessType,
+    custom_kv_rmsnorm_rope,
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -52,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.utils import enable_dsa_cp
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -106,12 +97,31 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             metadata_cls,
             supports_dcp_with_varlen,
         )
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        static_context = getattr(compilation_config, "static_forward_context", {})
+        layer = static_context.get(layer_names[0]) if layer_names else None
+        self._offload_impl = getattr(layer, "impl", None)
         kv_transfer_config = vllm_config.kv_transfer_config
         self.is_pd_decode_consumer = (
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_consumer
             and not kv_transfer_config.is_kv_producer
         )
+
+    def _prepare_rope_metadata(self, common_attn_metadata, input_positions, draft_index):
+        if (
+            getattr(self._offload_impl, "preprocess_type", None) != PreprocessType.PROLOG_V3
+            or get_ascend_config().sparse_kv_offload_config.lookup_backend != "npu"
+            or common_attn_metadata.attn_state
+            not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        ):
+            return super()._prepare_rope_metadata(common_attn_metadata, input_positions, draft_index)
+        manager = get_sparse_kv_offload_manager()
+        slot_args = manager.prepare_npu_prolog_slot_buffer(common_attn_metadata, input_positions.numel(), draft_index)
+        if slot_args is None:
+            return super()._prepare_rope_metadata(common_attn_metadata, input_positions, draft_index)
+        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), prolog_slot_args=slot_args)
+        return cos, sin, slot_args[0]
 
     def _populate_offload_metadata(
         self,
@@ -191,13 +201,13 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         )
         if enable_dsa_cp():
             raise NotImplementedError("Sparse KV offload currently requires TP without context parallelism")
-        if self.enable_sparse_sfa_c8:
-            raise NotImplementedError(
-                "Sparse KV offload does not support the sparse SFA C8 main "
-                "cache; sparse LI C8 is supported for the device-resident "
-                "indexer cache."
-            )
+        if self.enable_sparse_sfa_c8 and (
+            self.vllm_config.cache_config.cache_dtype != "int8" or self.c8_k_cache_dtype != torch.int8
+        ):
+            raise NotImplementedError("Sparse C8 offload requires cache_dtype='int8' and indexer_kv_dtype='int8'")
         self._current_layer_name: str | None = None
+        self._current_attn_metadata: M | None = None
+        self._current_num_input_tokens = 0
         self.block_size = self.vllm_config.cache_config.block_size
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.use_fused_overlap = offload_cfg.use_fused_overlap
@@ -224,10 +234,46 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
-        logger.warning_once(
-            "Sparse KV offload requires the native SFA preprocessing path; sfa_prolog_v3/mlapo is disabled."
-        )
+        if self.lookup_backend == "npu" and self.use_fused_overlap:
+            # Reuse the base class's quantization checks and weight preparation.
+            if super()._fused_preprocess_type() == PreprocessType.PROLOG_V3:
+                return super()._resolve_preprocess_type(act_dtype)
         return PreprocessType.NATIVE
+
+    def _get_sfa_kv_slot_mapping(self, attn_metadata):
+        if self.preprocess_type == PreprocessType.PROLOG_V3 and self._is_decode_only(attn_metadata):
+            return get_sparse_kv_offload_manager().get_npu_prolog_slots(attn_metadata, self._current_num_input_tokens)
+        return super()._get_sfa_kv_slot_mapping(attn_metadata)
+
+    def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping):
+        manager = get_sparse_kv_offload_manager()
+        metadata = self._current_attn_metadata
+        layer_name = self._offload_layer_name()
+        if self._is_decode_only(metadata):
+            layer = manager._get_offload_layer_id(layer_name)
+            k, v = manager.topk_buffers_k[layer], manager.topk_buffers_v[layer]
+            hot_cache = (k.view(-1, self.block_size, 1, k.shape[-1]),)
+            if not self.enable_sparse_sfa_c8:
+                hot_cache += (v.view(-1, self.block_size, 1, v.shape[-1]),)
+            result = super()._sfa_preprocess_prolog_v3(hidden_states, hot_cache, cos, sin, slot_mapping)
+            manager.finish_npu_prolog_kv(layer_name, slot_mapping, metadata.slot_mapping, metadata)
+        else:
+            _check_device_kv_cache_exist()
+            result = super()._sfa_preprocess_prolog_v3(hidden_states, kv_cache, cos, sin, slot_mapping)
+            host_k, host_v = self._cpu_cache_pair(manager, layer_name)
+            manager.offload_new_kv(
+                layer_name=layer_name,
+                slot_mapping=metadata.slot_mapping,
+                k_cache_cpu=host_k,
+                v_cache_cpu=host_v,
+                k_cache_npu=kv_cache[0],
+                v_cache_npu=kv_cache[1],
+                k=None,
+                v=None,
+                has_prefill=True,
+                capturing=self._in_graph_runtime(),
+            )
+        return result
 
     @staticmethod
     def _cpu_cache_pair(manager, layer_name: str):
@@ -313,10 +359,14 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._current_layer_name = layer_name
+        self._current_attn_metadata = attn_metadata
+        self._current_num_input_tokens = hidden_states.shape[0]
         try:
             return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         finally:
             self._current_layer_name = None
+            self._current_attn_metadata = None
+            self._current_num_input_tokens = 0
 
     def _compute_kv_only(
         self,
@@ -353,10 +403,62 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slots: torch.Tensor,
         attn_metadata: M,
     ):
-        if self._is_decode_only(attn_metadata):
-            k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
+        if self.enable_sparse_sfa_c8:
+            if not self._is_decode_only(attn_metadata):
+                raise NotImplementedError(
+                    "C8 offload requires a decode consumer; use the regular C8 backend for prefill"
+                )
             manager = get_sparse_kv_offload_manager()
             layer_name = self._offload_layer_name()
+            layer_id = manager._get_offload_layer_id(layer_name)
+            tokens = kv_no_split.shape[0]
+            k_pe, k_nope, scales = custom_kv_rmsnorm_rope(
+                kv_no_split.view(tokens, 1, 1, -1),
+                self.kv_a_layernorm.weight,
+                cos,
+                sin,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                epsilon=self.kv_a_layernorm.variance_epsilon,
+                dst_type=torch.int8,
+                tile_size=self.sfa_qsfa_tile_size,
+            )
+            packed = torch.cat([x.reshape(tokens, -1) for x in (k_nope, k_pe, scales)], dim=-1)
+            hot_slots = manager.get_npu_prolog_slots(attn_metadata, tokens)
+            torch_npu.npu_scatter_nd_update_(
+                manager.topk_buffers_k[layer_id].view(-1, packed.shape[-1]), hot_slots.view(-1, 1), packed
+            )
+            manager.finish_npu_prolog_kv(layer_name, hot_slots, slots, attn_metadata)
+            return k_pe, k_nope
+        if self._is_decode_only(attn_metadata):
+            manager = get_sparse_kv_offload_manager()
+            layer_name = self._offload_layer_name()
+            if self.lookup_backend == "npu":
+                if self.num_kv_heads != 1 or self.kv_a_layernorm is None:
+                    raise ValueError("Fused offload KV generation requires one KV head and RMSNorm")
+                tokens = kv_no_split.shape[0]
+                k_nope = torch.empty(
+                    (tokens, 1, 1, self.kv_lora_rank), dtype=kv_no_split.dtype, device=kv_no_split.device
+                )
+                k_pe = torch.empty(
+                    (tokens, 1, 1, self.qk_rope_head_dim), dtype=kv_no_split.dtype, device=kv_no_split.device
+                )
+                manager.store_npu_current_kv(
+                    layer_name,
+                    k_nope,
+                    k_pe,
+                    slots,
+                    attn_metadata,
+                    norm_rope=(
+                        kv_no_split.view(tokens, -1),
+                        self.kv_a_layernorm.weight,
+                        cos,
+                        sin,
+                        self.kv_a_layernorm.variance_epsilon,
+                    ),
+                )
+                return k_pe, k_nope
+            k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
             k_cache_cpu, v_cache_cpu = self._cpu_cache_pair(manager, layer_name)
             manager.offload_new_kv(
                 layer_name=layer_name,
@@ -393,6 +495,12 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             capturing=self._in_graph_runtime(),
         )
         return result
+
+    def _store_parallel_kv(self, k_pe, k_nope, *args, **kwargs):
+        if self.enable_sparse_sfa_c8:
+            # exec_kv already published the packed payload and its scales.
+            return k_pe, k_nope
+        return super()._store_parallel_kv(k_pe, k_nope, *args, **kwargs)
 
     @staticmethod
     def _flatten_pa_cache(cache: torch.Tensor) -> torch.Tensor:
@@ -880,6 +988,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         actual_seq_lengths_query_decode: torch.Tensor,
         actual_seq_lengths_key_decode: torch.Tensor,
         layer_name: str,
+        output_tokens: int = 0,
     ) -> torch.Tensor:
         """Consume one group plan with this layer's independently stored KV."""
         num_tokens = ql_nope_decode.shape[0]
@@ -899,38 +1008,103 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         )
         if topk_indices_decode.shape[1] != 1:
             raise ValueError("NPU fused offload requires one TopK head")
-        common_inputs = self._prepare_fused_overlap_decode_common_inputs(
-            attn_metadata,
-            num_tokens=num_tokens,
-            num_reqs=num_reqs,
-            topk_indices_decode=topk_indices_decode,
-            actual_seq_lengths_query_decode=actual_seq_lengths_query_decode,
-            actual_seq_lengths_key_decode=actual_seq_lengths_key_decode,
-            # Draft iterations reuse the forward context and may update the
-            # same metadata buffers in place. Pointer identity is insufficient.
-            reuse_cached_inputs=not self._is_mtp_layer,
-        )
         assert attn_metadata.token_to_req is not None
         plan = manager.prepare_npu_fused_plan(
             layer_name=layer_name,
             topk_token_positions=topk_indices_decode.squeeze(1),
-            request_pool_ids=common_inputs.current_req_ids,
-            token_to_req=attn_metadata.token_to_req[:num_tokens],
             cum_query_lens=actual_seq_lengths_query_decode[:num_reqs],
-            visible_seq_lens=common_inputs.full_kv_actual_seq[:num_tokens],
-            stable_prefix_lens=common_inputs.stable_prefix_lens,
+            request_ids=attn_metadata.req_ids_tensor[:num_reqs],
+            sequence_lengths=actual_seq_lengths_key_decode[:num_reqs],
+            block_table=attn_metadata.block_table[:num_reqs],
         )
+        assert plan.common_inputs is not None
+        common_inputs = _FusedOverlapDecodeCommonInputs(*plan.common_inputs)
         layer_id = manager._get_offload_layer_id(layer_name)
         selection_k = manager.topk_buffers_k[layer_id]
         selection_v = manager.topk_buffers_v[layer_id]
         # Physical cache rows belong to stable pools, while queries may contain
         # several MTP rows per pool. The plan supplies the physical block table.
         selection_k = selection_k.view(-1, self.block_size, selection_k.shape[-1])
-        selection_v = selection_v.view(-1, self.block_size, selection_v.shape[-1])
+        if not self.enable_sparse_sfa_c8:
+            selection_v = selection_v.view(-1, self.block_size, selection_v.shape[-1])
         host_k, host_v = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        if self.enable_sparse_sfa_c8:
+            prefetched = plan.prefetch_events is not None and layer_name in plan.prefetch_events
+            if prefetched:
+                torch_npu.npu.current_stream().wait_event(plan.prefetch_events[layer_name])
+            manager.inject_npu_current_kv(layer_name, plan, num_tokens)
+            indices, block_table, lengths = plan.resident_layout
+            if prefetched:
+                attn_output = super()._execute_sparse_flash_attention_process(
+                    ql_nope_decode,
+                    q_pe_decode,
+                    (selection_k.unsqueeze(2),),
+                    indices,
+                    attn_metadata,
+                    common_inputs.full_q_actual_seq,
+                    lengths,
+                    block_table=block_table,
+                )
+            else:
+                # Owner misses are copied tile by tile inside quantized SFA.
+                # Fill padding-hidden misses too: every slot published by
+                # async Maintain needs valid payload before the next Lookup.
+                packed_kv = selection_k.unsqueeze(2)
+                attn_output = self._require_custom_op("npu_kv_quant_sparse_flash_attention_offload")(
+                    query=torch.cat((ql_nope_decode, q_pe_decode), dim=-1),
+                    key=packed_kv,
+                    value=packed_kv,
+                    sparse_indices=indices,
+                    scale_value=self.scale,
+                    key_quant_mode=2,
+                    value_quant_mode=2,
+                    block_table=block_table,
+                    actual_seq_lengths_query=common_inputs.full_q_actual_seq,
+                    actual_seq_lengths_kv=lengths,
+                    layout_query="TND",
+                    layout_kv="PA_BSND",
+                    sparse_mode=3,
+                    attention_mode=2,
+                    quant_scale_repo_mode=1,
+                    tile_size=self.sfa_qsfa_tile_size,
+                    rope_head_dim=self.qk_rope_head_dim,
+                    offload_query=plan.topk,
+                    offload_membership=plan.membership,
+                    host_block_table=common_inputs.full_kv_block_table,
+                    stable_prefix_lens=common_inputs.stable_prefix_lens,
+                    host_kv_address=host_k.data_ptr(),
+                    host_block_count=host_k.shape[0],
+                    membership_control_offset=FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
+                )[0]
+            # Each follower retains an independent Gather and completion event.
+            manager.prefetch_npu_followers(layer_name, plan, common_inputs)
+            manager.finish_npu_fused_layer(layer_name, plan)
+            manager.wait_for_current_kv_writeback(get_forward_context().capturing, layer_name=layer_name)
+            return self._pad_to_input_tokens(attn_output, output_tokens)
+        if plan.prefetch_events is not None and layer_name in plan.prefetch_events:
+            torch_npu.npu.current_stream().wait_event(plan.prefetch_events[layer_name])
+            manager.inject_npu_current_kv(layer_name, plan, num_tokens)
+            indices, block_table, lengths = plan.resident_layout
+            for tensor in plan.resident_layout:
+                tensor.record_stream(torch_npu.npu.current_stream())
+            attn_output = super()._execute_sparse_flash_attention_process(
+                ql_nope_decode,
+                q_pe_decode,
+                (selection_k.unsqueeze(2), selection_v.unsqueeze(2)),
+                indices,
+                attn_metadata,
+                common_inputs.full_q_actual_seq,
+                lengths,
+                block_table=block_table,
+            )
+            manager.finish_npu_fused_layer(layer_name, plan)
+            manager.wait_for_current_kv_writeback(get_forward_context().capturing, layer_name=layer_name)
+            return attn_output
         manager.inject_npu_current_kv(layer_name, plan, num_tokens)
         attn_output = fused_op(
-            query=torch.cat([ql_nope_decode, q_pe_decode], dim=-1).contiguous(),
+            query=ql_nope_decode,
+            query_rope=q_pe_decode,
+            output_tokens=output_tokens,
             selection_k_rope=selection_v,
             selection_kv_cache=selection_k,
             selection_kv_block_table=plan.block_table,
@@ -949,9 +1123,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             layout_kv="PA_BSND",
             sparse_mode=3,
         )
+        # Start follower copies after the owner's fused reader to avoid
+        # competing with its Host loads; overlap projection and MLP instead.
+        manager.prefetch_npu_followers(layer_name, plan, common_inputs)
         manager.finish_npu_fused_layer(layer_name, plan)
-        attn_output = attn_output[..., : ql_nope_decode.shape[-1]].contiguous()
-        manager.wait_for_current_kv_writeback(get_forward_context().capturing)
+        manager.wait_for_current_kv_writeback(get_forward_context().capturing, layer_name=layer_name)
         return attn_output
 
     def _execute_fused_overlap_offload_decode(
@@ -963,6 +1139,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         actual_seq_lengths_query_decode: torch.Tensor,
         actual_seq_lengths_key_decode: torch.Tensor,
         layer_name: str,
+        output_tokens: int = 0,
     ) -> torch.Tensor:
         if self.lookup_backend == "npu":
             return self._execute_npu_fused_overlap_offload_decode(
@@ -973,6 +1150,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 actual_seq_lengths_query_decode,
                 actual_seq_lengths_key_decode,
                 layer_name,
+                output_tokens=output_tokens,
             )
         num_tokens = ql_nope_decode.shape[0]
         num_reqs = int(getattr(attn_metadata, "num_decodes", 0) or 0)
@@ -1143,6 +1321,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 actual_seq_lengths_query[:num_decodes],
                 actual_seq_lengths_key[:num_decodes],
                 layer_name,
+                output_tokens=ql_nope.shape[0] if num_prefills == 0 and self.lookup_backend == "npu" else 0,
             )
             if num_prefills == 0:
                 return self._pad_to_input_tokens(decode_attn_output, ql_nope.shape[0])

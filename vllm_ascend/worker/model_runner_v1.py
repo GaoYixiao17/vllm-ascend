@@ -4935,7 +4935,8 @@ class NPUModelRunner(GPUModelRunner):
                         v_tensor_size = int(kv_cache_tensor_size // v_tensor_split_factor)
                     if self.sparse_kv_offload_enabled:
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
-                        assert not current_sparse_sfa_c8, "Sparse KV offload do not support sparse SFA C8."
+                        if current_sparse_sfa_c8:
+                            v_tensor_size = 0
                         assert v_tensor_size is not None
                         for layer_name_inner in shared_layers:
                             if "attn" in layer_name_inner and "linear_attn" not in layer_name_inner:
@@ -5165,7 +5166,6 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     if self.sparse_kv_offload_enabled:
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
-                        assert not current_sparse_sfa_c8, "Sparse KV offload do not support sparse SFA C8."
                         reshaped_tensors = reshape_kv_cache_tensors_for_sparse_kv_offload(
                             kv_cache_raw_tensors[layer_name],
                             current_kv_cache_spec,

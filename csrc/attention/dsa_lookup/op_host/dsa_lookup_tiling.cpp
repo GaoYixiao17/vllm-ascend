@@ -312,7 +312,71 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     OPS_ERR_IF(aiv_num == 0, OPS_LOG_E(context->GetNodeName(), "AIV core count is 0."),
                return ge::GRAPH_FAILED);
 
+    const auto* plan_tokens = attrs->GetAttrPointer<int64_t>(2U);
+    const auto* cache_stride = attrs->GetAttrPointer<int64_t>(3U);
+    OPS_LOG_E_IF_NULL(context, plan_tokens, return ge::GRAPH_FAILED);
+    OPS_LOG_E_IF_NULL(context, cache_stride, return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*plan_tokens < 0 || *plan_tokens > *req_num_attr ||
+                   (*plan_tokens > 0 && (*cache_stride < slot_count + rows_per_request ||
+                    *cache_stride >= 32768 || *cache_stride % 128 != 0)),
+               OPS_LOG_E(context->GetNodeName(), "Invalid external plan geometry."),
+               return ge::GRAPH_FAILED);
+    const gert::StorageShape* plan_rows = nullptr;
+    OPS_ERR_IF(CheckTensorContract(context, 9U, "plan_rows", false, 1U, plan_rows) != ge::GRAPH_SUCCESS ||
+                   plan_rows->GetStorageShape().GetDim(0) != *req_num_attr,
+               OPS_LOG_E(context->GetNodeName(), "plan_rows must have num_requests entries."),
+               return ge::GRAPH_FAILED);
+    const int64_t widths[] = {16400, 2048, *cache_stride / 128, 1, 2064};
+    for (uint32_t i = 0; i < 5; ++i) {
+        const auto* shape = context->GetOutputShape(7U + i);
+        const auto* desc = context->GetOutputDesc(7U + i);
+        OPS_ERR_IF(shape == nullptr || desc == nullptr,
+                   OPS_LOG_E(context->GetNodeName(), "Missing external plan output."), return ge::GRAPH_FAILED);
+        const auto& dims = shape->GetStorageShape();
+        OPS_ERR_IF(desc->GetDataType() != (i == 0 ? ge::DT_INT16 : ge::DT_INT32) ||
+                       dims.GetDimNum() != (i == 3 ? 1U : 2U) || dims.GetDim(0) != *plan_tokens ||
+                       (i != 3 && dims.GetDim(1) != widths[i]),
+                   OPS_LOG_E(context->GetNodeName(), "Invalid external plan output shape or dtype."),
+                   return ge::GRAPH_FAILED);
+    }
     DsaLookupTilingData tiling;
+    const auto* prepare_mode = attrs->GetAttrPointer<int64_t>(4U);
+    OPS_LOG_E_IF_NULL(context, prepare_mode, return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*prepare_mode < 0 || *prepare_mode > 2,
+               OPS_LOG_E(context->GetNodeName(), "Invalid preparation mode."), return ge::GRAPH_FAILED);
+    uint32_t columns = 0, idWordStride = 1;
+    if (*prepare_mode != 0) {
+        const int64_t requests = *req_num_attr / rows_per_request;
+        const gert::StorageShape* shape = nullptr;
+        for (uint32_t i = 10; i < 15; ++i) {
+            const bool matrix = i == 10 || i == 14;
+            OPS_ERR_IF(CheckTensorContract(context, i, "raw input", false, matrix ? 2U : 1U, shape)
+                       != ge::GRAPH_SUCCESS, OPS_LOG_E(context->GetNodeName(), "Invalid raw input."),
+                       return ge::GRAPH_FAILED);
+            const auto& dims = shape->GetStorageShape();
+            OPS_ERR_IF((dims.GetDim(0) != (i == 10 ? *plan_tokens : requests) &&
+                        !(i == 11 && dims.GetDim(0) == 2 * requests)) ||
+                       (i == 10 && dims.GetDim(1) != 2048),
+                       OPS_LOG_E(context->GetNodeName(), "Invalid raw input geometry."), return ge::GRAPH_FAILED);
+            if (i == 11) { idWordStride = dims.GetDim(0) / requests; }
+            if (i == 14) {
+                OPS_ERR_IF(dims.GetDim(1) <= 0 || dims.GetDim(1) > 131072,
+                           OPS_LOG_E(context->GetNodeName(), "Invalid raw table width."), return ge::GRAPH_FAILED);
+                columns = static_cast<uint32_t>(dims.GetDim(1));
+            }
+        }
+    }
+    const gert::StorageShape* prepared = nullptr;
+    const int64_t preparedSize = *prepare_mode == 0 ? 0 :
+        *req_num_attr * (2048 + 6) + *plan_tokens * (2048 + 7 + columns);
+    OPS_ERR_IF(CheckTensorContract(context, 12U, "prepared", true, 1U, prepared) != ge::GRAPH_SUCCESS ||
+               prepared->GetStorageShape().GetDim(0) != preparedSize,
+               OPS_LOG_E(context->GetNodeName(), "Invalid preparation output."), return ge::GRAPH_FAILED);
+    tiling.set_prepareMode(static_cast<uint32_t>(*prepare_mode));
+    tiling.set_tableColumns(columns);
+    tiling.set_idWordStride(idWordStride);
+    tiling.set_planTokens(static_cast<uint32_t>(*plan_tokens));
+    tiling.set_cacheStride(static_cast<uint32_t>(*cache_stride));
     uint32_t num_requests = static_cast<uint32_t>(*req_num_attr);
     tiling.set_numRequests(num_requests);
     tiling.set_poolCapacity(pool_capacity);
@@ -342,7 +406,8 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     tiling.set_rowsPerGroup(rows_per_group);
     const uint32_t used_pairs = static_cast<uint32_t>(
         std::min(rows / rows_per_group, static_cast<uint64_t>(core_pairs)));
-    context->SetBlockDim(used_pairs * 2U);
+    // Only suffix invalidation needs cores beyond the query-row groups.
+    context->SetBlockDim(*prepare_mode == 2 ? core_pairs * 2U : used_pairs * 2U);
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());

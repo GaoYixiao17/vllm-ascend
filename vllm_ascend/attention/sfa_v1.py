@@ -360,6 +360,7 @@ class AscendSFAMetadata:
     # by AscendSFAKVOffloadMetadataBuilder.
     req_ids_tensor: torch.Tensor | None = None
     token_to_req: torch.Tensor | None = None
+    prolog_slot_mapping: torch.Tensor | None = None
     positions: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
     max_query_len: int = 0
@@ -446,6 +447,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             )
         self.reorder_batch_threshold = self.decode_threshold
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+
+    def _prepare_rope_metadata(self, common_attn_metadata, input_positions, draft_index):
+        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None))
+        return cos, sin, None
 
     def _prepare_parallel_metadata(
         self,
@@ -572,10 +577,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         else:
             seq_lens_cpu = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
+        prolog_slot_mapping = None
         if self.nope:
             cos, sin = None, None
         else:
-            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None))
+            cos, sin, prolog_slot_mapping = self._prepare_rope_metadata(
+                common_attn_metadata, input_positions, draft_index
+            )
 
         cos, sin, slot_mapping, parallel_metadata = self._prepare_parallel_metadata(
             common_attn_metadata,
@@ -602,6 +610,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             sin=None if sin is None else sin[:num_input_tokens],
             cos=None if cos is None else cos[:num_input_tokens],
             positions=input_positions,
+            prolog_slot_mapping=prolog_slot_mapping,
             query_start_loc=common_attn_metadata.query_start_loc[: num_reqs + 1],
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
@@ -1606,7 +1615,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         # (k_npu, v_npu, k_cpu, v_cpu, topk_buffer_k, topk_buffer_v); the
         # attention kernels only consume the leading NPU pair.
         if len(main_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN:
-            main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
+            if self.enable_sparse_sfa_c8:
+                main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX],)
+            else:
+                main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
 
         indexer_cache = self.indexer.k_cache.kv_cache
         if indexer_cache is None:

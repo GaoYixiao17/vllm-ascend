@@ -40,7 +40,8 @@ from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
-    from vllm_ascend.ops.triton.rope import rope_forward_triton
+    from vllm_ascend.ops.triton.rope import gather_cos_sin, rope_forward_triton
+    from vllm_ascend.ops.triton.sparse_offload_plan import prolog_slots
 
 # Currently, rope ops used on npu requires detached cos && sin as inputs.
 # However, RotaryEmbedding in vllm use cos_sin_cache as a whole variable.
@@ -89,7 +90,7 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
 
 
-def get_cos_and_sin_mla(positions, use_cache=False):
+def get_cos_and_sin_mla(positions, use_cache=False, prolog_slot_args=None):
     global _cos_cache
     global _sin_cache
     global _cos_mla
@@ -98,7 +99,47 @@ def get_cos_and_sin_mla(positions, use_cache=False):
     # MLA-NoPE skip rope cache (e.g. GLM-5.3-Flash qk_rope_head_dim=0).
     # Do not copy indexer RoPE (last dim 32) into a 0-width MLA buffer.
     if _cos_mla is not None and _cos_mla.shape[-1] == 0:
+        if prolog_slot_args is not None:
+            output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args
+            prolog_slots(mapping, request_ids, cumulative, num_tokens, width, slots, stride, pools, output=output)
         return _cos_mla[:num_tokens], _sin_mla[:num_tokens]
+    # Gather both tables in one launch; persistent outputs avoid two copies.
+    # Keep the generic indexing path for unsupported cache layouts/devices.
+    if (
+        HAS_TRITON
+        and positions.device.type == "npu"
+        and positions.ndim == 1
+        and positions.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and _cos_cache.ndim == 2
+        and _sin_cache.shape == _cos_cache.shape
+        and _cos_cache.is_contiguous()
+        and _sin_cache.is_contiguous()
+        and _cos_cache.device == positions.device
+        and _sin_cache.device == positions.device
+        and _cos_cache.dtype == _sin_cache.dtype
+        and _cos_cache.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and _cos_cache.shape[-1] >= 16
+        and _cos_cache.shape[-1] & (_cos_cache.shape[-1] - 1) == 0
+    ):
+        if not use_cache:
+            return gather_cos_sin(positions, _cos_cache, _sin_cache, prolog_slot_args=prolog_slot_args)
+        if (
+            _cos_mla is not None
+            and _sin_mla is not None
+            and _cos_mla.shape[-1] == _cos_cache.shape[-1]
+            and _cos_mla.shape[0] >= num_tokens
+            and _sin_mla.shape == _cos_mla.shape
+            and _cos_mla.device == positions.device
+            and _sin_mla.device == positions.device
+            and _cos_mla.is_contiguous()
+            and _sin_mla.is_contiguous()
+        ):
+            outputs = (_cos_mla[:num_tokens], _sin_mla[:num_tokens])
+            return gather_cos_sin(positions, _cos_cache, _sin_cache, outputs, prolog_slot_args=prolog_slot_args)
+    if prolog_slot_args is not None:
+        output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args
+        prolog_slots(mapping, request_ids, cumulative, num_tokens, width, slots, stride, pools, output=output)
     cos = _cos_cache[positions].unsqueeze(1).unsqueeze(2)
     sin = _sin_cache[positions].unsqueeze(1).unsqueeze(2)
     if not use_cache:
@@ -143,8 +184,11 @@ def _record_cos_and_sin_cache_interleaved(cos_sin_cache):
         return
     hidden_dim = cos_sin_cache.shape[-1] // 2
     cos_cache, sin_cache = cos_sin_cache.view(-1, 2, hidden_dim).repeat(1, 1, 2).chunk(2, dim=1)
-    _cos_cache = cos_cache.squeeze(1)
-    _sin_cache = sin_cache.squeeze(1)
+    # NPU advanced indexing materializes these strided views before gathering
+    # positions. Make them contiguous once instead of copying the entire
+    # position cache on every eager MTP step.
+    _cos_cache = cos_cache.squeeze(1).contiguous()
+    _sin_cache = sin_cache.squeeze(1).contiguous()
 
 
 def update_cos_sin(positions):

@@ -72,6 +72,12 @@ public:
                                 const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling,
 				                __gm__ uint8_t *gmTiling, TPipe *tPipe);
 
+    __aicore__ inline void InitOffload(GM_ADDR query, GM_ADDR membership, GM_ADDR table, GM_ADDR prefix)
+    {
+        if ASCEND_IS_AIV {
+            vectorService.InitOffload(query, membership, table, prefix);
+        }
+    }
     __aicore__ inline void Process();
 
 private:

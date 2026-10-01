@@ -14,7 +14,10 @@
 
 namespace vllm_ascend {
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup(
+using DsaLookupPlanResult = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                       at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+DsaLookupPlanResult dsa_lookup_plan_impl(
     at::Tensor& token_position_to_resident_slot,
     at::Tensor& resident_slot_to_token_position,
     at::Tensor& free_resident_slots,
@@ -25,7 +28,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup(
     const at::Tensor& sequence_tail_block_starts,
     const at::Tensor& resident_tail_block_starts,
     int64_t num_requests,
-    int64_t mtp)
+    int64_t mtp,
+    const at::Tensor& plan_rows, int64_t plan_tokens, int64_t cache_stride,
+    const std::vector<at::Tensor>& raw, int64_t prepare_mode, at::Tensor& prepared)
 {
     TORCH_CHECK(token_position_to_resident_slot.scalar_type() == at::kInt,
                 "token_position_to_resident_slot must be int32");
@@ -48,6 +53,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup(
     TORCH_CHECK(num_requests > 0, "num_requests must be greater than 0");
     TORCH_CHECK(mtp >= 0, "mtp must be non-negative");
 
+    TORCH_CHECK(mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(plan_tokens >= 0 && plan_tokens <= num_requests, "invalid plan token count");
+    TORCH_CHECK(plan_rows.scalar_type() == at::kInt && plan_rows.dim() == 1 &&
+                plan_rows.numel() == num_requests && plan_rows.is_contiguous() &&
+                plan_rows.device() == topk_token_positions.device(), "invalid plan row mapping");
+    TORCH_CHECK(cache_stride >= 0 && (plan_tokens == 0 ||
+                (cache_stride >= 8192 + (mtp + 1) * 2049 &&
+                 cache_stride < 32768 && cache_stride % 128 == 0)), "invalid plan cache stride");
+    const auto options = topk_token_positions.options();
+    auto membership = at::empty({plan_tokens, 16400}, options.dtype(at::kShort));
+    auto indices = at::empty({plan_tokens, 2048}, options);
+    auto table = at::empty({plan_tokens, cache_stride / 128}, options);
+    auto lengths = at::empty({plan_tokens}, options);
+    auto status = at::empty({plan_tokens, 2064}, options);
     at::Tensor resident_slots = at::empty_like(topk_token_positions);
     at::Tensor miss_mask = at::empty_like(topk_token_positions);
     at::Tensor attention_slots = at::empty_like(topk_token_positions);
@@ -61,12 +80,94 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup(
                  request_modes,
                  sequence_tail_block_starts,
                  resident_tail_block_starts,
+                 plan_rows,
+                 raw[0], raw[1], raw[2], raw[3], raw[4],
                  num_requests,
                  mtp,
+                 plan_tokens,
+                 cache_stride,
+                 prepare_mode,
                  resident_slots,
                  miss_mask,
-                 attention_slots);
-    return std::make_tuple(resident_slots, miss_mask, attention_slots);
+                 attention_slots, membership, indices, table, lengths, status, prepared);
+    return {resident_slots, miss_mask, attention_slots, membership, indices, table, lengths, status};
+}
+
+DsaLookupPlanResult dsa_lookup_plan(
+    at::Tensor& token_position_to_resident_slot,
+    at::Tensor& resident_slot_to_token_position,
+    at::Tensor& free_resident_slots,
+    at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& topk_token_positions,
+    const at::Tensor& request_modes,
+    const at::Tensor& sequence_tail_block_starts,
+    const at::Tensor& resident_tail_block_starts,
+    int64_t num_requests,
+    int64_t mtp,
+    const at::Tensor& plan_rows, int64_t plan_tokens, int64_t cache_stride)
+{
+    auto prepared = at::empty({0}, topk_token_positions.options());
+    std::vector<at::Tensor> raw = {topk_token_positions, request_pool_indices,
+        request_modes, sequence_tail_block_starts, topk_token_positions};
+    return dsa_lookup_plan_impl(token_position_to_resident_slot, resident_slot_to_token_position,
+        free_resident_slots, free_list_state, request_pool_indices, topk_token_positions,
+        request_modes, sequence_tail_block_starts, resident_tail_block_starts,
+        num_requests, mtp, plan_rows, plan_tokens, cache_stride, raw, 0, prepared);
+}
+
+std::vector<at::Tensor> dsa_lookup_prepare_plan(
+    at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
+    const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
+    const at::Tensor& cumulative, const at::Tensor& table,
+    int64_t mtp, int64_t cache_stride, bool invalidate)
+{
+    TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(topk.dim() == 2 && topk.size(1) == 2048, "raw TopK must be [tokens, 2048]");
+    TORCH_CHECK(cumulative.dim() == 1 && cumulative.numel() > 0, "invalid cumulative lengths");
+    const int64_t requests = cumulative.numel(), rows = requests * (mtp + 1), tokens = topk.size(0);
+    TORCH_CHECK(tokens > 0 && tokens <= rows, "invalid raw token count");
+    TORCH_CHECK(ids.dim() == 1 && lengths.dim() == 1 && ids.numel() == requests &&
+                lengths.numel() == requests && table.dim() == 2 && table.size(0) == requests &&
+                table.size(1) > 0 && table.size(1) <= 131072, "invalid raw request metadata");
+    TORCH_CHECK(ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong,
+                "request IDs must be int32 or int64");
+    std::vector<at::Tensor> raw = {topk, ids.scalar_type() == at::kLong ? ids.view(at::kInt) : ids,
+        lengths, cumulative, table};
+    for (const auto& t : raw) {
+        TORCH_CHECK(t.scalar_type() == at::kInt && t.is_contiguous() && t.device() == topk.device(),
+                    "raw lookup inputs must be contiguous int32 tensors on the same device");
+    }
+    const auto options = topk.options();
+    auto expanded = at::empty({rows, 2048}, options);
+    auto metadata = at::empty({rows}, options);
+    auto prepared = at::empty({rows * (2048 + 6) + tokens * (2048 + 7 + table.size(1))}, options);
+    auto result = dsa_lookup_plan_impl(index, reverse, free_slots, free_head,
+        metadata, expanded, metadata, metadata, metadata, rows, mtp,
+        metadata, tokens, cache_stride, raw, invalidate ? 2 : 1, prepared);
+    return {std::get<0>(result), std::get<1>(result), std::get<2>(result), std::get<3>(result),
+        std::get<4>(result), std::get<5>(result), std::get<6>(result), std::get<7>(result), prepared};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup(
+    at::Tensor& token_position_to_resident_slot,
+    at::Tensor& resident_slot_to_token_position,
+    at::Tensor& free_resident_slots,
+    at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& topk_token_positions,
+    const at::Tensor& request_modes,
+    const at::Tensor& sequence_tail_block_starts,
+    const at::Tensor& resident_tail_block_starts,
+    int64_t num_requests,
+    int64_t mtp)
+{
+    auto result = dsa_lookup_plan(token_position_to_resident_slot,
+        resident_slot_to_token_position, free_resident_slots, free_list_state,
+        request_pool_indices, topk_token_positions, request_modes,
+        sequence_tail_block_starts, resident_tail_block_starts, num_requests, mtp,
+        request_pool_indices, 0, 0);
+    return {std::get<0>(result), std::get<1>(result), std::get<2>(result)};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,

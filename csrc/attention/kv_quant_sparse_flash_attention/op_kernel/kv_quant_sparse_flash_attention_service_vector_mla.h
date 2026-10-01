@@ -38,6 +38,20 @@ public:
     bool NO_AMLA = true;
 
     __aicore__ inline QSFAVectorService(){};
+    __aicore__ inline void InitOffload(GM_ADDR query, GM_ADDR membership, GM_ADDR table, GM_ADDR prefix)
+    {
+        if (tilingData->baseParams.hostKvAddress == 0) {
+            return;
+        }
+        offloadQueryGm_.SetGlobalBuffer((__gm__ int32_t *)query);
+        offloadMembershipGm_.SetGlobalBuffer((__gm__ int16_t *)membership);
+        hostBlockTableGm_.SetGlobalBuffer((__gm__ int32_t *)table);
+        stablePrefixGm_.SetGlobalBuffer((__gm__ int32_t *)prefix);
+        hostKvGm_.SetGlobalBuffer((__gm__ KV_T *)tilingData->baseParams.hostKvAddress);
+    }
+    __aicore__ inline void PrefetchOffloadTile(const RunInfo &runInfo, int64_t topkBase,
+                                             int64_t begin, int64_t end);
+
     __aicore__ inline void ProcessVec1L(const RunInfo &info);
     __aicore__ inline void ProcessVec2L(const RunInfo &info);
     __aicore__ inline void InitBuffers(TPipe *pipe);
@@ -170,6 +184,9 @@ private:
 
     GlobalTensor<K_ROPE_T> kvMergeGm_;
     GlobalTensor<K_ROPE_T> keyRopeGm_;
+    GlobalTensor<int32_t> offloadQueryGm_, hostBlockTableGm_, stablePrefixGm_;
+    GlobalTensor<int16_t> offloadMembershipGm_;
+    GlobalTensor<KV_T> hostKvGm_;
     GlobalTensor<KV_T> keyGm_;
     GlobalTensor<int32_t> topkGm_;
     GlobalTensor<int32_t> kvValidSizeGm_;
@@ -851,6 +868,61 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResult(int64_t mte2S
     SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF2_FLAG);
 }
 
+// Fill every allocated miss in this tile, including ranks after attention padding.
+// Lookup allocates distinct slots for misses in different query rows/ranks.
+template <typename QSFAT>
+__aicore__ inline void QSFAVectorService<QSFAT>::PrefetchOffloadTile(
+    const RunInfo &runInfo, int64_t topkBase, int64_t begin, int64_t end)
+{
+    const auto &params = tilingData->baseParams;
+    if (params.hostKvAddress == 0) {
+        return;
+    }
+    constexpr int64_t PACKED_ROW_BYTES = 656;
+    constexpr int64_t PADDED_ROW_BYTES = 672;
+    constexpr int64_t COPY_BATCH_ROWS = 32;
+    const int64_t row = topkBase / constInfo.sparseBlockCount;
+    const int64_t memberBase = row * params.membershipRowStride +
+        params.membershipControlOffset - constInfo.sparseBlockCount;
+    const int32_t prefix = stablePrefixGm_.GetValue(row);
+    DataCopyExtParams copyParams{1, PACKED_ROW_BYTES, 0, 0, 0};
+    DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
+    int64_t destinations[COPY_BATCH_ROWS];
+    int64_t count = 0;
+    for (int64_t offset = begin; offset < end; ++offset) {
+        const int64_t rank = runInfo.s2Idx * constInfo.s2BaseSize + offset;
+        const int32_t token = offloadQueryGm_.GetValue(topkBase + rank);
+        const int32_t encoded = offloadMembershipGm_.GetValue(memberBase + rank);
+        if (encoded < 0 && token >= 0 && token < prefix &&
+            token / constInfo.kvCacheBlockSize < params.hostTableColumns) {
+            const int64_t page = hostBlockTableGm_.GetValue(row * params.hostTableColumns +
+                token / constInfo.kvCacheBlockSize);
+            if (page >= 0 && page < params.hostBlockCount) {
+                const int64_t slot = -encoded - 1;
+                const int64_t destination = GetKeyBNBOffset(slot, runInfo, runInfo.curActualSeqLenOri);
+                if (destination >= 0) {
+                    destinations[count] = destination;
+                    const int64_t source = page * constInfo.kvCacheBlockSize + token % constInfo.kvCacheBlockSize;
+                    DataCopyPad(kvMergUb_[count * PADDED_ROW_BYTES],
+                        hostKvGm_[source * PACKED_ROW_BYTES], copyParams, padParams);
+                    ++count;
+                }
+            }
+        }
+        if (count == COPY_BATCH_ROWS || (offset + 1 == end && count != 0)) {
+            SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+            WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+            for (int64_t i = 0; i < count; ++i) {
+                DataCopyPad(keyGm_[destinations[i] * PACKED_ROW_BYTES],
+                    kvMergUb_[i * PADDED_ROW_BYTES], copyParams);
+            }
+            SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+            count = 0;
+        }
+    }
+}
+
 // b s1 k
 template <typename QSFAT>
 __aicore__ inline void QSFAVectorService<QSFAT>::MergeKv(const RunInfo &runInfo)
@@ -873,13 +945,18 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKv(const RunInfo &runInfo)
     int64_t qsfaS2IdxArray0 = -1;
     int64_t qsfaS2IdxArray1 = -1;
     bool qsfaNeedWaitMte3ToMte2 = true;
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
     int64_t qsfaS2GmStartOffset = GetSubBlockIdx() == 0 ? 0 : CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize;
     int64_t qsfaS2GmLimit = GetSubBlockIdx() == 0 ? CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize: s2ProcessSize;
     if (qsfaS2GmLimit > s2ProcessSize) {
         qsfaS2GmLimit = s2ProcessSize;
     }
+    if (tilingData->baseParams.hostKvAddress != 0) {
+        SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+        PrefetchOffloadTile(runInfo, topkGmBaseOffset, qsfaS2GmStartOffset, qsfaS2GmLimit);
+    }
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
     for (int64_t s2GmOffsetArray = qsfaS2GmStartOffset; s2GmOffsetArray < qsfaS2GmLimit; s2GmOffsetArray += 2 *
         constInfo.sparseBlockSize) {
         if (qsfaNeedWaitMte3ToMte2) {

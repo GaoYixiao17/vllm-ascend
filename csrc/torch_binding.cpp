@@ -3184,6 +3184,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor resident_slots, Tensor miss_mask, Tensor attention_slots)"
     );
     ops.impl("dsa_lookup", torch::kPrivateUse1, &vllm_ascend::dsa_lookup);
+    ops.def(
+        "dsa_lookup_plan(Tensor(a!) token_position_to_resident_slot,"
+        " Tensor(b!) resident_slot_to_token_position, Tensor(c!) free_resident_slots,"
+        " Tensor(d!) free_list_state, Tensor request_pool_indices, Tensor topk_token_positions,"
+        " Tensor request_modes, Tensor sequence_tail_block_starts, Tensor resident_tail_block_starts,"
+        " int num_requests, int mtp, Tensor plan_rows, int plan_tokens, int cache_stride)"
+        " -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
+    );
+    ops.impl("dsa_lookup_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_plan);
+    ops.def("dsa_lookup_prepare_plan(Tensor(a!) index, Tensor(b!) reverse, Tensor(c!) free_slots, "
+            "Tensor(d!) free_head, Tensor topk, Tensor ids, Tensor lengths, Tensor cumulative, "
+            "Tensor table, int mtp, int cache_stride, bool invalidate) -> Tensor[]");
+    ops.impl("dsa_lookup_prepare_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_prepare_plan);
 
     ops.def(
         "dsa_lookup_functional(Tensor token_position_to_resident_slot,"
@@ -3291,6 +3304,33 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention);
+
+    ops.def(
+        "npu_kv_quant_sparse_flash_attention_offload(Tensor query, Tensor(a!) key, Tensor(a!) value,"
+        "                                    Tensor sparse_indices, float scale_value, *,"
+        "                                    int key_quant_mode=1, int value_quant_mode=1,"
+        "                                    Tensor? key_dequant_scale=None,"
+        "                                    Tensor? value_dequant_scale=None,"
+        "                                    Tensor? block_table=None,"
+        "                                    Tensor? actual_seq_lengths_query=None,"
+        "                                    Tensor? actual_seq_lengths_kv=None,"
+        "                                    int sparse_block_size=1,"
+        "                                    str layout_query='BSND', str layout_kv='BSND',"
+        "                                    int sparse_mode=3,"
+        "                                    int pre_tokens=9223372036854775807,"
+        "                                    int next_tokens=9223372036854775807,"
+        "                                    int attention_mode=2,"
+        "                                    int quant_scale_repo_mode=1,"
+        "                                    int tile_size=128,"
+        "                                    int rope_head_dim=64,"
+        "                                    bool return_softmax_lse=False,"
+        " Tensor? offload_query=None, Tensor? offload_membership=None,"
+        " Tensor? host_block_table=None, Tensor? stable_prefix_lens=None,"
+        " int host_kv_address=0, int host_block_count=0, int membership_control_offset=0)"
+        " -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
+    );
+    ops.impl("npu_kv_quant_sparse_flash_attention_offload", torch::kPrivateUse1,
+             &vllm_ascend::npu_kv_quant_sparse_flash_attention_offload);
 
     ops.def(
         "dispatch_ffn_combine(Tensor x, Tensor[] weight1, Tensor[] weight2, Tensor expert_idx,"
@@ -3805,7 +3845,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor full_k_rope, Tensor full_kv_cache, Tensor full_kv_block_table, "
         "Tensor full_kv_actual_seq, Tensor full_q_actual_seq, "
         "float scale_value, int sparse_block_size, int selection_topk_block_size, *, "
-        "str layout_query='TND', str layout_kv='PA_BSND', int sparse_mode=3) -> Tensor"
+        "str layout_query='TND', str layout_kv='PA_BSND', int sparse_mode=3, Tensor? query_rope=None, int output_tokens=0) -> Tensor"
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);

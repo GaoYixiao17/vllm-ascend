@@ -18,6 +18,14 @@ constexpr uint32_t MAX_QUERY_ROWS = 4U;
 constexpr uint32_t MAX_METADATA_ROWS = 512U;
 constexpr uint32_t INDEX_TILE_COUNT = INDEX_SIZE / INDEX_TILE_LEN;  // 8
 constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B cache line（16 int32）
+constexpr uint32_t PLAN_STORAGE = 16400U;
+constexpr uint32_t PLAN_CONTROL = 16384U;
+constexpr uint32_t PLAN_BEGIN = PLAN_CONTROL - QUERY_COUNT;
+constexpr uint32_t PLAN_STATUS = QUERY_COUNT + 16U;
+constexpr uint32_t PLAN_PAGE = 128U;
+constexpr int16_t PLAN_READY = 0x5A4D;
+constexpr int16_t PLAN_EXTERNAL = 0x5A45;
+constexpr int16_t PLAN_DIRECT = 0x5A44;
 constexpr int32_t NOT_FOUND = -1;
 constexpr int32_t DENSE_ROW_MODE = 1;
 constexpr int32_t SPARSE_ROW_MODE = 2;
@@ -43,6 +51,9 @@ public:
                                 GM_ADDR residentSlots,
                                 GM_ADDR missMask,
                                 GM_ADDR attentionSlots,
+                                GM_ADDR planRows, GM_ADDR planMembership, GM_ADDR planIndices,
+                                GM_ADDR planTable, GM_ADDR planLengths, GM_ADDR planStatus,
+                                uint32_t planTokens, uint32_t cacheStride,
                                 uint32_t numRequests,
                                 uint32_t poolCapacity,
                                 uint32_t rowsPerRequest,
@@ -52,6 +63,14 @@ public:
                                 uint32_t freeHeadStride,
                                 TPipe* pipe)
     {
+        planTokens_ = planTokens;
+        cacheStride_ = cacheStride;
+        planRowsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planRows), numRequests);
+        planMembershipGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(planMembership));
+        planIndicesGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planIndices));
+        planTableGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planTable));
+        planLengthsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planLengths));
+        planStatusGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planStatus));
         pipe_ = pipe;
         numRequests_ = numRequests;
         poolCapacity_ = poolCapacity;
@@ -85,6 +104,7 @@ public:
             reinterpret_cast<__gm__ int32_t*>(attentionSlots),
             static_cast<uint64_t>(numRequests_) * QUERY_COUNT);
 
+        if (planTokens_ != 0U) { pipe_->InitBuffer(planBuf_, QUERY_HALF * sizeof(int16_t)); }
         pipe_->InitBuffer(queryBuf_, rowsPerGroup_ * QUERY_HALF * sizeof(int32_t));
         pipe_->InitBuffer(freeResidentSlotsBuf_, FREE_SLOT_HALF * sizeof(int32_t));
         pipe_->InitBuffer(tokenPositionToResidentSlotBufA_, INDEX_TILE_LEN * sizeof(int32_t));
@@ -101,8 +121,185 @@ public:
                           static_cast<uint64_t>(metadataStride_) * 4U * sizeof(int32_t));
     }
 
+    __aicore__ inline void InitPreparation(GM_ADDR rawTopk, GM_ADDR rawIds,
+        GM_ADDR rawLengths, GM_ADDR rawCumulative, GM_ADDR rawTable,
+        GM_ADDR prepared, uint32_t mode, uint32_t columns, uint32_t idWordStride) {
+        prepareMode_ = mode;
+        idWordStride_ = idWordStride;
+        tableColumns_ = columns;
+        if (mode == 0U) { return; }
+        rawTopkGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rawTopk));
+        rawIdsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rawIds));
+        rawLengthsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rawLengths));
+        rawCumulativeGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rawCumulative));
+        rawTableGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rawTable));
+        auto ptr = reinterpret_cast<__gm__ int32_t*>(prepared);
+        topkTokenPositionsGm_.SetGlobalBuffer(ptr); ptr += numRequests_ * QUERY_COUNT;
+        requestPoolIndicesGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        requestModesGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        sequenceTailBlockStartsGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        residentTailBlockStartsGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        planRowsGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        maintainModesGm_.SetGlobalBuffer(ptr); ptr += numRequests_;
+        compactQueryGm_.SetGlobalBuffer(ptr); ptr += planTokens_ * QUERY_COUNT;
+        currentSlotsGm_.SetGlobalBuffer(ptr); ptr += planTokens_;
+        commonGm_.SetGlobalBuffer(ptr); ptr += planTokens_ * 6U;
+        compactTableGm_.SetGlobalBuffer(ptr);
+    }
+
+    __aicore__ inline int32_t ReadRawPool(uint32_t request) {
+        if (idWordStride_ == 2U && rawIdsGm_.GetValue(request * 2U + 1U) != 0) { return NOT_FOUND; }
+        const int32_t id = rawIdsGm_.GetValue(request * idWordStride_);
+        return id > 0 && static_cast<uint32_t>(id) <= poolCapacity_ ? id - 1 : NOT_FOUND;
+    }
+
+    // Exact-size DMA stores avoid scalar-cache aliasing between adjacent rows.
+    __aicore__ inline void StoreMetadata(GlobalTensor<int32_t>& gm, uint32_t offset, int32_t value) {
+        auto scratch = missBuf_.Get<int32_t>();
+        scratch.SetValue(0, value);
+        SyncPipelines<HardEvent::S_MTE3>();
+        DataCopyExtParams p{1U, sizeof(int32_t), 0U, 0U, 0U};
+        DataCopyPad(gm[offset], scratch, p);
+        DrainOutputs();
+    }
+
+    __aicore__ inline void Prepare() {
+        auto values = queryBuf_.Get<int32_t>();
+        auto scratch = helperBuf_.Get<int32_t>();
+        auto other = deltaBuf_.Get<int32_t>();
+        auto mask = maskBuf_.Get<uint8_t>();
+        const uint32_t requests = numRequests_ / rowsPerRequest_;
+        // All source metadata is immutable. Each job owns one TopK half.
+        for (uint32_t job = GetBlockIdx(); job < numRequests_ * 2U; job += GetBlockNum()) {
+            const uint32_t row = job / 2U, half = job % 2U;
+            const uint32_t req = row / rowsPerRequest_, local = row % rowsPerRequest_;
+            const int32_t start = req == 0U ? 0 : rawCumulativeGm_.GetValue(req - 1U);
+            const int32_t end = rawCumulativeGm_.GetValue(req);
+            const int32_t token = start + local;
+            const bool present = token >= 0 && token < end && static_cast<uint32_t>(token) < planTokens_;
+            const int32_t pool = ReadRawPool(req);
+            const int32_t length = rawLengthsGm_.GetValue(req);
+            const int32_t prefix = length > end - start ? length - (end - start) : 0;
+            const int32_t limit = length - (end - start) + local + 1;
+            const bool active = present && pool >= 0 && static_cast<uint32_t>(pool) < poolCapacity_;
+            if (active && limit > 0) {
+                DataCopy(values, rawTopkGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], QUERY_HALF);
+                SyncPipelines<HardEvent::MTE2_V>();
+                const int32_t upper = limit < static_cast<int32_t>(INDEX_SIZE) ? limit - 1 : INDEX_SIZE - 1;
+                Relu(scratch, values, QUERY_HALF);
+                Adds(other, scratch, -upper, QUERY_HALF);
+                Relu(other, other, QUERY_HALF);
+                Sub(scratch, scratch, other, QUERY_HALF);
+                Compare(mask, values, scratch, CMPMODE::EQ, QUERY_HALF);
+                Duplicate(other, NOT_FOUND, QUERY_HALF);
+                PipeBarrier<PIPE_V>();
+                auto vf = values.ReinterpretCast<float>();
+                auto nf = other.ReinterpretCast<float>();
+                Select(vf, mask, vf, nf, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+            } else { Duplicate(values, NOT_FOUND, QUERY_HALF); }
+            SyncPipelines<HardEvent::V_MTE3>();
+            DataCopy(topkTokenPositionsGm_[static_cast<uint64_t>(row) * QUERY_COUNT + half * QUERY_HALF], values, QUERY_HALF);
+            if (present) {
+                DataCopy(compactQueryGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], values, QUERY_HALF);
+            }
+            DrainOutputs();
+            if (half != 0U) { continue; }
+            StoreMetadata(requestPoolIndicesGm_, row, active ? pool : NOT_FOUND);
+            StoreMetadata(requestModesGm_, row, active ? SPARSE_ROW_MODE : 0);
+            StoreMetadata(sequenceTailBlockStartsGm_, row, active ? prefix : 0);
+            StoreMetadata(residentTailBlockStartsGm_, row, slotCount_);
+            StoreMetadata(planRowsGm_, row, present ? token : NOT_FOUND);
+            StoreMetadata(maintainModesGm_, row, active ? 3 : 0);
+            if (!present) { continue; }
+            const int32_t sink = token / rowsPerRequest_ * cacheStride_ + slotCount_ + rowsPerRequest_ + token % rowsPerRequest_;
+            StoreMetadata(currentSlotsGm_, token, active ? pool * cacheStride_ + slotCount_ + local : sink);
+            StoreMetadata(commonGm_, token, length);
+            const int32_t rawId = rawIdsGm_.GetValue(req * idWordStride_);
+            StoreMetadata(commonGm_, planTokens_ + token * 2U, rawId);
+            StoreMetadata(commonGm_, planTokens_ + token * 2U + 1U,
+                idWordStride_ == 2U ? rawIdsGm_.GetValue(req * 2U + 1U) : (rawId < 0 ? -1 : 0));
+            StoreMetadata(commonGm_, 3U * planTokens_ + token, prefix);
+            StoreMetadata(commonGm_, 4U * planTokens_ + token, limit);
+            StoreMetadata(commonGm_, 5U * planTokens_ + token, token + 1);
+            for (uint32_t col = 0; col < tableColumns_; col += QUERY_HALF) {
+                const uint32_t count = tableColumns_ - col < QUERY_HALF ? tableColumns_ - col : QUERY_HALF;
+                DataCopyExtParams p{1U, count * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U};
+                DataCopyPadExtParams<int32_t> pad{false, 0U, 0U, 0};
+                DataCopyPad(values, rawTableGm_[static_cast<uint64_t>(req) * tableColumns_ + col], p, pad);
+                SyncPipelines<HardEvent::MTE2_MTE3>();
+                DataCopyPad(compactTableGm_[static_cast<uint64_t>(token) * tableColumns_ + col], values, p);
+                DrainOutputs();
+            }
+        }
+        if (prepareMode_ == 2U) {
+            const uint32_t chunks = INDEX_TILE_COUNT + slotCount_ / QUERY_HALF;
+            auto invalidValues = tokenPositionToResidentSlotBufA_.Get<int32_t>();
+            for (uint32_t job = GetBlockIdx(); job < requests * chunks; job += GetBlockNum()) {
+                const uint32_t req = job / chunks, chunk = job % chunks;
+                const int32_t start = req == 0U ? 0 : rawCumulativeGm_.GetValue(req - 1U);
+                const int32_t end = rawCumulativeGm_.GetValue(req);
+                const int32_t pool = ReadRawPool(req);
+                if (start >= end || start >= static_cast<int32_t>(planTokens_) || pool < 0 ||
+                    static_cast<uint32_t>(pool) >= poolCapacity_) { continue; }
+                const int32_t length = rawLengthsGm_.GetValue(req);
+                const int32_t cutoff = length > end - start ? length - (end - start) : 0;
+                const bool forward = chunk < INDEX_TILE_COUNT;
+                const uint32_t pos = forward ? chunk * INDEX_TILE_LEN : (chunk - INDEX_TILE_COUNT) * QUERY_HALF;
+                if (forward) {
+                    if (pos + INDEX_TILE_LEN <= static_cast<uint32_t>(cutoff)) { continue; }
+                    const uint64_t base = static_cast<uint64_t>(pool) * INDEX_SIZE + pos;
+                    const uint32_t first = cutoff > static_cast<int32_t>(pos) ? cutoff - pos : 0U;
+                    if (first != 0U) {
+                        DataCopy(invalidValues, tokenPositionToResidentSlotGm_[base], INDEX_TILE_LEN);
+                        SyncPipelines<HardEvent::MTE2_S>();
+                    }
+                    // Preserve the prefix of the boundary tile. At most seven
+                    // scalar elements precede the next aligned vector store.
+                    const uint32_t aligned = (first + 7U) / 8U * 8U;
+                    for (uint32_t i = first; i < aligned; ++i) { invalidValues.SetValue(i, NOT_FOUND); }
+                    SyncPipelines<HardEvent::S_V>();
+                    if (aligned < INDEX_TILE_LEN) {
+                        Duplicate(invalidValues[aligned], NOT_FOUND, INDEX_TILE_LEN - aligned);
+                    }
+                    SyncPipelines<HardEvent::S_MTE3>();
+                    SyncPipelines<HardEvent::V_MTE3>();
+                    DataCopy(tokenPositionToResidentSlotGm_[base], invalidValues, INDEX_TILE_LEN);
+                    DrainOutputs();
+                    continue;
+                }
+                auto gm = residentSlotToTokenPositionGm_;
+                const uint64_t base = static_cast<uint64_t>(pool) * slotCount_ + pos;
+                DataCopy(values, gm[base], QUERY_HALF);
+                SyncPipelines<HardEvent::MTE2_V>();
+                {
+                    Duplicate(other, static_cast<int32_t>(0x3fffffff), QUERY_HALF);
+                    auto sv = scratch.ReinterpretCast<uint16_t>();
+                    auto vv = values.ReinterpretCast<uint16_t>();
+                    auto ov = other.ReinterpretCast<uint16_t>();
+                    And(sv, vv, ov, QUERY_HALF * 2U);
+                }
+                Adds(scratch, scratch, 1 - cutoff, QUERY_HALF);
+                Relu(scratch, scratch, QUERY_HALF);
+                CompareScalar(mask, scratch, static_cast<int32_t>(0), CMPMODE::EQ, QUERY_HALF);
+                Duplicate(other, NOT_FOUND, QUERY_HALF);
+                PipeBarrier<PIPE_V>();
+                auto vf = values.ReinterpretCast<float>();
+                auto nf = other.ReinterpretCast<float>();
+                Select(vf, mask, vf, nf, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+                SyncPipelines<HardEvent::V_MTE3>();
+                DataCopy(gm[base], values, QUERY_HALF);
+                DrainOutputs();
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+        // Lookup reads other cores' prepared rows and the invalidated state.
+        // Every block reaches this once, including blocks without active rows.
+        SyncAll();
+    }
+
     __aicore__ inline void Process()
     {
+        if (prepareMode_ != 0U) { Prepare(); }
         auto metadata = metadataBuf_.Get<int32_t>();
         if (UseMetadataBuffer()) {
             DataCopy(metadata, requestModesGm_, numRequests_);
@@ -191,6 +388,7 @@ private:
             Duplicate(mappedTailTile, NOT_FOUND, QUERY_HALF);
             const int32_t mode = ReadMetadata(requestModesGm_, 0U, row);
             const int32_t rowPool = ReadMetadata(requestPoolIndicesGm_, 1U, row);
+            if (planTokens_ != 0U) { InitializePlan(row, half, rowPool); }
             if (mode != SPARSE_ROW_MODE) {
                 WriteNonSparseRow(queryReqBase, mode, queryTile, outTile, missTile, mappedTailTile);
                 DrainOutputs();
@@ -320,8 +518,92 @@ private:
             DataCopy(residentSlotsGm_[queryReqBase], outTile, QUERY_HALF);
             DataCopy(missMaskGm_[queryReqBase], missTile, QUERY_HALF);
             DataCopy(attentionSlotsGm_[queryReqBase], mappedTailTile, QUERY_HALF);
+            if (planTokens_ != 0U) {
+                WritePlan(firstRow + q, half, queryTile, mappedTailTile, missTile);
+            }
             freeListStateGm_.SetValue(freeHeadOffset, freeListState);
         }
+        DrainOutputs();
+    }
+
+    // Each expanded row maps to at most one compact query. The two halves
+    // write disjoint plan ranges; only half zero initializes controls/layout.
+    __aicore__ inline void InitializePlan(uint32_t row, uint32_t half, int32_t pool) {
+        const int32_t token = planRowsGm_.GetValue(row);
+        if (token < 0 || static_cast<uint32_t>(token) >= planTokens_) { return; }
+        auto scratch = helperBuf_.Get<int32_t>();
+        auto packed = planBuf_.Get<int16_t>();
+        Duplicate(packed, static_cast<int16_t>(0), QUERY_HALF);
+        Duplicate(scratch, NOT_FOUND, QUERY_HALF);
+        SyncPipelines<HardEvent::V_MTE3>();
+        const uint64_t base = static_cast<uint64_t>(token) * PLAN_STORAGE;
+        DataCopy(planMembershipGm_[base + PLAN_BEGIN + half * QUERY_HALF], packed, QUERY_HALF);
+        DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], scratch, QUERY_HALF);
+        DrainOutputs();
+        if (half != 0U) { return; }
+        for (uint32_t offset = 0; offset < PLAN_BEGIN; offset += QUERY_HALF) {
+            DataCopy(planMembershipGm_[base + offset], packed, QUERY_HALF);
+        }
+        DrainOutputs();
+        packed.SetValue(0, PLAN_READY);
+        packed.SetValue(1, PLAN_EXTERNAL);
+        packed.SetValue(2, QUERY_COUNT);
+        packed.SetValue(3, PLAN_BEGIN);
+        packed.SetValue(4, pool >= 0 ? pool : 0);
+        packed.SetValue(5, PLAN_DIRECT);
+        packed.SetValue(6, cacheStride_);
+        SyncPipelines<HardEvent::S_MTE3>();
+        DataCopy(planMembershipGm_[base + PLAN_CONTROL], packed, 16U);
+        Duplicate(scratch, static_cast<int32_t>(0), QUERY_HALF);
+        SyncPipelines<HardEvent::V_MTE3>();
+        const uint64_t statusBase = static_cast<uint64_t>(token) * PLAN_STATUS;
+        DataCopy(planStatusGm_[statusBase], scratch, QUERY_HALF);
+        DataCopy(planStatusGm_[statusBase + QUERY_HALF], scratch, QUERY_HALF);
+        DataCopy(planStatusGm_[statusBase + QUERY_COUNT], scratch, 16U);
+        DrainOutputs();
+        const uint32_t pages = cacheStride_ / PLAN_PAGE;
+        const int32_t physicalPool = pool >= 0 ? pool : 0;
+        CreateVecIndex(scratch, physicalPool * static_cast<int32_t>(pages), QUERY_HALF);
+        SyncPipelines<HardEvent::V_MTE3>();
+        DataCopyExtParams params{1U, pages * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U};
+        DataCopyPad(planTableGm_[static_cast<uint64_t>(token) * pages], scratch, params);
+        DrainOutputs();
+        scratch.SetValue(0, cacheStride_);
+        SyncPipelines<HardEvent::S_MTE3>();
+        DataCopyExtParams lengthParams{1U, sizeof(int32_t), 0U, 0U, 0U};
+        DataCopyPad(planLengthsGm_[token], scratch, lengthParams);
+        DrainOutputs();
+    }
+
+    __aicore__ inline void WritePlan(uint32_t row, uint32_t half,
+        LocalTensor<int32_t>& query, LocalTensor<int32_t>& slots, LocalTensor<int32_t>& misses) {
+        const int32_t token = planRowsGm_.GetValue(row);
+        if (token < 0 || static_cast<uint32_t>(token) >= planTokens_) { return; }
+        auto encoded = helperBuf_.Get<int32_t>();
+        auto negative = deltaBuf_.Get<int32_t>();
+        auto mask = maskBuf_.Get<uint8_t>();
+        auto packed = planBuf_.Get<int16_t>();
+        Adds(encoded, slots, static_cast<int32_t>(1), QUERY_HALF);
+        PipeBarrier<PIPE_V>();
+        Muls(negative, encoded, static_cast<int32_t>(-1), QUERY_HALF);
+        CompareScalar(mask, misses, static_cast<int32_t>(0), CMPMODE::EQ, QUERY_HALF);
+        PipeBarrier<PIPE_V>();
+        auto ef = encoded.ReinterpretCast<float>();
+        auto nf = negative.ReinterpretCast<float>();
+        Select(ef, mask, ef, nf, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+        CompareScalar(mask, query, NOT_FOUND, CMPMODE::EQ, QUERY_HALF);
+        Duplicate(negative, static_cast<int32_t>(0), QUERY_HALF);
+        PipeBarrier<PIPE_V>();
+        Select(ef, mask, nf, ef, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+        PipeBarrier<PIPE_V>();
+        Cast(packed, encoded, RoundMode::CAST_NONE, QUERY_HALF);
+        Duplicate(negative, NOT_FOUND, QUERY_HALF);
+        PipeBarrier<PIPE_V>();
+        auto sf = slots.ReinterpretCast<float>();
+        Select(ef, mask, nf, sf, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+        SyncPipelines<HardEvent::V_MTE3>();
+        DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * PLAN_STORAGE + PLAN_BEGIN + half * QUERY_HALF], packed, QUERY_HALF);
+        DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], encoded, QUERY_HALF);
         DrainOutputs();
     }
 
@@ -394,6 +676,11 @@ private:
         DataCopy(residentSlotsGm_[queryReqBase], outTile, QUERY_HALF);
         DataCopy(missMaskGm_[queryReqBase], missTile, QUERY_HALF);
         DataCopy(attentionSlotsGm_[queryReqBase], queryTile, QUERY_HALF);
+        if (planTokens_ != 0U) {
+            WritePlan(static_cast<uint32_t>(queryReqBase / QUERY_COUNT),
+                      static_cast<uint32_t>(queryReqBase % QUERY_COUNT) / QUERY_HALF,
+                      queryTile, queryTile, missTile);
+        }
         SyncPipelines<HardEvent::MTE3_V>();
     }
 
@@ -411,6 +698,13 @@ private:
         WaitFlag<event>(eventId);
     }
 
+    GlobalTensor<int32_t> planRowsGm_, planIndicesGm_, planTableGm_, planLengthsGm_, planStatusGm_;
+    GlobalTensor<int16_t> planMembershipGm_;
+    TBuf<TPosition::VECOUT> planBuf_;
+    uint32_t planTokens_, cacheStride_;
+    uint32_t prepareMode_ = 0U, tableColumns_ = 0U, idWordStride_ = 1U;
+    GlobalTensor<int32_t> rawTopkGm_, rawIdsGm_, rawLengthsGm_, rawCumulativeGm_, rawTableGm_;
+    GlobalTensor<int32_t> compactQueryGm_, currentSlotsGm_, commonGm_, compactTableGm_, maintainModesGm_;
     TPipe* pipe_;
     TBuf<TPosition::VECIN>   queryBuf_;
     TBuf<TPosition::VECIN>   freeResidentSlotsBuf_;
@@ -438,11 +732,13 @@ private:
 extern "C" __global__ __aicore__ void dsa_lookup(
     GM_ADDR tokenPositionToResidentSlot, GM_ADDR residentSlotToTokenPosition, GM_ADDR freeResidentSlots, GM_ADDR freeListState,
     GM_ADDR requestPoolIndices, GM_ADDR topkTokenPositions, GM_ADDR requestModes,
-    GM_ADDR sequenceTailBlockStarts, GM_ADDR residentTailBlockStarts,
+    GM_ADDR sequenceTailBlockStarts, GM_ADDR residentTailBlockStarts, GM_ADDR planRows,
+    GM_ADDR rawTopk, GM_ADDR rawIds, GM_ADDR rawLengths, GM_ADDR rawCumulative, GM_ADDR rawTable,
     GM_ADDR residentSlots, GM_ADDR missMask, GM_ADDR attentionSlots,
     GM_ADDR tokenPositionToResidentSlotRef, GM_ADDR residentSlotToTokenPositionRef,
     GM_ADDR freeResidentSlotsRef, GM_ADDR freeListStateRef,
-    GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR planMembership, GM_ADDR planIndices, GM_ADDR planTable, GM_ADDR planLengths, GM_ADDR planStatus,
+    GM_ADDR prepared, GM_ADDR workspace, GM_ADDR tiling)
 {
     (void)tokenPositionToResidentSlotRef;
     (void)residentSlotToTokenPositionRef;
@@ -455,8 +751,12 @@ extern "C" __global__ __aicore__ void dsa_lookup(
     op.Init(tokenPositionToResidentSlot, residentSlotToTokenPosition, freeResidentSlots, freeListState, requestPoolIndices,
             topkTokenPositions, requestModes, sequenceTailBlockStarts, residentTailBlockStarts,
             residentSlots, missMask, attentionSlots,
+            planRows, planMembership, planIndices, planTable, planLengths, planStatus,
+            tilingData.planTokens, tilingData.cacheStride,
             tilingData.numRequests, tilingData.poolCapacity,
             tilingData.rowsPerRequest, tilingData.rowsPerGroup, tilingData.slotCount,
             tilingData.freeSlotCount, tilingData.freeHeadStride, &pipe);
+    op.InitPreparation(rawTopk, rawIds, rawLengths, rawCumulative, rawTable, prepared,
+                       tilingData.prepareMode, tilingData.tableColumns, tilingData.idWordStride);
     op.Process();
 }

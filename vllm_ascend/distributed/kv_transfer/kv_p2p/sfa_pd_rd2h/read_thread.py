@@ -366,9 +366,9 @@ class MembPullReadThread(threading.Thread):
         p_block_len = p_meta["block_len"]
         p_block_size_scale = p_meta.get("block_size_scale", [1] * len(p_base_addrs))
         main_tensor_count = int(p_meta.get("main_tensor_count", 2))
-        if main_tensor_count != 2 or len(p_base_addrs) < main_tensor_count:
+        if main_tensor_count not in (1, 2) or len(p_base_addrs) < main_tensor_count:
             raise RuntimeError(
-                f"MembPull P metadata for {layer_name} must expose two main K/V "
+                f"MembPull P metadata for {layer_name} must expose packed C8 or two main K/V "
                 f"tensors, got main_tensor_count={main_tensor_count}, "
                 f"total={len(p_base_addrs)}"
             )
@@ -380,7 +380,7 @@ class MembPullReadThread(threading.Thread):
         except IndexError as error:
             raise RuntimeError(f"MembPull shared CPU pool metadata is missing for {layer_name}") from error
         p_k_len = p_block_len[0] * p_block_size_scale[0]
-        p_v_len = p_block_len[1] * p_block_size_scale[1]
+        p_v_len = p_block_len[1] * p_block_size_scale[1] if main_tensor_count == 2 else 0
         if (p_k_len, p_v_len) != (d_k_len, d_v_len):
             raise RuntimeError(
                 f"MembPull main KV layout mismatch for {layer_name}: P=({p_k_len}, {p_v_len}), D=({d_k_len}, {d_v_len})"
@@ -449,9 +449,9 @@ class MembPullReadThread(threading.Thread):
             "pool_idx": pool_idx,
             "offload_id": offload_id,
             "p_k_base": p_base_addrs[0],
-            "p_v_base": p_base_addrs[1],
+            "p_v_base": p_base_addrs[1] if main_tensor_count == 2 else 0,
             "p_k_len": p_block_len[0] * p_block_size_scale[0],
-            "p_v_len": p_block_len[1] * p_block_size_scale[1],
+            "p_v_len": p_v_len,
             "k_cpu_ptr": k_cpu_ptr,
             "v_cpu_ptr": v_cpu_ptr,
             "indexer": indexer,
@@ -587,14 +587,15 @@ class MembPullReadThread(threading.Thread):
             peer_chunks.append(cp)
             local_chunks.append(cl)
             length_chunks.append(coalesced_lengths)
-            cp, cl, coalesced_lengths = _coalesce_desc(
-                p_v_base + p_main * p_v_len,
-                layer["v_cpu_ptr"] + d_main * p_v_len,
-                len_v,
-            )
-            peer_chunks.append(cp)
-            local_chunks.append(cl)
-            length_chunks.append(coalesced_lengths)
+            if p_v_len:
+                cp, cl, coalesced_lengths = _coalesce_desc(
+                    p_v_base + p_main * p_v_len,
+                    layer["v_cpu_ptr"] + d_main * p_v_len,
+                    len_v,
+                )
+                peer_chunks.append(cp)
+                local_chunks.append(cl)
+                length_chunks.append(coalesced_lengths)
 
         idx = layer["indexer"]
         if idx is not None and len(p_indexer_block_ids) != len(d_indexer_ids):

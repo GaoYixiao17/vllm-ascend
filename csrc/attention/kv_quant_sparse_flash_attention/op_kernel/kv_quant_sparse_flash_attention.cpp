@@ -62,6 +62,7 @@ using namespace AscendC;
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,               \
             actualSeqLengthsQuery, actualSeqLengthsKV,                                            \
 	    attentionOut, softmaxMax, softmaxSum, user, tiling_data, tiling, &tPipe);                 \
+        op.InitOffload(offloadQuery, offloadMembership, hostBlockTable, stablePrefixLens);          \
         op.Process();                                                                             \
     } while (0)
 #endif
@@ -120,7 +121,9 @@ template<int FLASH_DECODE, int PAGE_ATTENTION, int LAYOUT_T, int KV_LAYOUT_T, in
 kv_quant_sparse_flash_attention(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
                        __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale, __gm__ uint8_t* valueScale,
                        __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery,
-                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
+                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *offloadQuery,
+                       __gm__ uint8_t *offloadMembership, __gm__ uint8_t *hostBlockTable,
+                       __gm__ uint8_t *stablePrefixLens, __gm__ uint8_t *attentionOut,
                        __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
                        __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {

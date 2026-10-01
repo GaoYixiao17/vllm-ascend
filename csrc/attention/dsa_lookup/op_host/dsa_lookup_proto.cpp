@@ -65,6 +65,32 @@ static ge::graphStatus InferShapeDsaLookup(gert::InferShapeContext* context)
             return ge::GRAPH_FAILED;
         }
     }
+    const auto* attrs = context->GetAttrs();
+    OPS_LOG_E_IF_NULL(context, attrs, return ge::GRAPH_FAILED);
+    const auto* tokens = attrs->GetAttrPointer<int64_t>(2U);
+    const auto* stride = attrs->GetAttrPointer<int64_t>(3U);
+    OPS_LOG_E_IF_NULL(context, tokens, return ge::GRAPH_FAILED);
+    OPS_LOG_E_IF_NULL(context, stride, return ge::GRAPH_FAILED);
+    const int64_t widths[] = {16400, 2048, *stride / 128, 1, 2064};
+    for (uint32_t i = 0; i < 5; ++i) {
+        auto* shape = context->GetOutputShape(7U + i);
+        OPS_LOG_E_IF_NULL(context, shape, return ge::GRAPH_FAILED);
+        shape->SetDimNum(i == 3 ? 1 : 2);
+        shape->SetDim(0, *tokens);
+        if (i != 3) { shape->SetDim(1, widths[i]); }
+    }
+    const auto* mode = attrs->GetAttrPointer<int64_t>(4U);
+    OPS_LOG_E_IF_NULL(context, mode, return ge::GRAPH_FAILED);
+    auto* prepared = context->GetOutputShape(12U);
+    OPS_LOG_E_IF_NULL(context, prepared, return ge::GRAPH_FAILED);
+    prepared->SetDimNum(1);
+    int64_t preparedSize = 0;
+    if (*mode != 0) {
+        const auto* table = context->GetInputShape(14U);
+        OPS_LOG_E_IF_NULL(context, table, return ge::GRAPH_FAILED);
+        preparedSize = query_shape->GetDim(0) * (2048 + 6) + *tokens * (2048 + 7 + table->GetDim(1));
+    }
+    prepared->SetDim(0, preparedSize);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -73,6 +99,10 @@ static ge::graphStatus InferDataTypeDsaLookup(gert::InferDataTypeContext* contex
     OPS_ERR_IF(context == nullptr, OPS_LOG_E("DsaLookup", "InferDataTypeContext is nullptr."),
                return ge::GRAPH_FAILED);
 
+    for (uint32_t i = 0; i < 5; ++i) {
+        context->SetOutputDataType(7U + i, i == 0 ? ge::DT_INT16 : ge::DT_INT32);
+    }
+    context->SetOutputDataType(12U, ge::DT_INT32);
     context->SetOutputDataType(RESIDENT_SLOTS_OUTPUT, ge::DT_INT32);
     context->SetOutputDataType(MISS_MASK_OUTPUT, ge::DT_INT32);
     context->SetOutputDataType(ATTENTION_SLOTS_OUTPUT, ge::DT_INT32);

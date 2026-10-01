@@ -863,11 +863,11 @@ class AscendConfig:
 
     def _validate_sparse_c8_kv_offload_compatibility(self) -> None:
         if self.sparse_kv_offload_config.enabled and self.enable_sparse_sfa_c8:
-            raise NotImplementedError(
-                "Sparse KV offload does not support the sparse SFA C8 main "
-                "cache. Disable enable_sparse_sfa_c8; enable_sparse_li_c8 is "
-                "supported because the indexer cache remains device-resident."
-            )
+            cfg = self.sparse_kv_offload_config
+            if cfg.lookup_backend != "npu" or cfg.keep_device_kv_cache:
+                raise NotImplementedError(
+                    "C8 sparse offload requires lookup_backend='npu' and keep_device_kv_cache=false"
+                )
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
@@ -1485,6 +1485,10 @@ class SparseKVOffloadConfig:
     use_fused_overlap: bool = False
     # Overlap metadata-only Maintain with fused KV reads; join at group end.
     async_maintain: bool = False
+    # Prefetch IndexShare followers after the owner plan, then run resident SFA.
+    prefetch_shared_layers: bool = False
+    # Write Prolog's HBM tail to Host on a persistent stream; join after SFA.
+    async_host_writeback: bool = False
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1494,6 +1498,10 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
         if self.async_maintain and self.lookup_backend != "npu":
             raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='npu'")
+        if self.prefetch_shared_layers and self.lookup_backend != "npu":
+            raise ValueError("sparse_kv_offload_config.prefetch_shared_layers requires lookup_backend='npu'")
+        if self.async_host_writeback and self.lookup_backend != "npu":
+            raise ValueError("sparse_kv_offload_config.async_host_writeback requires lookup_backend='npu'")
         return self
 
     @classmethod

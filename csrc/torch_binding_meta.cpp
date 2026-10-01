@@ -501,6 +501,46 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, softmax_max, softmax_sum);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_offload_meta(
+    const at::Tensor &query,
+    const at::Tensor &key,
+    const at::Tensor &value,
+    const at::Tensor &sparse_indices,
+    double scale_value,
+    int64_t key_quant_mode,
+    int64_t value_quant_mode,
+    const c10::optional<at::Tensor> &key_dequant_scale,
+    const c10::optional<at::Tensor> &value_dequant_scale,
+    const c10::optional<at::Tensor> &block_table,
+    const c10::optional<at::Tensor> &actual_seq_lengths_query,
+    const c10::optional<at::Tensor> &actual_seq_lengths_kv,
+    int64_t sparse_block_size,
+    c10::string_view layout_query,
+    c10::string_view layout_kv,
+    int64_t sparse_mode,
+    int64_t pre_tokens,
+    int64_t next_tokens,
+    int64_t attention_mode,
+    int64_t quant_scale_repo_mode,
+    int64_t tile_size,
+    int64_t rope_head_dim,
+    bool return_softmax_lse,
+    const c10::optional<at::Tensor> &offload_query,
+    const c10::optional<at::Tensor> &offload_membership,
+    const c10::optional<at::Tensor> &host_block_table,
+    const c10::optional<at::Tensor> &stable_prefix_lens,
+    int64_t host_kv_address,
+    int64_t host_block_count,
+    int64_t membership_control_offset)
+{
+    return npu_kv_quant_sparse_flash_attention_meta(
+        query, key, value, sparse_indices, scale_value, key_quant_mode, value_quant_mode,
+        key_dequant_scale, value_dequant_scale, block_table, actual_seq_lengths_query,
+        actual_seq_lengths_kv, sparse_block_size, layout_query, layout_kv, sparse_mode,
+        pre_tokens, next_tokens, attention_mode, quant_scale_repo_mode, tile_size,
+        rope_head_dim, return_softmax_lse);
+}
+
 at::Tensor npu_fused_sparse_attention_overlap_meta(
     const at::Tensor &query,
     const at::Tensor &selection_k_rope,
@@ -519,14 +559,35 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode)
+    int64_t sparse_mode,
+    const c10::optional<at::Tensor> &query_rope,
+    int64_t output_tokens)
 {
+    if (query_rope.has_value()) {
+        const auto &rope = query_rope.value();
+        TORCH_CHECK(query.dim() == 3 && rope.dim() == 3,
+                    "separate queries must have rank 3 (TND)");
+        TORCH_CHECK(query.sym_size(0) == rope.sym_size(0) && query.sym_size(1) == rope.sym_size(1),
+                    "query and query_rope must have matching token and head dimensions");
+        TORCH_CHECK(query.device() == rope.device() && query.scalar_type() == rope.scalar_type(),
+                    "query and query_rope must have the same device and dtype");
+        TORCH_CHECK(full_k_rope.dim() > 0 && rope.sym_size(2) == full_k_rope.sym_size(full_k_rope.dim() - 1),
+                    "query_rope width must match full_k_rope");
+        TORCH_CHECK(query.sym_size(2) == full_kv_cache.sym_size(full_kv_cache.dim() - 1),
+                    "query_nope width must match full_kv_cache");
+    }
     // The real op returns the nope-width output (query_nope.sizes), i.e. the
     // last dim is full_kv_cache's last dim, not query's. Keep the meta in sync
     // or graph capture allocates/strides the output at the wrong width.
     auto kv_cache_dim = full_kv_cache.sym_size(full_kv_cache.dim() - 1);
     auto out_sizes = c10::SymDimVector(query.sym_sizes().begin(), query.sym_sizes().end());
     out_sizes[query.dim() - 1] = kv_cache_dim;
+    TORCH_CHECK(output_tokens >= 0, "output_tokens must be nonnegative");
+    if (output_tokens != 0) {
+        TORCH_CHECK(layout_query == "TND" && query.dim() == 3 && output_tokens >= query.sym_size(0),
+                    "output_tokens must cover all TND query rows");
+        out_sizes[0] = output_tokens;
+    }
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
 }
 
@@ -555,6 +616,79 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup_meta(
     (void)mtp;
     return {at::empty_like(topk_token_positions), at::empty_like(topk_token_positions),
             at::empty_like(topk_token_positions)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+           at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_lookup_plan_meta(
+    at::Tensor& token_position_to_resident_slot,
+    at::Tensor& resident_slot_to_token_position,
+    at::Tensor& free_resident_slots,
+    at::Tensor& free_list_state,
+    const at::Tensor& request_pool_indices,
+    const at::Tensor& topk_token_positions,
+    const at::Tensor& request_modes,
+    const at::Tensor& sequence_tail_block_starts,
+    const at::Tensor& resident_tail_block_starts,
+    int64_t num_requests,
+    int64_t mtp,
+    const at::Tensor& plan_rows, int64_t plan_tokens, int64_t cache_stride)
+{
+    TORCH_CHECK(num_requests > 0, "num_requests must be greater than 0");
+    TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(plan_tokens >= 0 && plan_tokens <= num_requests, "invalid plan token count");
+    TORCH_CHECK(plan_rows.scalar_type() == at::kInt && plan_rows.dim() == 1 &&
+                plan_rows.sym_size(0) == num_requests && plan_rows.is_contiguous() &&
+                plan_rows.device() == topk_token_positions.device(), "invalid plan row mapping");
+    TORCH_CHECK(cache_stride >= 0 && (plan_tokens == 0 ||
+                (cache_stride >= 8192 + (mtp + 1) * 2049 &&
+                 cache_stride < 32768 && cache_stride % 128 == 0)), "invalid plan cache stride");
+    auto options = topk_token_positions.options();
+    return {at::empty_like(topk_token_positions), at::empty_like(topk_token_positions),
+            at::empty_like(topk_token_positions),
+            at::empty_symint(c10::SymDimVector{plan_tokens, 16400}, options.dtype(at::kShort)),
+            at::empty_symint(c10::SymDimVector{plan_tokens, 2048}, options),
+            at::empty_symint(c10::SymDimVector{plan_tokens, cache_stride / 128}, options),
+            at::empty_symint(c10::SymDimVector{plan_tokens}, options),
+            at::empty_symint(c10::SymDimVector{plan_tokens, 2064}, options)};
+}
+
+std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
+    at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
+    const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
+    const at::Tensor& cumulative, const at::Tensor& table,
+    int64_t mtp, int64_t cache_stride, bool invalidate)
+{
+    TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(topk.dim() == 2 && topk.sym_size(1) == 2048, "raw TopK must be [tokens, 2048]");
+    TORCH_CHECK(cumulative.dim() == 1 && cumulative.sym_size(0) > 0, "invalid cumulative lengths");
+    const auto requests = cumulative.sym_size(0);
+    const auto rows = requests * (mtp + 1);
+    const auto tokens = topk.sym_size(0);
+    TORCH_CHECK(tokens > 0 && tokens <= rows, "invalid raw token count");
+    TORCH_CHECK(ids.dim() == 1 && lengths.dim() == 1 && ids.sym_size(0) == requests &&
+                lengths.sym_size(0) == requests && table.dim() == 2 && table.sym_size(0) == requests &&
+                table.sym_size(1) > 0 && table.sym_size(1) <= 131072, "invalid raw request metadata");
+    TORCH_CHECK(ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong,
+                "request IDs must be int32 or int64");
+    for (const auto& t : {topk, lengths, cumulative, table}) {
+        TORCH_CHECK(t.scalar_type() == at::kInt && t.is_contiguous() && t.device() == topk.device(),
+                    "raw lookup inputs must be contiguous int32 tensors on the same device");
+    }
+    TORCH_CHECK(ids.is_contiguous() && ids.device() == topk.device(),
+                "raw request IDs must be contiguous and on the TopK device");
+    const auto options = topk.options();
+    TORCH_CHECK(cache_stride >= 8192 + (mtp + 1) * 2049 && cache_stride < 32768 &&
+                cache_stride % 128 == 0, "invalid plan cache stride");
+    const auto prepared_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.sym_size(1));
+    return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
+            at::empty_symint(c10::SymDimVector{rows, 2048}, options),
+            at::empty_symint(c10::SymDimVector{rows, 2048}, options),
+            at::empty_symint(c10::SymDimVector{tokens, 16400}, options.dtype(at::kShort)),
+            at::empty_symint(c10::SymDimVector{tokens, 2048}, options),
+            at::empty_symint(c10::SymDimVector{tokens, cache_stride / 128}, options),
+            at::empty_symint(c10::SymDimVector{tokens}, options),
+            at::empty_symint(c10::SymDimVector{tokens, 2064}, options),
+            at::empty_symint(c10::SymDimVector{prepared_size}, options)};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
@@ -2296,6 +2430,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("dsa_lookup", &vllm_ascend::meta::dsa_lookup_meta);
+    ops.impl("dsa_lookup_plan", &vllm_ascend::meta::dsa_lookup_plan_meta);
+    ops.impl("dsa_lookup_prepare_plan", &vllm_ascend::meta::dsa_lookup_prepare_plan_meta);
     ops.impl("dsa_lookup_functional", &vllm_ascend::meta::dsa_lookup_functional_meta);
     ops.impl("dsa_maintain", &vllm_ascend::meta::dsa_maintain_meta);
     ops.impl("dsa_maintain_functional", &vllm_ascend::meta::dsa_maintain_functional_meta);
@@ -2308,6 +2444,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_msa_index_score", &vllm_ascend::meta::npu_msa_index_score_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_meta);
+    ops.impl("npu_kv_quant_sparse_flash_attention_offload", &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_offload_meta);
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
     // MoE dispatch-ffn-combine

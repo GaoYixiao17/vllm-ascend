@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +70,7 @@ _LAYER_IDX_RE = re.compile(r"layers\.(\d+)")
 
 CONNECTOR_THREAD_STARTUP_TIMEOUT_SECONDS = 10.0
 PD_READ_WAIT_LOG_INTERVAL_SECONDS = 10.0
+PD_READ_TIMEOUT_SECONDS = 60.0
 MIN_TCP_PORT = 1
 MAX_TCP_PORT = 65535
 
@@ -103,6 +105,21 @@ def _resolve_memfabric_transfer_protocol(vllm_config: VllmConfig) -> str | None:
     """
     extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
     return extra.get("memfabric_transfer_protocol")
+
+
+def _resolve_pd_read_timeout(vllm_config: VllmConfig) -> float:
+    """Bound P's wait for D's read acknowledgement, in seconds."""
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+    value = extra.get("pd_read_timeout_s", PD_READ_TIMEOUT_SECONDS)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("pd_read_timeout_s must be a finite positive number")
+    try:
+        timeout = float(value)
+    except OverflowError as error:
+        raise ValueError("pd_read_timeout_s must be a finite positive number") from error
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("pd_read_timeout_s must be a finite positive number")
+    return timeout
 
 
 def _validate_tcp_port(port: int, *, description: str) -> None:
@@ -377,14 +394,13 @@ class SFAPDRD2HConsumerWorker:
             cpu_pool = self._cpu_pools[pool_idx]
             if cpu_pool is not None:
                 k_cpu, v_cpu = cpu_pool
-                addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]
-                block_lens = [
-                    k_cpu.element_size() * math.prod(k_cpu.shape[1:]),
-                    v_cpu.element_size() * math.prod(v_cpu.shape[1:]),
-                ]
-                scales = [k_cpu.shape[0] // num_blocks, v_cpu.shape[0] // num_blocks]
+                main_tensors = [t for t in (k_cpu, v_cpu) if t.numel()]
+                addrs = [t.data_ptr() for t in main_tensors]
+                block_lens = [t.element_size() * math.prod(t.shape[1:]) for t in main_tensors]
+                scales = [t.shape[0] // num_blocks for t in main_tensors]
             else:
                 addrs, block_lens, scales = [], [], []
+            main_tensor_count = len(addrs)
             groups = [main_group_idx] * len(addrs)
             if indexer_t is not None:
                 addrs.append(indexer_t.data_ptr())
@@ -401,7 +417,7 @@ class SFAPDRD2HConsumerWorker:
                 kv_caches_base_addr=addrs,
                 block_len=block_lens,
                 block_size_scale=scales,
-                main_tensor_count=2 if cpu_pool is not None else 0,
+                main_tensor_count=main_tensor_count,
                 has_indexer=indexer_t is not None,
             )
 
@@ -444,6 +460,8 @@ class SFAPDRD2HProducerWorker:
     """
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
+        self._pd_read_timeout_s = _resolve_pd_read_timeout(vllm_config)
+        self._pd_read_failure: str | None = None
         # Preserve the Mooncake worker's transfer-engine timeout setup. The
         # memfabric engine reads this during construction.
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
@@ -648,9 +666,9 @@ class SFAPDRD2HProducerWorker:
             layer_meta = LayerMetadata([], [], [], [])
             _append_cache_tensors(layer_meta, kv_caches[main_name], layer2group_ids[main_name])
             layer_meta.main_tensor_count = len(layer_meta.kv_caches_base_addr)
-            if layer_meta.main_tensor_count != 2:
+            if layer_meta.main_tensor_count not in (1, 2):
                 raise RuntimeError(
-                    f"SFAPD producer layer {main_name} must expose main K/V tensors, "
+                    f"SFAPD producer layer {main_name} must expose packed C8 or main K/V tensors, "
                     f"got {layer_meta.main_tensor_count} tensor(s)"
                 )
             indexer_name = indexer_by_layer.get(physical_idx)
@@ -832,23 +850,38 @@ class SFAPDRD2HProducerWorker:
         error_getter: Callable[[], str | None],
         description: str,
     ) -> None:
+        # A missing acknowledgement leaves remote access to this storage
+        # uncertain. Fail the producer instead of reopening the reuse gate.
+        # Recovery requires a new producer session, so late replies cannot
+        # admit stale payload into a subsequent request.
+        failure = getattr(self, "_pd_read_failure", None)
+        if failure is not None:
+            raise RuntimeError(failure)
         if event is None or self.kv_send_layer_thread is None:
             return
-        while not event.wait(timeout=PD_READ_WAIT_LOG_INTERVAL_SECONDS):
+        timeout = getattr(self, "_pd_read_timeout_s", PD_READ_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            completed = event.wait(timeout=min(PD_READ_WAIT_LOG_INTERVAL_SECONDS, remaining))
             error = error_getter()
             if error is not None:
-                raise RuntimeError(f"D failed to read {description}: {error}")
-            if not self.kv_send_layer_thread.is_alive():
+                failure = f"D failed to read {description}: {error}"
+            elif completed:
+                return
+            elif not self.kv_send_layer_thread.is_alive():
                 startup_error = self.kv_send_layer_thread.startup_error
                 detail = f": {startup_error}" if startup_error is not None else ""
-                raise RuntimeError(
-                    f"SFAPD P-side send thread stopped while waiting for D to read {description}{detail}"
+                failure = f"SFAPD P-side send thread stopped while waiting for D to read {description}{detail}"
+            elif time.monotonic() >= deadline:
+                failure = (
+                    f"SFAPD timed out after {timeout:g}s waiting for D to read {description}; "
+                    "KV reuse remains forbidden; restart the producer before serving further requests"
                 )
+            if failure is not None:
+                self._pd_read_failure = failure
+                raise RuntimeError(failure)
             logger.info("Waiting for D to read %s; keep waiting", description)
-
-        error = error_getter()
-        if error is not None:
-            raise RuntimeError(f"D failed to read {description}: {error}")
 
     def wait_for_layer_send(self, layer_idx: int) -> None:
         """Block until D has read layer ``layer_idx``'s KV (buffer-reuse gate).

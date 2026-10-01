@@ -6,6 +6,7 @@ using namespace ge;
 
 namespace ops {
 constexpr size_t QUERY_INPUT_INDEX = 0;
+constexpr size_t OUTPUT_TOKENS_ATTR_INDEX = 5;
 constexpr size_t SELECTION_KV_BLOCK_TABLE_INPUT_INDEX = 11;
 
 ge::graphStatus InferShapeFusedSparseAttentionOverlap(gert::InferShapeContext *context)
@@ -17,6 +18,16 @@ ge::graphStatus InferShapeFusedSparseAttentionOverlap(gert::InferShapeContext *c
     gert::Shape *attentionOutShape = context->GetOutputShape(0);
     OPS_LOG_E_IF_NULL(context, attentionOutShape, return ge::GRAPH_FAILED)
     *attentionOutShape = *queryShape;
+    const auto *attrs = context->GetAttrs();
+    OPS_LOG_E_IF_NULL(context, attrs, return ge::GRAPH_FAILED)
+    const auto *outputTokens = attrs->GetAttrPointer<int64_t>(OUTPUT_TOKENS_ATTR_INDEX);
+    if (outputTokens != nullptr && *outputTokens != 0) {
+        OPS_ERR_IF(*outputTokens < 0 || queryShape->GetDimNum() != 3 ||
+                   (*outputTokens < queryShape->GetDim(0) && queryShape->GetDim(0) >= 0),
+            OPS_LOG_E("FusedSparseAttentionOverlap", "output_tokens must cover all TND query rows"),
+            return ge::GRAPH_FAILED);
+        attentionOutShape->SetDim(0, *outputTokens);
+    }
 
     const gert::Shape *selectionKvBlockTableShape = context->GetInputShape(SELECTION_KV_BLOCK_TABLE_INPUT_INDEX);
     OPS_LOG_E_IF_NULL(context, selectionKvBlockTableShape, return ge::GRAPH_FAILED)

@@ -52,6 +52,18 @@ def _super_kernel_scope(scope: str, enabled: bool):
         torch.npu.super_kernel_scope_end(scope)
 
 
+@contextmanager
+def _capture_finalizer_scope(forward_context):
+    """Join deferred auxiliary work inside the graph, after model compute."""
+    previous = getattr(forward_context, "_graph_capture_finalizers", None)
+    with ExitStack() as finalizers:
+        forward_context._graph_capture_finalizers = finalizers
+        try:
+            yield
+        finally:
+            forward_context._graph_capture_finalizers = previous
+
+
 def _is_stream_resource_capture_error(exc: RuntimeError) -> bool:
     message = str(exc)
     lowered_message = message.lower()
@@ -220,7 +232,7 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    with torch.npu.graph(aclgraph, pool=self.graph_pool), _capture_finalizer_scope(forward_context):
                         # `output` is managed by pytorch's aclgraph pool
                         with _super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)

@@ -60,6 +60,26 @@ public:
             .UnknownShapeFormat({ge::FORMAT_ND})
             .AutoContiguous();
 
+        this->Input("plan_rows")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+
+        this->Input("raw_topk")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+        this->Input("raw_ids")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+        this->Input("raw_lengths")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+        this->Input("raw_cumulative")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+        this->Input("raw_table")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND}).AutoContiguous();
+
         this->Output("resident_slots")
             .ParamType(REQUIRED)
             .DataType({ge::DT_INT32})
@@ -99,8 +119,33 @@ public:
             .FormatList({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
+        this->Output("plan_membership")
+            .ParamType(REQUIRED).DataType({ge::DT_INT16})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("plan_indices")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("plan_table")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("plan_lengths")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("plan_status")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+
+        this->Output("prepared")
+            .ParamType(REQUIRED).DataType({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
+
         this->Attr("num_requests").AttrType(REQUIRED).Int();
         this->Attr("mtp").AttrType(REQUIRED).Int();
+
+        this->Attr("plan_tokens").AttrType(REQUIRED).Int();
+        this->Attr("cache_stride").AttrType(REQUIRED).Int();
+
+        this->Attr("prepare_mode").AttrType(REQUIRED).Int();
 
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)

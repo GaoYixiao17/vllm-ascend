@@ -262,15 +262,36 @@ data.
 After Decode processes a readiness notification, it replies with `READ_DONE` or
 `READ_FAILED`. A reported MemFabric read failure invalidates the Decode
 destination and releases the Prefill-side waiter with an error, preventing
-silent corruption. A lost acknowledgement or stopped Decode process is not
-treated as a terminal state, so Prefill may continue waiting.
+silent corruption. Prefill bounds its wait for each read acknowledgement with
+`kv_connector_extra_config["pd_read_timeout_s"]` (default: 60 seconds; a finite,
+positive number). A missing acknowledgement, a stopped send thread, or a
+reported read failure makes the producer fail instead of permitting KV buffer
+reuse with an uncertain remote read still outstanding.
+
+This is a service failure, not an in-place request retry. Stop the affected
+services, confirm their workers have exited, and restart with a fresh producer
+session before retrying failed requests. Late acknowledgements cannot clear
+the producer's recorded failure. Do not manually reopen the storage completion
+gates to recover a failed session.
 
 ## 8. Current Boundaries
 
 - Layerwise shared-buffer offload requires the Memcache backend and eager mode.
 - Sparse Decode Offload requires Model Runner V1 and an SFA/MLA sparse-attention
-  model. The main KV cache must use BF16; LIC8 quantization is supported only
-  for the device-resident indexer cache.
+  model. Main KV supports BF16 or packed INT8 on A3. Packed INT8 requires
+  `--kv-cache-dtype int8`, `indexer_kv_dtype="int8"`, `lookup_backend="npu"`,
+  `use_fused_overlap=true`, and `keep_device_kv_cache=false` on the Decode
+  consumer. Prefill uses the regular C8 attention backend.
+- The packed C8 layout stores INT8 latent KV, BF16 RoPE, and one FP32 scale
+  per 128 latent elements in each row. For latent dimension 512 and RoPE
+  dimension 64, both Host and hot caches use 656 bytes per token. Gather
+  copies the complete packed row, including scales. The first IndexShare layer
+  consumes misses inside quantized SFA. With `prefetch_shared_layers=true`,
+  followers prefetch each layer's misses before quantized SFA. C8 does not
+  invoke the BF16 fused-overlap kernel. `async_maintain=true` schedules metadata
+  updates on an auxiliary stream; `async_host_writeback=true` schedules the
+  Prolog Host copy on another stream. These options require `lookup_backend="npu"`.
+  Producer and consumer must use the same packed layout.
 - Hybrid KV cache layouts are not supported.
 - Sparse Decode Offload supports DP and TP; CP and PP are not supported.
 - Joint deployment requires Prefill TP to be greater than or equal to, and
