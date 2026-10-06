@@ -60,6 +60,7 @@ constexpr uint32_t RETURN_SOFTMAX_LSE_ATTR_INDEX = 13;
 constexpr uint32_t HOST_KV_ADDRESS_ATTR_INDEX = 14;
 constexpr uint32_t HOST_BLOCK_COUNT_ATTR_INDEX = 15;
 constexpr uint32_t MEMBERSHIP_CONTROL_OFFSET_ATTR_INDEX = 16;
+constexpr uint32_t OUTPUT_TOKENS_ATTR_INDEX = 17;
 // Dim Num
 constexpr size_t DIM_NUM_TWO = 2;
 constexpr size_t DIM_NUM_THREE = 3;
@@ -155,6 +156,7 @@ struct QSFAParaInfo {
     const int64_t *preTokens = nullptr;
     const int64_t *nextTokens = nullptr;
     const bool *returnSoftmaxLse = nullptr;
+    const int64_t *outputTokens = nullptr;
 };
 
 struct InnerSplitParams {
@@ -186,6 +188,7 @@ TILING_DATA_FIELD_DEF(int64_t, hostBlockCount)
 TILING_DATA_FIELD_DEF(int64_t, membershipControlOffset)
 TILING_DATA_FIELD_DEF(int64_t, membershipRowStride)
 TILING_DATA_FIELD_DEF(int64_t, hostTableColumns)
+TILING_DATA_FIELD_DEF(uint32_t, outputTokens)
 END_TILING_DATA_DEF
 
 REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionBaseParamsMlaOp, KvQuantSparseFlashAttentionBaseParamsMla)

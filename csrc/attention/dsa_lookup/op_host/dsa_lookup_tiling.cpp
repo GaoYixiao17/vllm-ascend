@@ -372,6 +372,8 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     OPS_ERR_IF(CheckTensorContract(context, 12U, "prepared", true, 1U, prepared) != ge::GRAPH_SUCCESS ||
                prepared->GetStorageShape().GetDim(0) != preparedSize,
                OPS_LOG_E(context->GetNodeName(), "Invalid preparation output."), return ge::GRAPH_FAILED);
+    const auto* write_host = attrs->GetAttrPointer<bool>(5U);
+    tiling.set_writeHost(write_host != nullptr && *write_host ? 1U : 0U);
     tiling.set_prepareMode(static_cast<uint32_t>(*prepare_mode));
     tiling.set_tableColumns(columns);
     tiling.set_idWordStride(idWordStride);

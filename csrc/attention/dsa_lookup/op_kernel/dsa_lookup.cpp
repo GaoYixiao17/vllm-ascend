@@ -1,5 +1,9 @@
 #include "kernel_operator.h"
 
+#if (__CCE_AICORE__ == 310)
+#include "arch35/dsa_lookup_simt.h"
+#endif
+
 using namespace AscendC;
 
 namespace {
@@ -21,11 +25,17 @@ constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B 
 constexpr uint32_t PLAN_STORAGE = 16400U;
 constexpr uint32_t PLAN_CONTROL = 16384U;
 constexpr uint32_t PLAN_BEGIN = PLAN_CONTROL - QUERY_COUNT;
+// Each TopK half publishes its own (miss count, safe marker).
+constexpr uint32_t PLAN_MISS_DESCRIPTOR = PLAN_BEGIN - 32U;
+constexpr int16_t PLAN_MISS_READY = 0x5A4E;
+constexpr uint32_t PLAN_MISS_RANKS = 8192U;
+constexpr int16_t PLAN_COMPACT_READY = 0x5A50;
 constexpr uint32_t PLAN_STATUS = QUERY_COUNT + 16U;
 constexpr uint32_t PLAN_PAGE = 128U;
 constexpr int16_t PLAN_READY = 0x5A4D;
 constexpr int16_t PLAN_EXTERNAL = 0x5A45;
 constexpr int16_t PLAN_DIRECT = 0x5A44;
+constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
 constexpr int32_t NOT_FOUND = -1;
 constexpr int32_t DENSE_ROW_MODE = 1;
 constexpr int32_t SPARSE_ROW_MODE = 2;
@@ -123,8 +133,9 @@ public:
 
     __aicore__ inline void InitPreparation(GM_ADDR rawTopk, GM_ADDR rawIds,
         GM_ADDR rawLengths, GM_ADDR rawCumulative, GM_ADDR rawTable,
-        GM_ADDR prepared, uint32_t mode, uint32_t columns, uint32_t idWordStride) {
+        GM_ADDR prepared, uint32_t mode, uint32_t columns, uint32_t idWordStride, uint32_t writeHost) {
         prepareMode_ = mode;
+        writeHost_ = writeHost;
         idWordStride_ = idWordStride;
         tableColumns_ = columns;
         if (mode == 0U) { return; }
@@ -337,6 +348,10 @@ public:
         PublishScalarState();
     }
 
+    __aicore__ inline void PrepareOnly() {
+        if (prepareMode_ != 0U) { Prepare(); }
+    }
+
 private:
     __aicore__ inline bool UseMetadataBuffer() const {
         return numRequests_ % 8U == 0U && numRequests_ <= MAX_METADATA_ROWS;
@@ -495,6 +510,9 @@ private:
                     if (indexId < 0 || static_cast<uint32_t>(indexId) >= INDEX_SIZE) { continue; }
                     const int32_t slot = freeResidentSlotsTile.GetValue(static_cast<uint32_t>(freeListState));
                     indexTileA.SetValue(static_cast<uint32_t>(slot), indexId);
+                    if (planTokens_ != 0U) {
+                        planBuf_.Get<int16_t>().SetValue(freeListState - originalFreeHead, static_cast<int16_t>(i));
+                    }
                     ++freeListState;
                     missTile.SetValue(i, static_cast<int32_t>(1));
                     outTile.SetValue(i, slot);
@@ -508,6 +526,16 @@ private:
                 WriteAllocatedSlots(slotReqBase, static_cast<uint32_t>(minSlot),
                                     static_cast<uint32_t>(maxSlot) + 1U,
                                     indexTileA, freeResidentSlotsTile);
+                if (planTokens_ != 0U) {
+                    const int32_t token = planRowsGm_.GetValue(row);
+                    if (token >= 0 && static_cast<uint32_t>(token) < planTokens_) {
+                        DataCopyExtParams copy{1U, static_cast<uint32_t>(freeListState - originalFreeHead) *
+                            static_cast<uint32_t>(sizeof(int16_t)), 0U, 0U, 0U};
+                        DataCopyPad(planMembershipGm_[static_cast<uint64_t>(token) * PLAN_STORAGE +
+                            PLAN_MISS_RANKS + half * QUERY_HALF], planBuf_.Get<int16_t>(), copy);
+                        DrainOutputs();
+                    }
+                }
             }
             SyncPipelines<HardEvent::S_V>();
             Adds(helperTile, queryTile, tailOffsets[q], QUERY_HALF);
@@ -519,7 +547,8 @@ private:
             DataCopy(missMaskGm_[queryReqBase], missTile, QUERY_HALF);
             DataCopy(attentionSlotsGm_[queryReqBase], mappedTailTile, QUERY_HALF);
             if (planTokens_ != 0U) {
-                WritePlan(firstRow + q, half, queryTile, mappedTailTile, missTile);
+                WritePlan(firstRow + q, half, queryTile, mappedTailTile, missTile, freeListState - originalFreeHead,
+                    prepareMode_ != 0U && originalFreeHead >= 0 && freeListState < static_cast<int32_t>(FREE_SLOT_HALF));
             }
             freeListStateGm_.SetValue(freeHeadOffset, freeListState);
         }
@@ -540,9 +569,22 @@ private:
         DataCopy(planMembershipGm_[base + PLAN_BEGIN + half * QUERY_HALF], packed, QUERY_HALF);
         DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], scratch, QUERY_HALF);
         DrainOutputs();
+        packed.SetValue(0, 0);
+        packed.SetValue(1, PLAN_MISS_READY);
+        packed.SetValue(2, PLAN_COMPACT_READY);
+        SyncPipelines<HardEvent::S_MTE3>();
+        DataCopy(planMembershipGm_[base + PLAN_MISS_DESCRIPTOR + half * 16U], packed, 16U);
+        DrainOutputs();
         if (half != 0U) { return; }
-        for (uint32_t offset = 0; offset < PLAN_BEGIN; offset += QUERY_HALF) {
-            DataCopy(planMembershipGm_[base + offset], packed, QUERY_HALF);
+        Duplicate(packed, static_cast<int16_t>(0), QUERY_HALF);
+        SyncPipelines<HardEvent::V_MTE3>();
+        for (uint32_t offset = 0; offset < PLAN_MISS_DESCRIPTOR; offset += QUERY_HALF) {
+            // Each half owns its miss list. Half zero must not clear a list
+            // that half one may already have emitted for this query.
+            if (offset >= PLAN_MISS_RANKS && offset < PLAN_MISS_RANKS + QUERY_COUNT) { continue; }
+            const uint32_t count = offset + QUERY_HALF <= PLAN_MISS_DESCRIPTOR ? QUERY_HALF : PLAN_MISS_DESCRIPTOR - offset;
+            DataCopyExtParams params{1U, count * static_cast<uint32_t>(sizeof(int16_t)), 0U, 0U, 0U};
+            DataCopyPad(planMembershipGm_[base + offset], packed, params);
         }
         DrainOutputs();
         packed.SetValue(0, PLAN_READY);
@@ -552,6 +594,16 @@ private:
         packed.SetValue(4, pool >= 0 ? pool : 0);
         packed.SetValue(5, PLAN_DIRECT);
         packed.SetValue(6, cacheStride_);
+        // The same explicit current-row descriptor is consumed by C8/C16 SFA.
+        // Non-prepare callers and padding never enable Host writes.
+        const int32_t position = sequenceTailBlockStartsGm_.GetValue(row) + row % rowsPerRequest_;
+        const bool writeHost = prepareMode_ != 0U && writeHost_ != 0U &&
+            pool >= 0 && static_cast<uint32_t>(pool) < poolCapacity_ && position >= 0;
+        packed.SetValue(11, static_cast<int16_t>(static_cast<uint32_t>(position) & 0xffffU));
+        packed.SetValue(12, static_cast<int16_t>(static_cast<uint32_t>(position) >> 16U));
+        packed.SetValue(13, static_cast<int16_t>(writeHost));
+        packed.SetValue(14, static_cast<int16_t>(slotCount_ + row % rowsPerRequest_));
+        packed.SetValue(15, CURRENT_KV_DESCRIPTOR_MARKER);
         SyncPipelines<HardEvent::S_MTE3>();
         DataCopy(planMembershipGm_[base + PLAN_CONTROL], packed, 16U);
         Duplicate(scratch, static_cast<int32_t>(0), QUERY_HALF);
@@ -576,7 +628,8 @@ private:
     }
 
     __aicore__ inline void WritePlan(uint32_t row, uint32_t half,
-        LocalTensor<int32_t>& query, LocalTensor<int32_t>& slots, LocalTensor<int32_t>& misses) {
+        LocalTensor<int32_t>& query, LocalTensor<int32_t>& slots, LocalTensor<int32_t>& misses,
+        int32_t missCount = 0, bool safe = false) {
         const int32_t token = planRowsGm_.GetValue(row);
         if (token < 0 || static_cast<uint32_t>(token) >= planTokens_) { return; }
         auto encoded = helperBuf_.Get<int32_t>();
@@ -604,6 +657,15 @@ private:
         SyncPipelines<HardEvent::V_MTE3>();
         DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * PLAN_STORAGE + PLAN_BEGIN + half * QUERY_HALF], packed, QUERY_HALF);
         DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], encoded, QUERY_HALF);
+        DrainOutputs();
+        // Prepared queries are range checked. With free capacity remaining,
+        // every valid historical miss was allocated; tails already have slots.
+        packed.SetValue(0, static_cast<int16_t>(missCount));
+        packed.SetValue(1, safe ? PLAN_MISS_READY : 0);
+        packed.SetValue(2, PLAN_COMPACT_READY);
+        SyncPipelines<HardEvent::S_MTE3>();
+        DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * PLAN_STORAGE +
+                    PLAN_MISS_DESCRIPTOR + half * 16U], packed, 16U);
         DrainOutputs();
     }
 
@@ -702,7 +764,7 @@ private:
     GlobalTensor<int16_t> planMembershipGm_;
     TBuf<TPosition::VECOUT> planBuf_;
     uint32_t planTokens_, cacheStride_;
-    uint32_t prepareMode_ = 0U, tableColumns_ = 0U, idWordStride_ = 1U;
+    uint32_t prepareMode_ = 0U, tableColumns_ = 0U, idWordStride_ = 1U, writeHost_ = 0U;
     GlobalTensor<int32_t> rawTopkGm_, rawIdsGm_, rawLengthsGm_, rawCumulativeGm_, rawTableGm_;
     GlobalTensor<int32_t> compactQueryGm_, currentSlotsGm_, commonGm_, compactTableGm_, maintainModesGm_;
     TPipe* pipe_;
@@ -757,6 +819,62 @@ extern "C" __global__ __aicore__ void dsa_lookup(
             tilingData.rowsPerRequest, tilingData.rowsPerGroup, tilingData.slotCount,
             tilingData.freeSlotCount, tilingData.freeHeadStride, &pipe);
     op.InitPreparation(rawTopk, rawIds, rawLengths, rawCumulative, rawTable, prepared,
-                       tilingData.prepareMode, tilingData.tableColumns, tilingData.idWordStride);
+                       tilingData.prepareMode, tilingData.tableColumns, tilingData.idWordStride, tilingData.writeHost);
+#if (__CCE_AICORE__ == 310)
+    op.PrepareOnly();
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    __ubuf__ int32_t simtScratch[AscendC::DsaLookupSimt::SCRATCH_WORDS];
+    // Prepare writes expanded rows and metadata into one packed output. The
+    // original input pointers are placeholders in prepare modes 1 and 2.
+    if (tilingData.prepareMode != 0U) {
+        auto preparedRows = reinterpret_cast<__gm__ int32_t*>(prepared);
+        topkTokenPositions = reinterpret_cast<GM_ADDR>(preparedRows);
+        preparedRows += tilingData.numRequests * 2048U;
+        requestPoolIndices = reinterpret_cast<GM_ADDR>(preparedRows);
+        preparedRows += tilingData.numRequests;
+        requestModes = reinterpret_cast<GM_ADDR>(preparedRows);
+        preparedRows += tilingData.numRequests;
+        sequenceTailBlockStarts = reinterpret_cast<GM_ADDR>(preparedRows);
+        preparedRows += tilingData.numRequests;
+        residentTailBlockStarts = reinterpret_cast<GM_ADDR>(preparedRows);
+        preparedRows += tilingData.numRequests;
+        planRows = reinterpret_cast<GM_ADDR>(preparedRows);
+    }
+    asc_vf_call<AscendC::DsaLookupSimt::Run>(
+        dim3(AscendC::DsaLookupSimt::THREADS),
+        reinterpret_cast<__gm__ int32_t*>(tokenPositionToResidentSlot),
+        reinterpret_cast<__gm__ int32_t*>(residentSlotToTokenPosition),
+        reinterpret_cast<__gm__ int32_t*>(freeResidentSlots),
+        reinterpret_cast<__gm__ int32_t*>(freeListState),
+        reinterpret_cast<__gm__ int32_t*>(requestPoolIndices),
+        reinterpret_cast<__gm__ int32_t*>(topkTokenPositions),
+        reinterpret_cast<__gm__ int32_t*>(requestModes),
+        reinterpret_cast<__gm__ int32_t*>(sequenceTailBlockStarts),
+        reinterpret_cast<__gm__ int32_t*>(residentTailBlockStarts),
+        reinterpret_cast<__gm__ int32_t*>(planRows),
+        reinterpret_cast<__gm__ int32_t*>(residentSlots),
+        reinterpret_cast<__gm__ int32_t*>(missMask),
+        reinterpret_cast<__gm__ int32_t*>(attentionSlots),
+        reinterpret_cast<__gm__ int16_t*>(planMembership),
+        reinterpret_cast<__gm__ int32_t*>(planIndices),
+        reinterpret_cast<__gm__ int32_t*>(planTable),
+        reinterpret_cast<__gm__ int32_t*>(planLengths),
+        reinterpret_cast<__gm__ int32_t*>(planStatus),
+        simtScratch,
+        tilingData.numRequests, tilingData.poolCapacity,
+        tilingData.rowsPerRequest, tilingData.slotCount,
+        tilingData.freeSlotCount, tilingData.freeHeadStride,
+        tilingData.planTokens, tilingData.cacheStride,
+        tilingData.prepareMode != 0U ? tilingData.writeHost : 0U,
+        GetBlockIdx(), GetBlockNum());
+    Barrier();
+    GlobalTensor<int32_t> headGm;
+    headGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(freeListState),
+                           static_cast<uint64_t>(tilingData.poolCapacity) * tilingData.freeHeadStride);
+    DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE,
+                             DcciDst::CACHELINE_OUT>(headGm);
+    DataSyncBarrier<MemDsbT::ALL>();
+#else
     op.Process();
+#endif
 }

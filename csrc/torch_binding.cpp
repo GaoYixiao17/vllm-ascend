@@ -43,6 +43,8 @@
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
 #include "attention/dsa_lookup/dsa_lookup_torch_adpt.h"
 #include "attention/dsa_maintain/dsa_maintain_torch_adpt.h"
+#include "attention/dsa_sparse_turbo_lookup_update_batch_sim/dsa_sparse_turbo_lookup_update_batch_sim_torch_adpt.h"
+#include "attention/dsa_sparse_turbo_fused_lookup_update_batch/dsa_sparse_turbo_fused_lookup_update_batch_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
@@ -3195,7 +3197,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("dsa_lookup_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_plan);
     ops.def("dsa_lookup_prepare_plan(Tensor(a!) index, Tensor(b!) reverse, Tensor(c!) free_slots, "
             "Tensor(d!) free_head, Tensor topk, Tensor ids, Tensor lengths, Tensor cumulative, "
-            "Tensor table, int mtp, int cache_stride, bool invalidate) -> Tensor[]");
+            "Tensor table, int mtp, int cache_stride, bool invalidate, bool write_host=False) -> Tensor[]");
     ops.impl("dsa_lookup_prepare_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_prepare_plan);
 
     ops.def(
@@ -3228,6 +3230,25 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor, Tensor, Tensor, Tensor)"
     );
     ops.impl("dsa_maintain_functional", torch::kPrivateUse1, &vllm_ascend::dsa_maintain_functional);
+
+    ops.def("dsa_sparse_turbo_lookup_update_batch_sim(Tensor(a!) index, Tensor(b!) slot_to_index, "
+            "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor req_pool_entries, "
+            "Tensor query_start_loc, Tensor query_index, Tensor query_positions, Tensor tail_starts, "
+            "int req_num, int block_size) -> (Tensor, Tensor)");
+    ops.impl("dsa_sparse_turbo_lookup_update_batch_sim", torch::kPrivateUse1,
+             &vllm_ascend::dsa_sparse_turbo_lookup_update_batch_sim);
+    ops.def("dsa_sparse_turbo_fused_lookup_update_batch(Tensor(a!) index, Tensor(b!) slot_to_index, "
+            "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor request_rows, "
+            "Tensor query_start_loc, Tensor query_index, Tensor query_positions, Tensor verify_starts, "
+            "Tensor tail_starts, int req_num, int block_size, int is_mtp) -> (Tensor, Tensor)");
+    ops.impl("dsa_sparse_turbo_fused_lookup_update_batch", torch::kPrivateUse1,
+             &vllm_ascend::dsa_sparse_turbo_fused_lookup_update_batch);
+    ops.def("dsa_sparse_turbo_fused_lookup_update_prepare_plan(Tensor(a!) index, Tensor(b!) slot_to_index, "
+            "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor request_ids, Tensor cumulative, Tensor topk, "
+            "Tensor sequence_lengths, Tensor token_to_req, Tensor host_block_table, int block_size, int is_mtp, bool write_host=False) "
+            "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+    ops.impl("dsa_sparse_turbo_fused_lookup_update_prepare_plan", torch::kPrivateUse1,
+             &vllm_ascend::dsa_sparse_turbo_fused_lookup_update_prepare_plan);
 
     ops.def(
         "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "
@@ -3326,7 +3347,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                    bool return_softmax_lse=False,"
         " Tensor? offload_query=None, Tensor? offload_membership=None,"
         " Tensor? host_block_table=None, Tensor? stable_prefix_lens=None,"
-        " int host_kv_address=0, int host_block_count=0, int membership_control_offset=0)"
+        " int host_kv_address=0, int host_block_count=0, int membership_control_offset=0, int output_tokens=0)"
         " -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_offload", torch::kPrivateUse1,
@@ -3842,7 +3863,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor(b!) selection_kv_cache, Tensor(c!) selection_kv_block_table, "
         "Tensor(d!) selection_kv_block_status, Tensor(e!) selection_membership_map, "
         "Tensor selection_topk_indices, "
-        "Tensor full_k_rope, Tensor full_kv_cache, Tensor full_kv_block_table, "
+        "Tensor(f!) full_k_rope, Tensor(g!) full_kv_cache, Tensor full_kv_block_table, "
         "Tensor full_kv_actual_seq, Tensor full_q_actual_seq, "
         "float scale_value, int sparse_block_size, int selection_topk_block_size, *, "
         "str layout_query='TND', str layout_kv='PA_BSND', int sparse_mode=3, Tensor? query_rope=None, int output_tokens=0) -> Tensor"

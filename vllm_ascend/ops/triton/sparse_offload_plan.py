@@ -5,85 +5,46 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-_PREFETCH_ROWS = 8
 _PROLOG_SLOT_BLOCK_SIZE = 128
 
 
 @triton.jit
-def _gather_followers(
-    query,
-    member,
-    prefix,
-    table,
+def _write_fused_current_kv(
+    current_k,
+    current_v,
     cache_k,
     cache_v,
-    host_k,
-    host_v,
-    TOPK: tl.constexpr,
-    MEMBER: tl.constexpr,
-    CONTROL: tl.constexpr,
-    PAGES: tl.constexpr,
-    PAGE: tl.constexpr,
-    STRIDE: tl.constexpr,
-    KD: tl.constexpr,
-    VD: tl.constexpr,
-    ROWS: tl.constexpr,
-    KB: tl.constexpr,
-    VB: tl.constexpr,
+    slots,
+    query_count,
+    K_DIM: tl.constexpr,
+    V_DIM: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+    V_BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0)
-    hk = host_k.to(tl.pointer_type(cache_k.dtype.element_ty))
-    hv = host_v.to(tl.pointer_type(cache_k.dtype.element_ty))
-    # Full contiguous row stores avoid compiler-generated cross-block locks,
-    # whose synchronous initialization is incompatible with GLOBAL capture.
-    for offset in range(ROWS):
-        rank = tl.program_id(1) * ROWS + offset
-        q = tl.load(query + token * TOPK + rank)
-        enc = tl.load(member + token * MEMBER + CONTROL - TOPK + rank).to(tl.int32)
-        cut = tl.load(prefix + token)
-        if (enc < 0) & (q >= 0) & (q < cut) & (q // PAGE < PAGES):
-            page = tl.load(table + token * PAGES + q // PAGE).to(tl.int64)
-            src_slot = page * PAGE + q % PAGE
-            pool = tl.load(member + token * MEMBER + CONTROL + 4).to(tl.int64)
-            dst_slot = pool * STRIDE - enc - 1
-            kc = tl.arange(0, KB)
-            k = tl.load(hk + src_slot * KD + kc, kc < KD, other=0)
-            tl.store(cache_k + dst_slot * KD + kc, k, kc < KD)
-            if VD > 0:
-                vc = tl.arange(0, VB)
-                v = tl.load(hv + src_slot * VD + vc, vc < VD, other=0)
-                tl.store(cache_v + dst_slot * VD + vc, v, vc < VD)
+    if token < tl.load(query_count):
+        slot = tl.load(slots + token)
+        kcol = tl.arange(0, K_BLOCK)
+        kval = tl.load(current_k + token * K_DIM + kcol, kcol < K_DIM, other=0)
+        tl.store(cache_k + slot * K_DIM + kcol, kval, kcol < K_DIM)
+        if V_DIM > 0:
+            vcol = tl.arange(0, V_BLOCK)
+            vval = tl.load(current_v + token * V_DIM + vcol, vcol < V_DIM, other=0)
+            tl.store(cache_v + slot * V_DIM + vcol, vval, vcol < V_DIM)
 
 
-def prefetch_kv(query, membership, prefix, host_table, host_k, host_v, cache_k, cache_v, page_size, control):
-    """Copy historical misses directly from the existing mapped Host KV pool."""
+def write_fused_current_kv(current_k, current_v, cache_k, cache_v, slots, query_count):
+    """Write only active query rows to 10K tail slots; padding has no sink."""
     k_dim, v_dim = cache_k.shape[-1], cache_v.shape[-1]
-    if cache_k.dtype not in (torch.bfloat16, torch.int8) or any(
-        t.dtype != cache_k.dtype for t in (host_k, host_v, cache_v)
-    ):
-        raise ValueError("Gather requires matching BF16 or packed INT8 Host and device KV")
-    if k_dim <= 0 or v_dim < 0:
-        raise ValueError("Gather requires positive K and nonnegative V dimensions")
-    if query.shape[1] % _PREFETCH_ROWS:
-        raise ValueError("Follower Gather requires TopK divisible by eight")
-    _gather_followers[(query.shape[0], query.shape[1] // _PREFETCH_ROWS)](
-        query,
-        membership,
-        prefix,
-        host_table,
+    _write_fused_current_kv[(slots.numel(),)](
+        current_k,
+        current_v,
         cache_k,
         cache_v,
-        host_k.data_ptr(),
-        host_v.data_ptr(),
-        query.shape[1],
-        membership.shape[-1],
-        control,
-        host_table.shape[1],
-        page_size,
-        cache_k.shape[1],
+        slots,
+        query_count,
         k_dim,
         v_dim,
-        _PREFETCH_ROWS,
         triton.next_power_of_2(k_dim),
         triton.next_power_of_2(max(v_dim, 1)),
     )
@@ -94,33 +55,65 @@ def _prolog_slots(
     mapping,
     request_ids,
     cumulative,
+    positions,
     output,
     TOKENS: tl.constexpr,
     MAPPED_TOKENS: tl.constexpr,
+    REQUESTS: tl.constexpr,
     WIDTH: tl.constexpr,
     SLOTS: tl.constexpr,
     STRIDE: tl.constexpr,
     POOLS: tl.constexpr,
+    FUSED_LAYOUT: tl.constexpr,
+    PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = token < TOKENS
     mapped = valid & (token < MAPPED_TOKENS)
     req = tl.load(mapping + token, mapped, other=0).to(tl.int32)
+    mapped = mapped & (req >= 0) & (req < REQUESTS)
+    req = tl.minimum(tl.maximum(req, 0), REQUESTS - 1)
     start = tl.load(cumulative + tl.maximum(req - 1, 0), mapped & (req > 0), other=0)
     end = tl.load(cumulative + req, mapped, other=0)
     pool = tl.load(request_ids + req, mapped, other=0).to(tl.int32) - 1
     local = token - start
     active = mapped & (pool >= 0) & (pool < POOLS) & (local >= 0) & (local < WIDTH) & (token < end)
-    sink = token // WIDTH * STRIDE + SLOTS + WIDTH + token % WIDTH
-    hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
+    if FUSED_LAYOUT:
+        position = tl.load(positions + token, valid, other=-1).to(tl.int32)
+        tail_base = STRIDE - 3 * PAGE
+        active = active & (position >= 0)
+        sink = token // WIDTH * STRIDE + tail_base + PAGE + token % PAGE
+        hot = tl.where(
+            active,
+            tl.maximum(pool, 0) * STRIDE + tail_base + ((position // PAGE) % 2) * (2 * PAGE) + position % PAGE,
+            sink,
+        ).to(tl.int64)
+    else:
+        sink = token // WIDTH * STRIDE + SLOTS + WIDTH + token % WIDTH
+        hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
     tl.store(output + token, hot, valid)
 
 
-def prolog_slots(mapping, request_ids, cumulative, tokens, width, slots, stride, pools, output=None):
+def prolog_slots(
+    mapping,
+    request_ids,
+    cumulative,
+    tokens,
+    width,
+    slots,
+    stride,
+    pools,
+    output=None,
+    positions=None,
+    fused_layout=False,
+    page_size=0,
+):
     """Map Prolog writes to stable pool tails, with distinct padding sinks."""
     if tokens <= 0 or tokens > pools * width or mapping.numel() == 0:
         raise ValueError("Prolog rows must fit the reserved current-KV slots")
+    if fused_layout and (positions is None or positions.numel() != tokens or page_size <= 0):
+        raise ValueError("10K Prolog requires one position per token and a positive block size")
     if output is None:
         output = torch.empty(tokens, dtype=torch.int64, device=mapping.device)
     elif (
@@ -134,75 +127,20 @@ def prolog_slots(mapping, request_ids, cumulative, tokens, width, slots, stride,
         mapping,
         request_ids,
         cumulative,
+        positions if positions is not None else mapping,
         output,
         tokens,
         mapping.numel(),
+        request_ids.numel(),
         width,
         slots,
         stride,
         pools,
+        fused_layout,
+        page_size,
         _PROLOG_SLOT_BLOCK_SIZE,
     )
     return output
-
-
-@triton.jit
-def _write_prolog_host(
-    cache_k,
-    cache_v,
-    hot_slots,
-    host_slots,
-    host_k,
-    host_v,
-    K_DIM: tl.constexpr,
-    V_DIM: tl.constexpr,
-    MAPPED_TOKENS: tl.constexpr,
-    HOST_TOKENS: tl.constexpr,
-    HOST_CAPACITY: tl.constexpr,
-    K_BLOCK: tl.constexpr,
-    V_BLOCK: tl.constexpr,
-):
-    token = tl.program_id(0)
-    slot = tl.load(host_slots + token, (token < MAPPED_TOKENS) & (token < HOST_TOKENS), other=-1).to(tl.int64)
-    if (slot >= 0) & (slot < HOST_CAPACITY):
-        hot = tl.load(hot_slots + token)
-        kc = tl.arange(0, K_BLOCK)
-        k = tl.load(cache_k + hot * K_DIM + kc, kc < K_DIM, other=0)
-        hk = host_k.to(tl.pointer_type(cache_k.dtype.element_ty))
-        tl.store(hk + slot * K_DIM + kc, k, kc < K_DIM)
-        if V_DIM > 0:
-            vc = tl.arange(0, V_BLOCK)
-            v = tl.load(cache_v + hot * V_DIM + vc, vc < V_DIM, other=0)
-            hv = host_v.to(tl.pointer_type(cache_v.dtype.element_ty))
-            tl.store(hv + slot * V_DIM + vc, v, vc < V_DIM)
-
-
-def write_prolog_host(cache_k, cache_v, hot_slots, host_slots, host_k, host_v, mapped_tokens):
-    """Commit Prolog's current KV into the manager's existing mapped Host pool."""
-    kd, vd = cache_k.shape[-1], cache_v.shape[-1]
-    if not all(t.is_contiguous() for t in (cache_k, cache_v, hot_slots, host_slots)):
-        raise ValueError("Prolog writeback requires contiguous caches and slot vectors")
-    if kd <= 0 or vd < 0:
-        raise ValueError("Prolog writeback requires positive K and nonnegative V dimensions")
-    if any(t.dtype != cache_k.dtype for t in (cache_v, host_k, host_v)):
-        raise ValueError("Prolog writeback requires matching cache dtypes")
-    if vd and host_k.numel() // kd != host_v.numel() // vd:
-        raise ValueError("Host K/V capacities must match")
-    _write_prolog_host[(hot_slots.numel(),)](
-        cache_k,
-        cache_v,
-        hot_slots,
-        host_slots,
-        host_k.data_ptr(),
-        host_v.data_ptr(),
-        kd,
-        vd,
-        mapped_tokens,
-        host_slots.numel(),
-        host_k.numel() // kd,
-        triton.next_power_of_2(kd),
-        triton.next_power_of_2(max(vd, 1)),
-    )
 
 
 @triton.jit
@@ -216,11 +154,9 @@ def _store_current(
     mapping,
     request_ids,
     cumulative,
-    host_slots,
+    sequence_lengths,
     cache_k,
     cache_v,
-    host_k,
-    host_v,
     K_DIM: tl.constexpr,
     V_DIM: tl.constexpr,
     K_STRIDE: tl.constexpr,
@@ -229,15 +165,14 @@ def _store_current(
     SLOTS: tl.constexpr,
     STRIDE: tl.constexpr,
     POOLS: tl.constexpr,
-    HOST_CAPACITY: tl.constexpr,
-    WRITE_HOST: tl.constexpr,
     FUSE_NORM_ROPE: tl.constexpr,
     RAW_STRIDE: tl.constexpr,
     COS_STRIDE: tl.constexpr,
     SIN_STRIDE: tl.constexpr,
     EPSILON: tl.constexpr,
     MAPPED_TOKENS: tl.constexpr,
-    HOST_TOKENS: tl.constexpr,
+    FUSED_LAYOUT: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     token = tl.program_id(0)
     mapped = token < MAPPED_TOKENS
@@ -247,8 +182,20 @@ def _store_current(
     pool = tl.load(request_ids + req).to(tl.int32) - 1
     local = token - start
     active = mapped & (pool >= 0) & (pool < POOLS) & (local >= 0) & (local < WIDTH) & (token < end)
-    sink = token // WIDTH * STRIDE + SLOTS + WIDTH + token % WIDTH
-    hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
+    if FUSED_LAYOUT:
+        history = tl.load(sequence_lengths + req).to(tl.int32) - (end - start)
+        position = history + local
+        active = active & (position >= 0)
+        hot = (
+            pool * STRIDE
+            + STRIDE
+            - 3 * PAGE_SIZE
+            + ((position // PAGE_SIZE) % 2) * (2 * PAGE_SIZE)
+            + position % PAGE_SIZE
+        ).to(tl.int64)
+    else:
+        sink = token // WIDTH * STRIDE + SLOTS + WIDTH + token % WIDTH
+        hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
     kc = tl.arange(0, K_DIM)
     vc = tl.arange(0, V_DIM)
     if FUSE_NORM_ROPE:
@@ -271,15 +218,8 @@ def _store_current(
     else:
         kval = tl.load(k + token * K_STRIDE + kc)
         vval = tl.load(v + token * V_STRIDE + vc)
-    tl.store(cache_k + hot * K_DIM + kc, kval)
-    tl.store(cache_v + hot * V_DIM + vc, vval)
-    if WRITE_HOST:
-        slot = tl.load(host_slots + token, mapped & (token < HOST_TOKENS), other=-1).to(tl.int64)
-        if (slot >= 0) & (slot < HOST_CAPACITY):
-            hk = host_k.to(tl.pointer_type(k.dtype.element_ty))
-            hv = host_v.to(tl.pointer_type(v.dtype.element_ty))
-            tl.store(hk + slot * K_DIM + kc, kval)
-            tl.store(hv + slot * V_DIM + vc, vval)
+    tl.store(cache_k + hot * K_DIM + kc, kval, active if FUSED_LAYOUT else True)
+    tl.store(cache_v + hot * V_DIM + vc, vval, active if FUSED_LAYOUT else True)
 
 
 def store_current(
@@ -288,26 +228,18 @@ def store_current(
     mapping,
     request_ids,
     cumulative,
-    host_slots,
     cache_k,
     cache_v,
-    host_k,
-    host_v,
     width,
     slots,
-    write_host,
     norm_rope=None,
+    sequence_lengths=None,
+    fused_layout=False,
+    page_size=0,
 ):
-    """Write current KV to the reserved tail and the existing mapped Host pool.
-
-    Whole-row stores preserve Graph capture compatibility. The caller supplies
-    unique valid Host slots and request-major rows, with at most width queries
-    per request. Only TP0 writes the replicated Host payload.
-    """
+    """Produce current KV into the hot tail; offload SFA owns Host writeback."""
     kd, vd = cache_k.shape[-1], cache_v.shape[-1]
-    if k.dtype not in (torch.float16, torch.bfloat16) or any(
-        t.dtype != k.dtype for t in (v, cache_k, cache_v, host_k, host_v)
-    ):
+    if k.dtype not in (torch.float16, torch.bfloat16) or any(t.dtype != k.dtype for t in (v, cache_k, cache_v)):
         raise ValueError("Direct current KV stores require matching FP16 or BF16 caches")
     if kd <= 0 or vd <= 0 or (kd & (kd - 1)) or (vd & (vd - 1)):
         raise ValueError("Direct current KV stores require power-of-two dimensions")
@@ -318,8 +250,10 @@ def store_current(
         raise ValueError("Current KV padding exceeds the reserved sink capacity")
     if k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("Current KV feature dimensions must be contiguous")
-    if host_k.numel() // kd != host_v.numel() // vd:
-        raise ValueError("Host K/V capacities must match")
+    if fused_layout and (sequence_lengths is None or sequence_lengths.numel() != request_ids.numel()):
+        raise ValueError("Fused current KV stores require one sequence length per request")
+    if fused_layout and page_size <= 0:
+        raise ValueError("Fused current KV stores require a positive page size")
     raw, weight, cos, sin, epsilon = (k, k, v, v, 0.0) if norm_rope is None else norm_rope
     if norm_rope is not None:
         if raw.shape != (tokens, kd + vd) or raw.stride(-1) != 1 or weight.numel() != kd:
@@ -338,11 +272,9 @@ def store_current(
         mapping,
         request_ids,
         cumulative,
-        host_slots,
+        sequence_lengths if sequence_lengths is not None else cumulative,
         cache_k,
         cache_v,
-        host_k.data_ptr(),
-        host_v.data_ptr(),
         kd,
         vd,
         k.stride(0),
@@ -351,14 +283,13 @@ def store_current(
         slots,
         cache_k.shape[1],
         cache_k.shape[0],
-        host_k.numel() // kd,
-        write_host,
         norm_rope is not None,
         raw.stride(0),
         vd,
         vd,
         epsilon,
         mapping.numel(),
-        host_slots.numel(),
+        fused_layout,
+        page_size,
         enable_fp_fusion=False,
     )

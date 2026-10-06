@@ -32,6 +32,7 @@ constexpr uint32_t LAYOUT_QUERY_ATTR_INDEX = 4;
 constexpr uint32_t LAYOUT_KV_ATTR_INDEX = 5;
 constexpr uint32_t ROPE_HEAD_DIM_ATTR_INDEX = 12;
 constexpr uint32_t RETURN_SOFTMAX_LSE_INDEX = 13;
+constexpr uint32_t OUTPUT_TOKENS_ATTR_INDEX = 17;
 constexpr uint32_t DIM_INDEX_0 = 0;
 constexpr uint32_t DIM_INDEX_1 = 1;
 constexpr uint32_t DIM_INDEX_2 = 2;
@@ -72,6 +73,11 @@ ge::graphStatus InferShapeKvQuantSparseFlashAttention(gert::InferShapeContext *c
     OP_CHECK_NULL_WITH_CONTEXT(context, lse_flag);
     bool return_softmax_lse = (lse_flag != nullptr) ? *lse_flag : false;
 
+    const auto *outputTokens = attrs->GetAttrPointer<int64_t>(OUTPUT_TOKENS_ATTR_INDEX);
+    const int64_t outputRows = outputTokens == nullptr ? 0 : *outputTokens;
+    OP_CHECK_IF(outputRows < 0 || (outputRows != 0 &&
+        (inputLayoutQueryPtrStr != "TND" || (queryShape->GetDim(0) >= 0 && outputRows < queryShape->GetDim(0)))),
+        OP_LOGE_WITH_INVALID_INPUT("KvQuantSparseFlashAttention", "output_tokens"), return ge::GRAPH_FAILED);
     *attentionOutShape = *queryShape;
     if (inputLayoutQueryPtrStr == "BSND") {
         attentionOutShape->SetDimNum(DIM_NUM_4);
@@ -83,7 +89,7 @@ ge::graphStatus InferShapeKvQuantSparseFlashAttention(gert::InferShapeContext *c
         }
     } else { // TND
         attentionOutShape->SetDimNum(DIM_NUM_3);
-        attentionOutShape->SetDim(DIM_INDEX_0, queryShape->GetDim(DIM_INDEX_0));
+        attentionOutShape->SetDim(DIM_INDEX_0, outputRows == 0 ? queryShape->GetDim(DIM_INDEX_0) : outputRows);
         attentionOutShape->SetDim(DIM_INDEX_1, queryShape->GetDim(DIM_INDEX_1));
         if(queryShape->GetDim(DIM_INDEX_2) != -1){
             attentionOutShape->SetDim(DIM_INDEX_2, queryShape->GetDim(DIM_INDEX_2) - ropeHeadDim); // 2:dim2

@@ -30,7 +30,7 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
     int64_t num_requests,
     int64_t mtp,
     const at::Tensor& plan_rows, int64_t plan_tokens, int64_t cache_stride,
-    const std::vector<at::Tensor>& raw, int64_t prepare_mode, at::Tensor& prepared)
+    const std::vector<at::Tensor>& raw, int64_t prepare_mode, at::Tensor& prepared, bool write_host = false)
 {
     TORCH_CHECK(token_position_to_resident_slot.scalar_type() == at::kInt,
                 "token_position_to_resident_slot must be int32");
@@ -87,6 +87,7 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
                  plan_tokens,
                  cache_stride,
                  prepare_mode,
+                 write_host,
                  resident_slots,
                  miss_mask,
                  attention_slots, membership, indices, table, lengths, status, prepared);
@@ -120,7 +121,7 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
     TORCH_CHECK(topk.dim() == 2 && topk.size(1) == 2048, "raw TopK must be [tokens, 2048]");
@@ -144,7 +145,7 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan(
     auto prepared = at::empty({rows * (2048 + 6) + tokens * (2048 + 7 + table.size(1))}, options);
     auto result = dsa_lookup_plan_impl(index, reverse, free_slots, free_head,
         metadata, expanded, metadata, metadata, metadata, rows, mtp,
-        metadata, tokens, cache_stride, raw, invalidate ? 2 : 1, prepared);
+        metadata, tokens, cache_stride, raw, invalidate ? 2 : 1, prepared, write_host);
     return {std::get<0>(result), std::get<1>(result), std::get<2>(result), std::get<3>(result),
         std::get<4>(result), std::get<5>(result), std::get<6>(result), std::get<7>(result), prepared};
 }

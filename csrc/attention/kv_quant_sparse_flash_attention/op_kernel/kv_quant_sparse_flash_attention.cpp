@@ -35,6 +35,7 @@ using namespace AscendC;
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,                       \
             actualSeqLengthsQuery, actualSeqLengthsKV,                                                    \
 	    attentionOut, user, nullptr, &tPipe);                                                             \
+        op.InitOffload(offloadQuery, offloadMembership, hostBlockTable, stablePrefixLens);                 \
         op.Process();                                                                                     \
     } while (0)
 #else
@@ -50,6 +51,7 @@ using namespace AscendC;
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,                       \
             actualSeqLengthsQuery, actualSeqLengthsKV,                                                    \
 	    attentionOut, user, tilingData, &tPipe);                                                          \
+        op.InitOffload(offloadQuery, offloadMembership, hostBlockTable, stablePrefixLens);                 \
         op.Process();                                                                                     \
     } while (0)
 #endif
@@ -73,7 +75,9 @@ __aicore__ inline void DispatchKernelDtype310(
     __gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
     __gm__ uint8_t *sparseIndices, __gm__ uint8_t *keyScale, __gm__ uint8_t *valueScale,
     __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery,
-    __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
+    __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *offloadQuery,
+    __gm__ uint8_t *offloadMembership, __gm__ uint8_t *hostBlockTable,
+    __gm__ uint8_t *stablePrefixLens, __gm__ uint8_t *attentionOut,
     __gm__ uint8_t *user, __gm__ uint8_t *tiling, TPipe &tPipe)
 {
     if constexpr (ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_KEY == DT_FLOAT8_E4M3FN &&
@@ -134,7 +138,8 @@ kv_quant_sparse_flash_attention(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm
 #if (__CCE_AICORE__ == 310)
     DispatchKernelDtype310<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, IS_SPLIT_G>(
         query, key, value, sparseIndices, keyScale, valueScale, blocktable,
-        actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, user, tiling, tPipe);
+        actualSeqLengthsQuery, actualSeqLengthsKV, offloadQuery, offloadMembership,
+        hostBlockTable, stablePrefixLens, attentionOut, user, tiling, tPipe);
 #else
     if constexpr (ORIG_DTYPE_QUERY == DT_FLOAT16 && ORIG_DTYPE_KEY == DT_INT8 &&
                   ORIG_DTYPE_ATTENTION_OUT == DT_FLOAT16) {

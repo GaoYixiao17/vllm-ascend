@@ -71,6 +71,7 @@ public:
                                    uint32_t dealRowCount, uint32_t columnCount, uint32_t actualColumnCount);
     // ================================Vector0==========================================
     __aicore__ inline void MergeKv(const RunInfo &runInfo);
+    __aicore__ inline void CommitOffloadCurrentKv(const RunInfo &runInfo, LocalTensor<int16_t> control);
     __aicore__ inline int64_t GetKeyGmOffset(int64_t realS2Idx, const RunInfo &runInfo, int64_t s2IdLimit);
     __aicore__ inline int64_t GetKeyRopeGmOffset(int64_t realS2Idx, const RunInfo &runInfo, int64_t s2IdLimit);
     __aicore__ inline bool CanUsePairedKvCopy(
@@ -1699,7 +1700,7 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsS
 
     DataCopyExtParams controlParams;
     controlParams.blockCount = 1;
-    controlParams.blockLen = SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT * sizeof(int16_t);
+    controlParams.blockLen = 16 * sizeof(int16_t);
     controlParams.srcStride = 0;
     controlParams.dstStride = 0;
     DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
@@ -1709,6 +1710,12 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsS
         controlParams, controlPadParams);
     SetFlag<AscendC::HardEvent::MTE2_S>(0);
     WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+    if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
+        controlLocal.GetValue(10) == 0x5A46 &&
+        controlLocal.GetValue(9) != 0) {
+        AscendC::Trap();
+        return false;
+    }
     return controlLocal.GetValue(0) == SELECTION_MEMBERSHIP_READY_MARKER;
 }
 
@@ -3009,6 +3016,43 @@ MergeKvFromSelectionWithSparseUpdates(const RunInfo &runInfo)
         v0ValidSizeUb_, validSizeParams);
 }
 
+// Current KV is produced into HBM before SFA. TP0 commits it once per
+// query, including queries whose TopK contains no current token.
+template <typename FusedSparseAttentionOverlapTraits>
+__aicore__ inline void
+FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::CommitOffloadCurrentKv(
+    const RunInfo &runInfo, LocalTensor<int16_t> control)
+{
+    constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
+    if constexpr (!PAGE_ATTENTION) { return; }
+    if (GetSubBlockIdx() != 0 || runInfo.s2Idx != 0 || runInfo.gS1Idx % constInfo.gSize != 0 ||
+        control.GetValue(15) != CURRENT_KV_DESCRIPTOR_MARKER || control.GetValue(13) == 0) { return; }
+    const uint32_t token = static_cast<uint16_t>(control.GetValue(11)) |
+        (static_cast<uint32_t>(static_cast<uint16_t>(control.GetValue(12))) << 16U);
+    const int64_t slot = control.GetValue(14);
+    if (slot < 0 || slot >= selectionDirectRowStride_ ||
+        token / constInfo.kvCacheBlockSize >= constInfo.maxBlockNumPerBatch) { AscendC::Trap(); return; }
+    const int32_t page = blkTableGm_.GetValue(
+        runInfo.bIdx * constInfo.maxBlockNumPerBatch + token / constInfo.kvCacheBlockSize);
+    if (page < 0) { AscendC::Trap(); return; }
+    const int64_t source = selectionDataRow_ * selectionDirectRowStride_ + slot;
+    const int64_t target = (static_cast<int64_t>(page) * constInfo.kvCacheBlockSize +
+        token % constInfo.kvCacheBlockSize) * constInfo.kvHeadNum + runInfo.n2Idx;
+    DataCopyExtParams kvCopy{1, static_cast<uint32_t>(constInfo.headDim * sizeof(KV_T)), 0, 0, 0};
+    DataCopyExtParams ropeCopy{1, static_cast<uint32_t>(constInfo.headDimRope * sizeof(KV_T)), 0, 0, 0};
+    DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
+    SetFlag<HardEvent::MTE3_MTE2>(0);
+    WaitFlag<HardEvent::MTE3_MTE2>(0);
+    DataCopyPad(kvMergUb_, selectionKvCacheGm_[source * constInfo.headDim], kvCopy, pad);
+    DataCopyPad(ropeMergUb_, selectionKRopeGm_[source * constInfo.headDimRope], ropeCopy, pad);
+    SetFlag<HardEvent::MTE2_MTE3>(0);
+    WaitFlag<HardEvent::MTE2_MTE3>(0);
+    DataCopyPad(keyGm_[target * constInfo.headDim], kvMergUb_, kvCopy);
+    DataCopyPad(keyRopeGm_[target * constInfo.headDimRope], ropeMergUb_, ropeCopy);
+    SetFlag<HardEvent::MTE3_MTE2>(0);
+    WaitFlag<HardEvent::MTE3_MTE2>(0);
+}
+
 // b s1 k
 template <typename FusedSparseAttentionOverlapTraits>
 __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::MergeKv(const RunInfo &runInfo)
@@ -3050,6 +3094,7 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
                 externalDirectRowStride > 0) {
                 selectionDirectRowStride_ = externalDirectRowStride;
+                CommitOffloadCurrentKv(runInfo, controlLocal);
             }
             selectionPairedCopyActive_ =
                 controlLocal.GetValue(7) == SELECTION_PAIRED_COPY_MARKER &&

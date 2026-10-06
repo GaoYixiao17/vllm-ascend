@@ -864,9 +864,9 @@ class AscendConfig:
     def _validate_sparse_c8_kv_offload_compatibility(self) -> None:
         if self.sparse_kv_offload_config.enabled and self.enable_sparse_sfa_c8:
             cfg = self.sparse_kv_offload_config
-            if cfg.lookup_backend != "npu" or cfg.keep_device_kv_cache:
+            if cfg.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or cfg.keep_device_kv_cache:
                 raise NotImplementedError(
-                    "C8 sparse offload requires lookup_backend='npu' and keep_device_kv_cache=false"
+                    "C8 sparse offload requires an NPU lookup backend and keep_device_kv_cache=false"
                 )
 
     @classmethod
@@ -1476,19 +1476,14 @@ class SparseKVOffloadConfig:
     _NPU_LOOKUP_INDEX_WIDTH: ClassVar[int] = 128 * 1024
 
     enabled: bool = False
-    # The NPU backend uses External Plan mode in fused sparse attention.
-    lookup_backend: Literal["cpu", "npu"] = "cpu"
+    # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
+    lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
-    use_fused_overlap: bool = False
     # Overlap metadata-only Maintain with fused KV reads; join at group end.
     async_maintain: bool = False
-    # Prefetch IndexShare followers after the owner plan, then run resident SFA.
-    prefetch_shared_layers: bool = False
-    # Write Prolog's HBM tail to Host on a persistent stream; join after SFA.
-    async_host_writeback: bool = False
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1496,12 +1491,8 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
-        if self.async_maintain and self.lookup_backend != "npu":
-            raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='npu'")
-        if self.prefetch_shared_layers and self.lookup_backend != "npu":
-            raise ValueError("sparse_kv_offload_config.prefetch_shared_layers requires lookup_backend='npu'")
-        if self.async_host_writeback and self.lookup_backend != "npu":
-            raise ValueError("sparse_kv_offload_config.async_host_writeback requires lookup_backend='npu'")
+        if self.async_maintain and self.lookup_backend != "turbo_lookup":
+            raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='turbo_lookup'")
         return self
 
     @classmethod
@@ -1511,13 +1502,6 @@ class SparseKVOffloadConfig:
                 f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
             )
         config = cls(**user_config)  # type: ignore[call-arg]
-        if config.enabled and config.lookup_backend == "npu":
-            if "use_fused_overlap" in user_config and not config.use_fused_overlap:
-                raise ValueError(
-                    "sparse_kv_offload_config.lookup_backend='npu' requires use_fused_overlap=true; "
-                    "omit use_fused_overlap to enable it automatically"
-                )
-            config.use_fused_overlap = True
         config._validate_preconditions(vllm_config)
         return config
 
@@ -1525,14 +1509,21 @@ class SparseKVOffloadConfig:
         if not self.enabled:
             return
 
-        if self.lookup_backend == "npu":
-            if get_ascend_device_type() != AscendDeviceType.A3:
-                raise ValueError("sparse_kv_offload_config.lookup_backend='npu' is supported on A3 only")
+        if self.lookup_backend == "fused_lookup_update":
+            if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+                raise ValueError("fused_lookup_update requires A3 or A5")
+            if self.keep_device_kv_cache is False and vllm_config.kv_transfer_config is None:
+                raise ValueError("fused_lookup_update requires PD decode or keep_device_kv_cache=true")
+
+        if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
+            if self.lookup_backend == "turbo_lookup" and get_ascend_device_type() != AscendDeviceType.A3:
+                raise ValueError("sparse_kv_offload_config.lookup_backend='turbo_lookup' is supported on A3 only")
             speculative_config = vllm_config.speculative_config
             mtp = 0 if speculative_config is None else speculative_config.num_speculative_tokens
             if not 0 <= mtp <= 3:
                 raise ValueError(
-                    f"sparse_kv_offload_config.lookup_backend='npu' supports MTP values 0 through 3, got {mtp}"
+                    f"sparse_kv_offload_config.lookup_backend='{self.lookup_backend}' "
+                    f"supports MTP values 0 through 3, got {mtp}"
                 )
 
         if hasattr(vllm_config.model_config.hf_text_config, "compress_ratios"):
@@ -1562,15 +1553,15 @@ class SparseKVOffloadConfig:
             raise ValueError("Sparse KV offload doesn't support model_runner_v2 now.")
 
         self.topk = vllm_config.model_config.hf_text_config.index_topk
-        if self.lookup_backend == "npu":
+        if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if self.topk != self._NPU_LOOKUP_TOPK:
                 raise ValueError(
-                    "sparse_kv_offload_config.lookup_backend='npu' requires "
+                    f"sparse_kv_offload_config.lookup_backend='{self.lookup_backend}' requires "
                     f"model index_topk={self._NPU_LOOKUP_TOPK}, got {self.topk}"
                 )
             if vllm_config.model_config.max_model_len > self._NPU_LOOKUP_INDEX_WIDTH:
                 raise ValueError(
-                    "sparse_kv_offload_config.lookup_backend='npu' requires "
+                    f"sparse_kv_offload_config.lookup_backend='{self.lookup_backend}' requires "
                     f"max_model_len <= {self._NPU_LOOKUP_INDEX_WIDTH}, "
                     f"got {vllm_config.model_config.max_model_len}"
                 )

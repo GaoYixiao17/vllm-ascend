@@ -90,6 +90,24 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
 
 
+def _prepare_prolog_slots(positions, slot_args):
+    output, mapping, request_ids, cumulative, width, slots, stride, pools, fused_layout, page_size = slot_args
+    prolog_slots(
+        mapping,
+        request_ids,
+        cumulative,
+        positions.numel(),
+        width,
+        slots,
+        stride,
+        pools,
+        output=output,
+        positions=positions,
+        fused_layout=fused_layout,
+        page_size=page_size,
+    )
+
+
 def get_cos_and_sin_mla(positions, use_cache=False, prolog_slot_args=None):
     global _cos_cache
     global _sin_cache
@@ -100,8 +118,7 @@ def get_cos_and_sin_mla(positions, use_cache=False, prolog_slot_args=None):
     # Do not copy indexer RoPE (last dim 32) into a 0-width MLA buffer.
     if _cos_mla is not None and _cos_mla.shape[-1] == 0:
         if prolog_slot_args is not None:
-            output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args
-            prolog_slots(mapping, request_ids, cumulative, num_tokens, width, slots, stride, pools, output=output)
+            _prepare_prolog_slots(positions, prolog_slot_args)
         return _cos_mla[:num_tokens], _sin_mla[:num_tokens]
     # Gather both tables in one launch; persistent outputs avoid two copies.
     # Keep the generic indexing path for unsupported cache layouts/devices.
@@ -138,8 +155,7 @@ def get_cos_and_sin_mla(positions, use_cache=False, prolog_slot_args=None):
             outputs = (_cos_mla[:num_tokens], _sin_mla[:num_tokens])
             return gather_cos_sin(positions, _cos_cache, _sin_cache, outputs, prolog_slot_args=prolog_slot_args)
     if prolog_slot_args is not None:
-        output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args
-        prolog_slots(mapping, request_ids, cumulative, num_tokens, width, slots, stride, pools, output=output)
+        _prepare_prolog_slots(positions, prolog_slot_args)
     cos = _cos_cache[positions].unsqueeze(1).unsqueeze(2)
     sin = _sin_cache[positions].unsqueeze(1).unsqueeze(2)
     if not use_cache:

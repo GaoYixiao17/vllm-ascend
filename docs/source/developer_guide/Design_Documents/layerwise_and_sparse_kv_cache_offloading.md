@@ -279,18 +279,21 @@ gates to recover a failed session.
 - Layerwise shared-buffer offload requires the Memcache backend and eager mode.
 - Sparse Decode Offload requires Model Runner V1 and an SFA/MLA sparse-attention
   model. Main KV supports BF16 or packed INT8 on A3. Packed INT8 requires
-  `--kv-cache-dtype int8`, `indexer_kv_dtype="int8"`, `lookup_backend="npu"`,
-  `use_fused_overlap=true`, and `keep_device_kv_cache=false` on the Decode
+  `--kv-cache-dtype int8`, `indexer_kv_dtype="int8"`, an NPU Lookup backend,
+  `keep_device_kv_cache=false` on the Decode
   consumer. Prefill uses the regular C8 attention backend.
 - The packed C8 layout stores INT8 latent KV, BF16 RoPE, and one FP32 scale
   per 128 latent elements in each row. For latent dimension 512 and RoPE
   dimension 64, both Host and hot caches use 656 bytes per token. Gather
-  copies the complete packed row, including scales. The first IndexShare layer
-  consumes misses inside quantized SFA. With `prefetch_shared_layers=true`,
-  followers prefetch each layer's misses before quantized SFA. C8 does not
+  copies the complete packed row, including scales. Every IndexShare layer
+  consumes its own misses inside quantized SFA. C8 does not
   invoke the BF16 fused-overlap kernel. `async_maintain=true` schedules metadata
-  updates on an auxiliary stream; `async_host_writeback=true` schedules the
-  Prolog Host copy on another stream. These options require `lookup_backend="npu"`.
+  updates on an auxiliary stream and requires `lookup_backend="turbo_lookup"`.
+  Both NPU Lookup backends publish the current logical token and local hot
+  slot in the external plan. Offload SFA commits current KV from that slot
+  to the shared Host pool on TP0, in compute-stream order. The C8 kernel
+  copies the packed row, including scales; the C16 kernel copies KV and
+  RoPE. No independent Prolog Host copy or auxiliary writeback event is used.
   Producer and consumer must use the same packed layout.
 - Hybrid KV cache layouts are not supported.
 - Sparse Decode Offload supports DP and TP; CP and PP are not supported.
@@ -301,3 +304,166 @@ gates to recover a failed session.
   `MooncakeLayerwiseConnector` because it does not provide a per-buffer transfer
   completion gate. Support is planned in a follow-up update.
 - Connector-level data-read retry is not implemented.
+
+## 9. Lookup Backend Migration Contract
+
+The public `sparse_kv_offload_config.lookup_backend` selects `cpu`,
+`turbo_lookup`, or `fused_lookup_update`. `turbo_lookup` uses the existing
+A3 `dsa_lookup_prepare_plan` and `dsa_maintain` Torch ABI on both A3 and A5.
+The A3 Lookup path uses its vector kernel; the `ascend950` build uses a SIMT
+Lookup path after the shared input-preparation stage. Both paths produce the
+same nine Lookup outputs and mutate the same state aliases. The 10K fused path
+uses one Torch ABI and one manager plan on A3 and A5. A3 uses a vector kernel;
+A5 uses a SIMT kernel. A5 end-to-end behavior still requires hardware validation.
+Selection happens before allocating lookup state or hot KV. A request, layer
+group, or Graph replay must never switch between the two NPU layouts in place.
+
+### Current KV Host writeback
+
+Both NPU Lookup plans retain their output shapes and publish one current-row
+writeback descriptor in the 16-word membership control trailer. Words 11/12
+encode the logical token as unsigned low/high 16-bit halves, word 13 enables
+writing only on TP0, word 14 is the local physical hot-cache slot, and word 15
+is the descriptor marker `0x5A57`. Padding and invalid pools disable writing.
+`dsa_lookup_prepare_plan` adds the optional `write_host=false` argument;
+`dsa_sparse_turbo_fused_lookup_update_prepare_plan` keeps its existing argument.
+
+Prolog or the native RMSNorm/RoPE store produces HBM tail KV before SFA.
+The corresponding offload SFA writes the current payload once per active query,
+including queries with empty TopK. Packed C8 copies all 656 bytes, including
+RoPE and scales; C16 copies the KV and RoPE planes. The compute stream orders
+these writes before subsequent Host reads or tail reuse. Prefetch and Maintain
+remain separate and do not own current Host writeback. CPU planning and Host
+writeback remain unchanged.
+
+### State and physical cache
+
+Let `P` be the stable request-pool capacity, `Q = mtp + 1` with
+`0 <= mtp <= 3`, `K = 2048`, and `B` the KV block size. All lookup-state
+tensors contain contiguous `int32` values; `-1` denotes an empty index or
+reverse-map entry.
+
+| Backend | Index | Reverse map | Free slots | Free head | Persistent slots per request | Update owner |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `turbo_lookup` | `[P, 131072]` | `[P, 8192 + Q*K]` | `[P, Q*K]` | `[P, Q*32]` | `8192 + Q*K` | Separate Maintain |
+| `fused_lookup_update` | `[P, C]`, with `C >= max_model_len` | `[P, 10240]` | `[P, 2048]` | `[P, 16]` | `10240` | Fused Lookup/Update |
+
+For MTP3, `turbo_lookup` has exactly 16384 persistent slots per request.
+Its `Q` query rows share one index and each owns 2048 free slots. The 10K
+fused layout shares a single 2048-slot replacement region across query rows.
+Neither state nor hot KV from one backend may be passed to the other.
+
+The persistent slot range starts at zero and ends before any transient tail,
+padding, or fallback storage. The existing A3 `turbo_lookup` cache stride is
+`ceil((8192 + Q*K + 2*Q) / B) * B`; at `Q=4, B=128` this is 16512 slots.
+The older A5 flatten reference source used three additional blocks after
+the persistent range, giving 16768 slots at `Q=4, B=128`. The unified SIMT
+Lookup uses the A3 geometry above. A3's validated layout and manager
+allocation remain unchanged during migration.
+For the 10K fused layout, the replacement region starts at 8192 and the
+physical row reserves three more blocks for two rotating tail blocks and a
+fallback block. Its stride is `ceil(8192/B)*B + ceil(2048/B)*B + 3*B`, or
+10624 slots when `B=128`. The fused output must use this physical layout.
+
+### Common plan at the manager boundary
+
+The manager passes the same raw TopK `[T, 2048]`, request IDs, lengths,
+cumulative query lengths, block table, MTP width, cache stride, and invalidate
+flag on both SoCs. Lookup prepares at most `P_step*Q` query rows inside the
+same operator call; padding rows must be inactive and must not mutate request
+state. Within an IndexShare group, the first layer computes TopK and the other three layers
+reuse that TopK; each layer still has its own KV payload and hot-cache writes.
+
+Every NPU backend adapter must supply the following immutable consumption
+plan, using the selected layer's physical cache layout:
+
+| Plan field | Meaning |
+| :--- | :--- |
+| Attention slots `[T, 2048]` | Final slot addresses for SFA, including hit, miss, dense, and tail cases; inactive entries use `-1`. |
+| Miss route `[T, 2048]` | Valid miss mask and corresponding Host token positions and physical destination slots for Gather. Duplicate TopK positions must resolve to one valid payload per destination. |
+| Current KV slots `[T]` | Physical destinations for newly produced KV; the same payload is written to the existing Host KV pool. |
+| Row metadata | Pool row, active/dense mode, visible boundary, and block-table mapping needed by Gather and SFA. |
+| State completion | Event or stream dependency that prevents state reuse until mutation completes and prior readers release reclaimed slots. |
+
+The A3 `dsa_lookup_prepare_plan` already packages membership, resident
+indices, block table, lengths, status, and prepared metadata for External
+Plan SFA. The A5 SIMT implementation fills the same nine outputs in one
+operator call, with identical shapes and packed offsets. The imported A5
+flatten Lookup, which returns only three outputs from expanded rows, is an
+implementation reference rather than a second manager ABI. The A5 fused
+10K kernel remains a separate backend. The original A3 fused reference
+returned raw slots; the imported A3 kernel maps them to final attention
+slots.
+The legacy 10K fused entry returns mapped slots and misses. The
+`dsa_sparse_turbo_fused_lookup_update_prepare_plan` entry also prepares
+membership, attention indices, physical block tables and query metadata
+inside the same launch. The manager shares this immutable plan with every
+IndexShare layer's offload SFA.
+In the direct plan, membership entries `[0:14336]` are reserved and are not
+initialized or consumed. Routing occupies `[14336:16384]`; control words
+occupy `[16384:16400]`. Cross-platform comparisons use these defined regions.
+Its reverse map has three states: a nonnegative token owns the slot, `-1`
+means an empty slot not yet in the free list, and `-2` means a listed free
+slot. `free_head[3]` holds the number of listed slots. The common path consumes
+these slots directly; only a shortage scans 10K slots, taking empty slots
+before evicting unprotected residents. All MTP rows of one request protect
+their current hits before a refill can evict any slot. A repeated token within
+one row resolves to its first slot on both architectures.
+For this backend, `miss_mask=1` means the current transaction must read that
+token from Host. It includes a later query row that hits a slot allocated by
+an earlier row in the same transaction. This prevents concurrent SFA cores
+from reading the slot before its first Host-to-hot-cache fill completes.
+Every layer reads its historical misses through offload SFA and writes its
+current tail KV. Both NPU Lookup backends use the same attention consumer on every layer:
+packed C8 uses quantized offload SFA, and BF16 uses fused overlap SFA.
+A valid request with at
+most four TopK rows of width 2048 has enough 10K slots to assign every distinct
+historical token a private slot; historical fallback must remain zero. The fallback
+sentinel is reserved for invalid or corrupt state. An invalid free-list count
+or failed allocation sets the persistent `free_head[0]` marker. The existing
+Lookup copies this marker into membership control word 9 and writes
+`0x5A46` to word 10. Both A3 quantized offload SFA and A3/A5 BF16 fused
+overlap SFA check the marker and trap before consuming the plan. The magic
+word keeps older plan formats from being interpreted as error plans. This
+check also runs during Graph replay, where a CPU-side check would synchronize
+the step. The A5 quantized SFA source now accepts the same Host offload plan:
+misses load their packed C8 row from Host, publish it to the assigned hot slot,
+and feed the current SFA tile; a zero membership entry reads Host without
+publishing a shared fallback slot. The fused Lookup Torch ABI is shared by A3
+and A5; the custom operator selects its vector or SIMT implementation for the
+target SoC. A5 C8 uses the same offload SFA call as A3. Ascend950 kernel
+compilation and Lookup simulator comparisons cover the available A5 checks;
+hardware Graph, Host KV, and full-model output validation remain outstanding.
+
+For packed C8 with `fused_lookup_update`, Prolog writes the current KV directly
+to the hot tail. Offload SFA copies that complete packed row to Host, including
+RoPE and scales, before it completes. No separate Host-write kernel is
+required. The optional `output_tokens` argument extends the output and
+zeros its padding rows within SFA. Request ID zero is the Graph warmup empty
+request: Lookup emits an inactive plan and leaves persistent cache state
+unchanged. Invalid nonzero pool IDs still set the plan error marker.
+
+### Mutation and stream order
+
+For `turbo_lookup`, Lookup reserves slots but does not publish new forward
+index entries. Gather must finish writing missed KV before the corresponding
+SFA reader uses it. Maintain publishes index/reverse-map updates and rebuilds
+free lists. The shared metadata-only mode 3 may start after plan formation
+and overlap Gather/SFA because these readers use an immutable plan. In that
+case the next Lookup must wait for Gather/SFA readers and Maintain before it
+can reuse a reclaimed slot. The shared A3 Maintain implementation is also
+registered for `ascend950`, including mode 3; its AICPU runtime and Graph
+behavior still require A5 hardware validation. Request row reset must also
+wait for Maintain.
+
+For `fused_lookup_update`, the kernel changes lookup state in place. There is
+no separate Maintain call. Its next invocation and any row reuse must wait
+for earlier SFA/Gather readers that could still use evicted slots. Both
+backends retain the current Host KV pool and MemFabric ownership; migration
+must not create a second Host KV owner.
+
+The migration is ready for manager integration only when each hardware
+adapter demonstrates matching attention addresses, miss destinations, tail
+handling, state transitions, and Graph replay dependencies for MTP 0 through
+3. A5 cross-compilation or AI Core simulation cannot establish AICPU Maintain,
+Host Gather, HCCL, or end-to-end Graph correctness; those require A5 hardware.

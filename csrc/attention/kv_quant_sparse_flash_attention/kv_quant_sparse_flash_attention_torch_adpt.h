@@ -161,7 +161,7 @@ npu_kv_quant_sparse_flash_attention(
         tile_size,
         rope_head_dim,
         return_softmax_lse,
-        no_offload_value, no_offload_value, no_offload_value,
+        no_offload_value, no_offload_value, no_offload_value, no_offload_value,
         attention_output,
         softmax_max,
         softmax_sum);
@@ -199,7 +199,8 @@ npu_kv_quant_sparse_flash_attention_offload(
     const c10::optional<at::Tensor> &stable_prefix_lens,
     int64_t host_kv_address,
     int64_t host_block_count,
-    int64_t membership_control_offset)
+    int64_t membership_control_offset,
+    int64_t output_tokens)
 {
     TORCH_CHECK(query.numel() > 0, "Tensor query is empty.");
     TORCH_CHECK(host_kv_address != 0 && host_block_count > 0, "Offload requires mapped Host KV storage");
@@ -215,6 +216,8 @@ npu_kv_quant_sparse_flash_attention_offload(
                 quant_scale_repo_mode == 1 && tile_size == 128 && rope_head_dim == 64,
                 "Unsupported packed C8 offload layout");
     const int64_t rows = query.size(0);
+    TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= rows),
+                "output_tokens must cover all TND query rows");
     TORCH_CHECK(offload_query->dim() == 2 && offload_query->size(0) == rows &&
                 offload_query->size(1) == 2048 && offload_membership->dim() >= 2 &&
                 offload_membership->size(0) == rows &&
@@ -240,7 +243,8 @@ npu_kv_quant_sparse_flash_attention_offload(
     auto output = construct_kv_quant_sparse_flash_attention_output_tensor(
         query, key, layout_query_str, layout_kv_str, rope_head_dim,
         return_softmax_lse);
-    at::Tensor attention_output = std::get<0>(output);
+    at::Tensor attention_output = output_tokens == 0 ? std::get<0>(output) :
+        at::empty({output_tokens, query.size(1), query.size(2) - rope_head_dim}, query.options());
     at::Tensor softmax_max = std::get<1>(output);
     at::Tensor softmax_sum = std::get<2>(output);
 
@@ -273,7 +277,7 @@ npu_kv_quant_sparse_flash_attention_offload(
         tile_size,
         rope_head_dim,
         return_softmax_lse,
-        host_kv_address, host_block_count, membership_control_offset,
+        host_kv_address, host_block_count, membership_control_offset, output_tokens,
         attention_output,
         softmax_max,
         softmax_sum);

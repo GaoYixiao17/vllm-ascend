@@ -146,6 +146,7 @@ public:
         this->Attr("cache_stride").AttrType(REQUIRED).Int();
 
         this->Attr("prepare_mode").AttrType(REQUIRED).Int();
+        this->Attr("write_host").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)
@@ -158,6 +159,7 @@ public:
             .ExtendCfgInfo("jitCompile.flag", "static_true");
         this->AICore().AddConfig("ascend910b", aicore_config);
         this->AICore().AddConfig("ascend910_93", aicore_config);
+        this->AICore().AddConfig("ascend950", aicore_config);
     }
 };
 

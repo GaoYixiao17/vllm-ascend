@@ -17,6 +17,7 @@ TILING_DATA_FIELD_DEF(uint32_t, cacheStride);
 TILING_DATA_FIELD_DEF(uint32_t, prepareMode);
 TILING_DATA_FIELD_DEF(uint32_t, tableColumns);
 TILING_DATA_FIELD_DEF(uint32_t, idWordStride);
+TILING_DATA_FIELD_DEF(uint32_t, writeHost);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(DsaLookup, DsaLookupTilingData)

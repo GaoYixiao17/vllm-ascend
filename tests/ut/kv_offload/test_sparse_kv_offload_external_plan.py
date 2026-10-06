@@ -32,7 +32,6 @@ def _make_sparse_kv_ops():
 
 def _make_plan_manager():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-    manager.use_fused_overlap = True
     manager.tp_rank = 0
     manager.topk = 4
     manager.topk_buffer_size = 8
@@ -88,7 +87,6 @@ def _make_plan_manager():
 
 def test_external_lru_planner_thread_warmup_runs_on_tp0():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-    manager.use_fused_overlap = True
     manager.tp_rank = 0
     manager.lru_workspace_threads = 8
     sparse_kv_ops = _make_sparse_kv_ops()
@@ -99,17 +97,9 @@ def test_external_lru_planner_thread_warmup_runs_on_tp0():
     sparse_kv_ops.sparse_kv_warmup_lru_resident_threads.assert_called_once_with(8)
 
 
-@pytest.mark.parametrize(
-    ("use_fused_overlap", "tp_rank"),
-    [(False, 0), (True, 1)],
-)
-def test_external_lru_planner_thread_warmup_is_gated(
-    use_fused_overlap,
-    tp_rank,
-):
+def test_external_lru_planner_thread_warmup_skips_nonzero_tp_rank():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-    manager.use_fused_overlap = use_fused_overlap
-    manager.tp_rank = tp_rank
+    manager.tp_rank = 1
     manager.lru_workspace_threads = 8
     sparse_kv_ops = _make_sparse_kv_ops()
 
@@ -121,7 +111,6 @@ def test_external_lru_planner_thread_warmup_is_gated(
 
 def test_mapped_membership_allocation_initializes_external_plan_control():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-    manager.use_fused_overlap = True
     manager.topk = 2048
     manager.tp_rank = 0
     manager.tp_group = MagicMock()
@@ -321,39 +310,6 @@ def test_capture_external_plan_and_current_kv_use_separate_side_streams():
     current_stream.wait_stream.assert_called_once_with(manager.current_kv_save_stream)
     assert manager.current_kv_by_layer[0][0].numel() == 1
     assert manager.current_kv_by_layer[0][1].numel() == 1
-
-
-def test_capture_without_fused_overlap_stays_on_current_stream():
-    manager = _make_plan_manager()
-    manager.use_fused_overlap = False
-    manager.current_kv_save_stream = MagicMock()
-    manager.fused_plan_stream = MagicMock()
-    current_stream = MagicMock()
-    manager._offload_new_kv_on_current_stream = MagicMock()
-
-    with patch.object(
-        manager_module.torch_npu.npu,
-        "current_stream",
-        return_value=current_stream,
-    ):
-        manager.offload_new_kv(
-            layer_name="layer.0",
-            slot_mapping=torch.tensor([0]),
-            k_cache_cpu=torch.empty(1),
-            v_cache_cpu=torch.empty(1),
-            k_cache_npu=None,
-            v_cache_npu=None,
-            k=torch.empty(1),
-            v=torch.empty(1),
-            capturing=True,
-        )
-        manager.wait_for_current_kv_writeback(capturing=True)
-
-    manager._offload_new_kv_on_current_stream.assert_called_once()
-    current_stream.record_event.assert_not_called()
-    current_stream.wait_stream.assert_not_called()
-    manager.current_kv_save_stream.wait_event.assert_not_called()
-    manager.fused_plan_stream.wait_event.assert_not_called()
 
 
 def test_current_kv_injection_uses_planner_linear_slots_and_sentinel():

@@ -199,6 +199,11 @@ public:
         }
     }
 
+    __aicore__ inline void SetCrossCoreID(uint32_t id0, uint32_t id1) {
+        id0_ = id0;
+        id1_ = id1;
+    }
+
     template<bool isReuse = false>
     __aicore__ inline void WaitCrossCore() {
         if constexpr (bufferType == BufferType::GM && syncType == SyncType::CROSS_CORE_SYNC_BACKWARD) {

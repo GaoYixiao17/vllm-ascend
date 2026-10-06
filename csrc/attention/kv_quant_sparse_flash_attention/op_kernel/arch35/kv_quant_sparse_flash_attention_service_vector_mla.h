@@ -52,6 +52,12 @@ public:
     static constexpr uint32_t dVTemplateTypeInput = 672;
     static constexpr float R0 = 1.0f;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
+    static constexpr int64_t PACKED_C8_ROW_BYTES = 656;
+    static constexpr int64_t PLAN_LAYOUT_CONTROL = 5;
+    static constexpr int64_t PLAN_ERROR_CONTROL = 9;
+    static constexpr int64_t PLAN_ERROR_MAGIC_CONTROL = 10;
+    static constexpr int16_t DIRECT_PLAN_MARKER = 0x5A44;
+    static constexpr int16_t PLAN_ERROR_MAGIC = 0x5A46;
 
     // ==================== Functions ======================
     __aicore__ inline QSFAVectorService() {};
@@ -79,7 +85,10 @@ public:
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, ConstInfo &constInfo);
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable);
+    __aicore__ inline void InitOffload(__gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
+        __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens);
     __aicore__ inline void InitOutputSingleCore(ConstInfo &constInfo);
+    __aicore__ inline void CommitOffloadCurrentKv(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void ProcessVec0(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputL1,
         Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
         const RunInfo &runInfo, ConstInfo &constInfo);
@@ -99,12 +108,16 @@ private:
         const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline int64_t GetkeyOffset(int64_t s2Idx, const RunInfo &runInfo, ConstInfo &constInfo);
+    __aicore__ inline int64_t GetTopkBase(const RunInfo &runInfo, const ConstInfo &constInfo);
     __aicore__ inline void GetRealCmpS2Idx(int64_t &token0Idx, int64_t &token1Idx, int64_t s2IdxInBase,
         const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CopyInKvNotSparse(LocalTensor<KV_T> kvMergUb, int64_t v0Loop, int64_t dealRow,
         int64_t s2StartIdx, const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline uint32_t CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow, int64_t token0Idx,
-        int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo);
+        int64_t token1Idx, int64_t rank0, const RunInfo &runInfo, ConstInfo &constInfo);
+    __aicore__ inline void CopyInOffloadKv(LocalTensor<KV_T> kvInUb, int64_t startRow,
+        int64_t keyOffset, int64_t topkBase, int64_t rank, int64_t row,
+        const ConstInfo &constInfo);
     __aicore__ inline void DequantKv(LocalTensor<Q_T> antiKvTensorAsB16, LocalTensor<KV_T> srcTensor, int64_t dealRow,
         ConstInfo &constInfo);
     __aicore__ inline void CopyOutKvUb2L1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputL1,
@@ -140,6 +153,21 @@ private:
     GlobalTensor<int32_t> blockTableGm;
     GlobalTensor<int32_t> cuSeqlensQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
+    GlobalTensor<int32_t> offloadQueryGm;
+    GlobalTensor<int16_t> offloadMembershipGm;
+    GlobalTensor<int32_t> hostBlockTableGm;
+    GlobalTensor<int32_t> stablePrefixGm;
+    GlobalTensor<KV_T> hostKvGm;
+    bool offloadEnabled = false;
+    bool offloadPayloadReady = false;
+    bool offloadBatchLoaded = false;
+    int64_t offloadBatchRank = 0;
+    static constexpr uint32_t OFFLOAD_BATCH_ROWS = 16;
+    static constexpr uint32_t OFFLOAD_TOPK_OFFSET = 8;  // int32 elements
+    static constexpr uint32_t OFFLOAD_QUERY_OFFSET = 24;
+    int64_t offloadInstallDest[OFFLOAD_BATCH_ROWS];
+    uint32_t offloadInstallRows[OFFLOAD_BATCH_ROWS];
+    uint32_t offloadInstallCount = 0;
 
     TBuf<> commonTBuf; // common的复用空间
     TQue<QuePosition::VECOUT, 1> stage1OutQue[2]; // 2份表示可能存在pingpong
@@ -161,17 +189,21 @@ private:
 };
 
 
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t
+QSFAVectorService<TEMPLATE_ARGS>::GetTopkBase(const RunInfo &runInfo, const ConstInfo &constInfo)
+{
+    if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+        uint64_t actualSeqQPrefixSum = runInfo.boIdx == 0 ? 0 : cuSeqlensQGm.GetValue(runInfo.boIdx - 1);
+        return (actualSeqQPrefixSum + runInfo.s1oIdx) * constInfo.sparseBlockCount;
+    } else {
+        return (runInfo.boIdx * constInfo.s1Size + runInfo.s1oIdx) * constInfo.sparseBlockCount;
+    }
+}
+
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::GetRealCmpS2Idx(int64_t &token0Idx, int64_t &token1Idx,
     int64_t s2IdxInBase, const RunInfo &runInfo, ConstInfo &constInfo)
 {
-    int64_t topkBS1Idx = 0;
-    if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
-        uint64_t actualSeqQPrefixSum = runInfo.boIdx == 0 ? 0 : cuSeqlensQGm.GetValue(runInfo.boIdx - 1);
-        topkBS1Idx += (actualSeqQPrefixSum + runInfo.s1oIdx) * constInfo.sparseBlockCount; // T, N2(1), K
-    } else {
-        topkBS1Idx += runInfo.boIdx * constInfo.s1Size * constInfo.sparseBlockCount +
-            runInfo.s1oIdx * constInfo.sparseBlockCount; // B, S1, N2(1), K
-    }
+    int64_t topkBS1Idx = GetTopkBase(runInfo, constInfo);
 
     int64_t qsfaCmpS2LoopCnt = runInfo.s2LoopCount;
     int64_t qsfaTopkIdx = s2IdxInBase + qsfaCmpS2LoopCnt * constInfo.s2BaseSize;
@@ -179,13 +211,17 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     if (unlikely(qsfaTopkIdx >= constInfo.sparseBlockCount)) {
         token0Idx = -1;
     } else {
-        token0Idx = SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx) + runInfo.s2StartIdx;
+        token0Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
+            OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
+            SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
     }
     qsfaTopkIdx += 1;
     if (unlikely((qsfaTopkIdx >= constInfo.sparseBlockCount) || (s2IdxInBase + 1 >= sparseS2End))) {
         token1Idx = -1;
     } else {
-        token1Idx = SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx) + runInfo.s2StartIdx;
+        token1Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
+            OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
+            SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
     }
 }
 
@@ -236,13 +272,73 @@ QSFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64
     DataCopyPad(kvInUb[startRow * combineDimAlign], keyGm[keyOffset], intriParams, padParams);
 }
 
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyInOffloadKv(
+    LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t keyOffset, int64_t topkBase,
+    int64_t rank, int64_t row, const ConstInfo &constInfo)
+{
+    if constexpr (std::is_same<KV_T, int8_t>::value) {
+        if (keyOffset < 0 || rank >= constInfo.sparseBlockCount) {
+            return;
+        }
+        const auto &params = tilingData->baseParams;
+        const int32_t encoded = commonTBuf.template Get<int16_t>().GetValue(rank - offloadBatchRank);
+        const uint32_t combineBytes = constInfo.dSizeVInput * sizeof(KV_T);
+        const uint32_t combineDimAlign = CeilAlign(combineBytes, BUFFER_SIZE_BYTE_32B) / sizeof(KV_T);
+        if (encoded > 0) {
+            CopyInSingleKv(kvInUb, startRow, keyOffset, combineBytes);
+            return;
+        }
+
+        const int32_t token = commonTBuf.template Get<int32_t>().GetValue(OFFLOAD_QUERY_OFFSET + rank - offloadBatchRank);
+        const int32_t prefix = stablePrefixGm.GetValue(row);
+        if (token < 0 || token >= prefix || params.hostTableColumns <= 0 ||
+            token / blockSize >= params.hostTableColumns) {
+            AscendC::Trap();
+            return;
+        }
+        const int32_t page = hostBlockTableGm.GetValue(row * params.hostTableColumns + token / blockSize);
+        if (page < 0 || page >= params.hostBlockCount) {
+            AscendC::Trap();
+            return;
+        }
+        const int64_t source = static_cast<int64_t>(page) * blockSize + token % blockSize;
+        DataCopyExtParams copyParams{1, combineBytes, 0, 0, 0};
+        DataCopyPadExtParams<KV_T> padParams{true, 0,
+            static_cast<uint8_t>(combineDimAlign - constInfo.dSizeVInput), 0};
+        DataCopyPad(kvInUb[startRow * combineDimAlign], hostKvGm[source * constInfo.dSizeVInput],
+            copyParams, padParams);
+        if (encoded < 0) {
+            offloadInstallDest[offloadInstallCount] = keyOffset;
+            offloadInstallRows[offloadInstallCount] = startRow;
+            ++offloadInstallCount;
+        }
+    }
+}
+
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_ARGS>::CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow,
-    int64_t token0Idx, int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo)
+    int64_t token0Idx, int64_t token1Idx, int64_t rank0, const RunInfo &runInfo, ConstInfo &constInfo)
 {
     int64_t keyOffset0 = GetkeyOffset(token0Idx, runInfo, constInfo);
     int64_t keyOffset1 = GetkeyOffset(token1Idx, runInfo, constInfo);
     if (unlikely(keyOffset0 < 0 && keyOffset1 < 0)) {
         return 0;
+    }
+    if (offloadEnabled && !offloadPayloadReady) {
+        rank0 += runInfo.s2LoopCount * constInfo.s2BaseSize;
+        const int64_t topkBase = GetTopkBase(runInfo, constInfo);
+        const int64_t row = topkBase / constInfo.sparseBlockCount;
+        const auto member = commonTBuf.template Get<int16_t>();
+        const int32_t encoded0 = keyOffset0 >= 0 ? member.GetValue(rank0 - offloadBatchRank) : 1;
+        const int32_t encoded1 = keyOffset1 >= 0 && rank0 + 1 < constInfo.sparseBlockCount ?
+            member.GetValue(rank0 + 1 - offloadBatchRank) : 1;
+        const bool direct0 = encoded0 <= 0;
+        const bool direct1 = encoded1 <= 0;
+        if (direct0 || direct1) {
+            CopyInOffloadKv(kvInUb, startRow, keyOffset0, topkBase, rank0, row, constInfo);
+            CopyInOffloadKv(kvInUb, startRow + (keyOffset0 >= 0), keyOffset1,
+                topkBase, rank0 + 1, row, constInfo);
+            return (keyOffset0 >= 0) + (keyOffset1 >= 0);
+        }
     }
     uint32_t combineBytes = constInfo.dSizeVInput * sizeof(KV_T);
     int64_t keySrcStride = (keyOffset0 > keyOffset1 ? (keyOffset0 - keyOffset1) * sizeof(KV_T):
@@ -464,15 +560,52 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CalSparseCalSize(const 
 }
 
 TEMPLATES_DEF_NO_DEFAULT
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CommitOffloadCurrentKv(
+    const RunInfo &runInfo, ConstInfo &constInfo)
+{
+    constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
+    if constexpr (std::is_same<KV_T, int8_t>::value) {
+        if (!offloadEnabled || GetSubBlockIdx() != 0 || runInfo.s2StartIdx != 0 || runInfo.goIdx != 0) return;
+        const auto &params = tilingData->baseParams;
+        const int64_t row = GetTopkBase(runInfo, constInfo) / constInfo.sparseBlockCount;
+        const int64_t control = row * params.membershipRowStride + params.membershipControlOffset;
+        if (offloadMembershipGm.GetValue(control + 15) != CURRENT_KV_DESCRIPTOR_MARKER ||
+            offloadMembershipGm.GetValue(control + 13) == 0) return;
+        if (offloadMembershipGm.GetValue(control + PLAN_ERROR_CONTROL) != 0) { AscendC::Trap(); return; }
+        const uint32_t token = static_cast<uint16_t>(offloadMembershipGm.GetValue(control + 11)) |
+            (static_cast<uint32_t>(static_cast<uint16_t>(offloadMembershipGm.GetValue(control + 12))) << 16U);
+        if (token / blockSize >= params.hostTableColumns) { AscendC::Trap(); return; }
+        const int64_t page = hostBlockTableGm.GetValue(row * params.hostTableColumns + token / blockSize);
+        if (page < 0 || page >= params.hostBlockCount) { AscendC::Trap(); return; }
+        const int64_t stride = offloadMembershipGm.GetValue(control + 6);
+        const int64_t slot = offloadMembershipGm.GetValue(control + 14);
+        if (slot < 0 || slot >= stride) { AscendC::Trap(); return; }
+        const int64_t source = GetkeyOffset(slot, runInfo, constInfo);
+        if (source < 0) { AscendC::Trap(); return; }
+        auto local = stage0InQue.AllocTensor<KV_T>();
+        DataCopyExtParams copy{1, PACKED_C8_ROW_BYTES, 0, 0, 0};
+        DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
+        DataCopyPad(local, keyGm[source], copy, pad);
+        SetFlag<HardEvent::MTE2_MTE3>(0);
+        WaitFlag<HardEvent::MTE2_MTE3>(0);
+        DataCopyPad(hostKvGm[(page * blockSize + token % blockSize) * PACKED_C8_ROW_BYTES], local, copy);
+        SetFlag<HardEvent::MTE3_MTE2>(0);
+        WaitFlag<HardEvent::MTE3_MTE2>(0);
+        stage0InQue.FreeTensor(local);
+    }
+}
+
+TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec0(
     Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputL1,
     Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
     const RunInfo &runInfo, ConstInfo &constInfo)
 {
     outputL1.WaitCrossCore(); // 核间同步
-    blockSize = constInfo.blockSize;
-    maxBlockNumPerBatch = constInfo.maxBlockNumPerBatch;
+    blockSize = constInfo.cmpBlockSize;
+    maxBlockNumPerBatch = constInfo.cmpMaxBlockNumPerBatch;
 
+    CommitOffloadCurrentKv(runInfo, constInfo);
     CalSparseCalSize(runInfo, constInfo);
     ProcessSparseKv(outputL1, v0ResGm, runInfo, constInfo);
 
@@ -495,6 +628,27 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     if (qsfaSparseCalSize == 0) {
         return;
     }
+    offloadPayloadReady = false;
+    offloadBatchLoaded = false;
+    if (offloadEnabled) {
+        const int64_t row = GetTopkBase(runInfo, constInfo) / constInfo.sparseBlockCount;
+        const int64_t control = row * tilingData->baseParams.membershipRowStride +
+            tilingData->baseParams.membershipControlOffset;
+        if (offloadMembershipGm.GetValue(control + PLAN_LAYOUT_CONTROL) == DIRECT_PLAN_MARKER &&
+            offloadMembershipGm.GetValue(control + PLAN_ERROR_MAGIC_CONTROL) == PLAN_ERROR_MAGIC &&
+            offloadMembershipGm.GetValue(control + PLAN_ERROR_CONTROL) != 0) {
+            AscendC::Trap();
+            return;
+        }
+        constexpr int64_t MISS_DESCRIPTOR_DELTA = -2080;
+        constexpr int16_t MISS_READY = 0x5A4E;
+        const bool allHits = offloadMembershipGm.GetValue(control + MISS_DESCRIPTOR_DELTA) == 0 &&
+            offloadMembershipGm.GetValue(control + MISS_DESCRIPTOR_DELTA + 1) == MISS_READY &&
+            offloadMembershipGm.GetValue(control + MISS_DESCRIPTOR_DELTA + 16) == 0 &&
+            offloadMembershipGm.GetValue(control + MISS_DESCRIPTOR_DELTA + 17) == MISS_READY &&
+            offloadMembershipGm.GetValue(control + 8) == 0;
+        offloadPayloadReady = allHits;
+    }
     // Left-closed, right-open interval
     // 4x = 2x + 2x
     // 4x + 1 = (2x + 2) + (2x - 1)
@@ -507,6 +661,33 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
+        offloadInstallCount = 0;
+        if (offloadEnabled && !offloadPayloadReady) {
+            // Vec0 uses 160 bytes of the existing 512-byte softmax scratch.
+            // Its metadata is consumed before Vec1 reuses this buffer.
+            const auto &params = tilingData->baseParams;
+            const int64_t topkBase = GetTopkBase(runInfo, constInfo);
+            const int64_t row = topkBase / constInfo.sparseBlockCount;
+            offloadBatchRank = runInfo.s2LoopCount * constInfo.s2BaseSize + s2;
+            const uint32_t rows = Min(static_cast<int64_t>(OFFLOAD_BATCH_ROWS), sparseS2End - s2);
+            SetFlag<HardEvent::V_MTE2>(0);
+            WaitFlag<HardEvent::V_MTE2>(0);
+            DataCopyPad(commonTBuf.template Get<int16_t>(),
+                offloadMembershipGm[row * params.membershipRowStride +
+                    params.membershipControlOffset - constInfo.sparseBlockCount + offloadBatchRank],
+                DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int16_t)), 0, 0, 0},
+                DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            auto indices = commonTBuf.template Get<int32_t>();
+            DataCopyPad(indices[OFFLOAD_TOPK_OFFSET], SparseIndicesGm[topkBase + offloadBatchRank],
+                DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            DataCopyPad(indices[OFFLOAD_QUERY_OFFSET], offloadQueryGm[topkBase + offloadBatchRank],
+                DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_S>(0);
+            WaitFlag<HardEvent::MTE2_S>(0);
+            offloadBatchLoaded = true;
+        }
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
         while (dealRow < Min(16, qsfaSparseCalSize) && s2<sparseS2End) { // 拷贝满16行或者遇到-1
@@ -516,7 +697,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                 meetEnd = true;
                 break;
             }
-            dealRow += CopyInKvSparse(kvInUb, dealRow, token0Idx, token1Idx, runInfo, constInfo);
+            dealRow += CopyInKvSparse(kvInUb, dealRow, token0Idx, token1Idx, s2 - 2, runInfo, constInfo);
             if (token1Idx == -1) {
                 meetEnd = true;
                 break;
@@ -526,12 +707,26 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             stage0InQue.FreeTensor(kvInUb);
             return;
         }
+        if (offloadInstallCount != 0) {
+            SetFlag<HardEvent::MTE2_MTE3>(0);
+            WaitFlag<HardEvent::MTE2_MTE3>(0);
+            const uint32_t bytes = constInfo.dSizeVInput * sizeof(KV_T);
+            const uint32_t aligned = CeilAlign(bytes, BUFFER_SIZE_BYTE_32B) / sizeof(KV_T);
+            for (uint32_t i = 0; i < offloadInstallCount; ++i) {
+                DataCopyPad(keyGm[offloadInstallDest[i]], kvInUb[offloadInstallRows[i] * aligned],
+                    DataCopyExtParams{1, bytes, 0, 0, 0});
+            }
+        }
         stage0InQue.EnQue(kvInUb);
         kvInUb = stage0InQue.DeQue<KV_T>();
 
         // 2、dequant by vf
         LocalTensor<Q_T> kvDequantOutUb = stage0OutQue.AllocTensor<Q_T>();
         DequantKv(kvDequantOutUb, kvInUb, dealRow, constInfo);
+        if (offloadInstallCount != 0) {
+            SetFlag<HardEvent::MTE3_MTE2>(0);
+            WaitFlag<HardEvent::MTE3_MTE2>(0);
+        }
         stage0InQue.FreeTensor(kvInUb);
         stage0OutQue.EnQue(kvDequantOutUb);
         kvDequantOutUb = stage0OutQue.DeQue<Q_T>();
@@ -734,6 +929,20 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CleanOutput(__gm__ uint
 {
     if ASCEND_IS_AIV {
         this->attentionOutGm.SetGlobalBuffer((__gm__ OUTPUT_T *)attentionOut);
+        if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+            const uint64_t outputRows = tilingData->baseParams.outputTokens;
+            if (outputRows > constInfo.s1Size) {
+                const uint64_t rows = outputRows - constInfo.s1Size;
+                const uint64_t perCore = (rows + 2 * GetBlockNum() - 1) / (2 * GetBlockNum());
+                const uint64_t start = GetBlockIdx() * perCore;
+                if (start < rows) {
+                    const uint64_t count = rows - start < perCore ? rows - start : perCore;
+                    const uint64_t rowElements = constInfo.gSize * constInfo.dSizeV;
+                    matmul::InitOutput<OUTPUT_T>(attentionOutGm[(constInfo.s1Size + start) * rowElements],
+                        count * rowElements, 0);
+                }
+            }
+        }
         if (constInfo.needInit == 1) {
             InitOutputSingleCore(constInfo);
         }
@@ -749,6 +958,30 @@ __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices, __gm__ uint8_t *blockTable
     if constexpr (isPa) {
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
     }
+}
+
+TEMPLATES_DEF_NO_DEFAULT
+__aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOffload(
+    __gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
+    __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens)
+{
+    const auto &params = tilingData->baseParams;
+    offloadEnabled = params.hostKvAddress != 0;
+    if (!offloadEnabled) {
+        return;
+    }
+    if (offloadQuery == nullptr || offloadMembership == nullptr || hostBlockTable == nullptr ||
+        stablePrefixLens == nullptr || params.membershipRowStride < params.membershipControlOffset + 16 ||
+        params.hostTableColumns <= 0 || params.hostBlockCount <= 0 ||
+        params.blockSize <= 0 || params.dSizeVInput != PACKED_C8_ROW_BYTES || sizeof(KV_T) != 1) {
+        AscendC::Trap();
+        return;
+    }
+    offloadQueryGm.SetGlobalBuffer((__gm__ int32_t *)offloadQuery);
+    offloadMembershipGm.SetGlobalBuffer((__gm__ int16_t *)offloadMembership);
+    hostBlockTableGm.SetGlobalBuffer((__gm__ int32_t *)hostBlockTable);
+    stablePrefixGm.SetGlobalBuffer((__gm__ int32_t *)stablePrefixLens);
+    hostKvGm.SetGlobalBuffer((__gm__ KV_T *)params.hostKvAddress);
 }
 
 TEMPLATES_DEF_NO_DEFAULT
@@ -798,7 +1031,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.gSize = sparseAttnSharedkvBaseParams.nNumOfQInOneGroup;
 
     sharedParams.sparseBlockCount = sparseAttnSharedkvBaseParams.sparseBlockCount;
-    sharedParams.maskMode = sparseAttnSharedkvBaseParams.sparseMode;
+    sharedParams.cmpMaskMode = sparseAttnSharedkvBaseParams.sparseMode;
     sharedParams.layoutType = sparseAttnSharedkvBaseParams.outputLayout;
     sharedParams.dSizeRope = 64; // 64: 编码维度
     sharedParams.softmaxScale = sparseAttnSharedkvBaseParams.scaleValue;
@@ -806,8 +1039,8 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.dSizeVInput = sparseAttnSharedkvBaseParams.dSizeVInput;
     sharedParams.usedCoreNum = this->tilingData->singleCoreParams.usedCoreNum;
     if constexpr (isPa) {
-        sharedParams.blockSize = sparseAttnSharedkvBaseParams.blockSize;
-        sharedParams.maxBlockNumPerBatch = sparseAttnSharedkvBaseParams.maxBlockNumPerBatch;
+        sharedParams.cmpBlockSize = sparseAttnSharedkvBaseParams.blockSize;
+        sharedParams.cmpMaxBlockNumPerBatch = sparseAttnSharedkvBaseParams.maxBlockNumPerBatch;
     }
 
     sharedParams.isActualSeqLengthsNull = sparseAttnSharedkvBaseParams.isActualLenDimsNull;
@@ -878,6 +1111,8 @@ public:
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, ConstInfo &constInfo) {}
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable) {}
+    __aicore__ inline void InitOffload(__gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
+        __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens) {}
     __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling,
         CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths) {};
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &constInfo) {}

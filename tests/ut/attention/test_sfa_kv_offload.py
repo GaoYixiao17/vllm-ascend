@@ -1,7 +1,7 @@
 """Regression tests for SFA KV-offload attention metadata."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -12,6 +12,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState  # noqa: E40
 from vllm_ascend.attention.sfa_kv_offload import (  # noqa: E402
     AscendSFAKVOffloadImpl,
     AscendSFAKVOffloadMetadataBuilder,
+    PreprocessType,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (  # noqa: E402
@@ -125,6 +126,33 @@ def _make_fused_overlap_impl() -> AscendSFAKVOffloadImpl:
     impl._fused_overlap_decode_logged = True
     impl.skip_topk = False
     return impl
+
+
+def test_cpu_decode_offload_uses_fused_overlap_by_default():
+    impl = _make_fused_overlap_impl()
+    impl._offload_layer_name = lambda: "layer.0"
+    output = torch.empty((1, 2))
+    impl._execute_fused_overlap_offload_decode = lambda *args, **kwargs: output
+    impl._pad_to_input_tokens = lambda result, count: result
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        req_ids_tensor=torch.tensor([7]),
+        token_to_req=torch.tensor([0]),
+    )
+
+    result = impl._execute_sparse_flash_attention_process(
+        torch.empty((1, 2)),
+        torch.empty((1, 2)),
+        (),
+        torch.empty((1, 4), dtype=torch.int32),
+        metadata,
+        torch.tensor([1]),
+        torch.tensor([1]),
+    )
+
+    assert result is output
 
 
 def test_mtp_rewrite_invalidates_membership_slot_map():
@@ -362,3 +390,136 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
         refreshed.seq_len_thresholds.reshape(-1),
         torch.tensor([5, 6], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("lookup_backend", ["turbo_lookup", "fused_lookup_update"])
+@pytest.mark.parametrize("enable_c8", [False, True])
+@pytest.mark.parametrize("has_prefill", [False, True])
+def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8, has_prefill):
+    impl = _make_fused_overlap_impl()
+    impl.lookup_backend = lookup_backend
+    impl.enable_sparse_sfa_c8 = enable_c8
+    impl._is_mtp_layer = False
+    impl.sfa_qsfa_tile_size = 128
+    impl.qk_rope_head_dim = 1
+    query = torch.ones((2, 2, 3))
+    rope = torch.ones((2, 2, 1))
+    topk = torch.zeros((2, 4), dtype=torch.int32)
+    cumulative = torch.tensor([1, 2], dtype=torch.int32)
+    lengths = torch.tensor([8, 8], dtype=torch.int32)
+    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    layer = "model.layers.1.self_attn"
+    calls = []
+    metadata = SimpleNamespace(
+        num_decodes=2,
+        num_prefills=int(has_prefill),
+        req_ids_tensor=torch.tensor([1, 2]),
+        token_to_req=torch.tensor([0, 1], dtype=torch.int32),
+        block_table=table,
+    )
+    plan = SimpleNamespace(
+        topk=topk,
+        membership=torch.zeros((2, 1, 16400), dtype=torch.int16),
+        block_table=table,
+        block_status=torch.zeros((2, 1, 8), dtype=torch.int32),
+        resident_layout=(topk.unsqueeze(1), table, lengths),
+        common_inputs=(lengths, metadata.req_ids_tensor, lengths - 1, table, lengths, cumulative),
+    )
+    cache_dtype = torch.int8 if enable_c8 else torch.bfloat16
+    cache_k = torch.zeros((2, 8, 1, 3), dtype=cache_dtype)
+    cache_v = torch.zeros((2, 8, 1, 0 if enable_c8 else 1), dtype=cache_dtype)
+    manager = SimpleNamespace(
+        prepare_npu_fused_plan=MagicMock(return_value=plan),
+        prepare_fused_lookup_update_plan=MagicMock(return_value=plan),
+        topk_buffers_k=[cache_k],
+        topk_buffers_v=[cache_v],
+        _get_offload_layer_id=lambda _: 0,
+        get_fused_overlap_cpu_kv_inputs=lambda _: (cache_k, cache_v),
+        inject_npu_current_kv=lambda *args: calls.append("current_kv"),
+        finish_npu_fused_layer=lambda *args: calls.append("finish"),
+        wait_for_current_kv_writeback=lambda *args, **kwargs: calls.append("writeback"),
+    )
+    op_inputs = {}
+    expected_op = "npu_kv_quant_sparse_flash_attention_offload" if enable_c8 else "npu_fused_sparse_attention_overlap"
+
+    def require_op(name):
+        assert name == expected_op
+
+        def op(**kwargs):
+            calls.append("host_capable_sfa")
+            op_inputs.update(kwargs)
+            return (query,) if enable_c8 else query
+
+        return op
+
+    with (
+        patch.object(impl, "_require_custom_op", side_effect=require_op),
+        patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
+        patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=SimpleNamespace(capturing=True)),
+    ):
+        result = impl._execute_fused_overlap_offload_decode(query, rope, topk, metadata, cumulative, lengths, layer)
+
+    assert result is query
+    assert calls == [
+        *(["current_kv"] if has_prefill else []),
+        "host_capable_sfa",
+        "finish",
+    ]
+    if lookup_backend == "turbo_lookup":
+        manager.prepare_npu_fused_plan.assert_called_once()
+        manager.prepare_fused_lookup_update_plan.assert_not_called()
+    else:
+        manager.prepare_fused_lookup_update_plan.assert_called_once()
+        manager.prepare_npu_fused_plan.assert_not_called()
+    assert op_inputs["offload_membership" if enable_c8 else "selection_membership_map"] is plan.membership
+    assert op_inputs["output_tokens"] == 0
+
+
+@pytest.mark.parametrize("lookup_backend", ["turbo_lookup", "fused_lookup_update"])
+def test_npu_backends_share_native_bf16_kv_generation(lookup_backend):
+    impl = _make_fused_overlap_impl()
+    impl.lookup_backend = lookup_backend
+    impl.enable_sparse_sfa_c8 = False
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = 2
+    impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-6)
+    impl._offload_layer_name = lambda: "layer.0"
+    impl._compute_kv_only = MagicMock(side_effect=AssertionError("NPU backends must fuse KV generation"))
+    metadata = SimpleNamespace(attn_state=AscendAttentionState.DecodeOnly, num_prefills=0, num_decodes=1)
+    store = MagicMock()
+    with patch(
+        "vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager",
+        return_value=SimpleNamespace(store_npu_current_kv=store),
+    ):
+        rope, kv = impl.exec_kv(
+            torch.ones((1, 6)), torch.ones((1, 2)), torch.zeros((1, 2)), (), torch.tensor([0]), metadata
+        )
+    store.assert_called_once()
+    assert store.call_args.args[0] == "layer.0"
+    assert store.call_args.args[1] is kv
+    assert store.call_args.args[2] is rope
+    assert store.call_args.kwargs["norm_rope"][-1] == 1e-6
+
+
+@pytest.mark.parametrize("lookup_backend", ["cpu", "turbo_lookup", "fused_lookup_update"])
+def test_only_npu_backends_share_prolog_selection(lookup_backend):
+    impl = _make_fused_overlap_impl()
+    impl.lookup_backend = lookup_backend
+    with (
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.AscendSFAImpl._fused_preprocess_type",
+            return_value=PreprocessType.PROLOG_V3,
+        ),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.AscendSFAImpl._resolve_preprocess_type",
+            return_value=PreprocessType.PROLOG_V3,
+        ) as resolve,
+    ):
+        actual = impl._resolve_preprocess_type(torch.bfloat16)
+    if lookup_backend == "cpu":
+        assert actual == PreprocessType.NATIVE
+        resolve.assert_not_called()
+    else:
+        assert actual == PreprocessType.PROLOG_V3
+        resolve.assert_called_once_with(torch.bfloat16)

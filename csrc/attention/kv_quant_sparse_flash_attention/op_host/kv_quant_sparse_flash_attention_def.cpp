@@ -105,6 +105,7 @@ public:
         this->Attr("host_kv_address").AttrType(OPTIONAL).Int(0);
         this->Attr("host_block_count").AttrType(OPTIONAL).Int(0);
         this->Attr("membership_control_offset").AttrType(OPTIONAL).Int(0);
+        this->Attr("output_tokens").AttrType(OPTIONAL).Int(0);
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)

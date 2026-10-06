@@ -174,6 +174,7 @@ if (BUILD_OPEN_PROJECT)
     target_link_libraries(cust_opmaster PRIVATE
             $<BUILD_INTERFACE:intf_pub>
             $<BUILD_INTERFACE:ops_transformer_utils_tiling_headers>
+            $<$<TARGET_EXISTS:opsbase>:opsbase>
             $<$<BOOL:${alog_FOUND}>:$<BUILD_INTERFACE:alog_headers>>
             $<$<BOOL:${dlog_FOUND}>:$<BUILD_INTERFACE:dlog_headers>>
             -Wl,--whole-archive

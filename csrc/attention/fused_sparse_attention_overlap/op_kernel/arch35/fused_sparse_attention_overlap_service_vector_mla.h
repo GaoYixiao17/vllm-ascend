@@ -135,6 +135,7 @@ private:
         int64_t startRow, int64_t selectionTokenOffset, ConstInfo &constInfo);
     __aicore__ inline bool PrepareExternalSelectionPlan(const RunInfo &runInfo,
         ConstInfo &constInfo, LocalTensor<int16_t> selectionPlanLocal, int64_t &logicalSelectionRow);
+    __aicore__ inline void CommitOffloadCurrentKv(const RunInfo &runInfo, ConstInfo &constInfo, LocalTensor<int16_t> control);
     __aicore__ inline uint32_t CopyInKvWithExternalPlan(LocalTensor<KV_T> kvInUb,
         LocalTensor<int16_t> compactPlanLocal, int64_t startRow, int64_t token0Idx,
         int64_t token1Idx, int16_t planValue0, int16_t planValue1,
@@ -368,6 +369,40 @@ FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::CopyInSingleSelectionKv
         copyParams, padParams);
 }
 
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::CommitOffloadCurrentKv(
+    const RunInfo &runInfo, ConstInfo &constInfo, LocalTensor<int16_t> control)
+{
+    constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
+    if constexpr (!isPa) { return; }
+    if (GetSubBlockIdx() != 0 || runInfo.s2LoopCount != 0 || runInfo.goIdx != 0 ||
+        control.GetValue(15) != CURRENT_KV_DESCRIPTOR_MARKER || control.GetValue(13) == 0) { return; }
+    const uint32_t token = static_cast<uint16_t>(control.GetValue(11)) |
+        (static_cast<uint32_t>(static_cast<uint16_t>(control.GetValue(12))) << 16U);
+    const int64_t slot = control.GetValue(14);
+    if (slot < 0 || slot >= selectionDirectRowStride || token / blockSize >= maxBlockNumPerBatch) {
+        AscendC::Trap(); return;
+    }
+    const int32_t page = blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + token / blockSize);
+    if (page < 0) { AscendC::Trap(); return; }
+    const int64_t source = selectionDataRow * selectionDirectRowStride + slot;
+    const int64_t target = static_cast<int64_t>(page) * blockSize + token % blockSize;
+    auto local = stage0OutBuf[0].template Get<KV_T>();
+    DataCopyExtParams kvCopy{1, static_cast<uint32_t>(constInfo.dSizeNope * sizeof(KV_T)), 0, 0, 0};
+    DataCopyExtParams ropeCopy{1, static_cast<uint32_t>(constInfo.dSizeRope * sizeof(KV_T)), 0, 0, 0};
+    DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
+    SetFlag<HardEvent::MTE3_MTE2>(0);
+    WaitFlag<HardEvent::MTE3_MTE2>(0);
+    DataCopyPad(local, selectionKvCacheGm[source * constInfo.dSizeNope], kvCopy, pad);
+    DataCopyPad(local[constInfo.dSizeNope], selectionKRopeGm[source * constInfo.dSizeRope], ropeCopy, pad);
+    SetFlag<HardEvent::MTE2_MTE3>(0);
+    WaitFlag<HardEvent::MTE2_MTE3>(0);
+    DataCopyPad(keyGm[target * constInfo.dSizeNope], local, kvCopy);
+    DataCopyPad(keyRopeGm[target * constInfo.dSizeRope], local[constInfo.dSizeNope], ropeCopy);
+    SetFlag<HardEvent::MTE3_MTE2>(0);
+    WaitFlag<HardEvent::MTE3_MTE2>(0);
+}
+
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline bool
 FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::PrepareExternalSelectionPlan(
     const RunInfo &runInfo, ConstInfo &constInfo, LocalTensor<int16_t> selectionPlanLocal,
@@ -386,7 +421,7 @@ FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::PrepareExternalSelectio
     LocalTensor<int16_t> controlLocal = commonTBuf.template Get<int16_t>();
     DataCopyExtParams controlParams;
     controlParams.blockCount = 1;
-    controlParams.blockLen = 8 * sizeof(int16_t);
+    controlParams.blockLen = 16 * sizeof(int16_t);
     controlParams.srcStride = 0;
     controlParams.dstStride = 0;
     DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
@@ -396,6 +431,12 @@ FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::PrepareExternalSelectio
         controlParams, controlPadParams);
     SetFlag<HardEvent::MTE2_S>(mte2ToSPlan);
     WaitFlag<HardEvent::MTE2_S>(mte2ToSPlan);
+    if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
+        controlLocal.GetValue(10) == 0x5A46 &&
+        controlLocal.GetValue(9) != 0) {
+        AscendC::Trap();
+        return false;
+    }
 
     int64_t planCount = static_cast<int64_t>(controlLocal.GetValue(2));
     int64_t chunkPlanStart = runInfo.s2LoopCount * constInfo.s2BaseSize;
@@ -413,6 +454,7 @@ FusedSparseAttentionOverlapVectorService<TEMPLATE_ARGS>::PrepareExternalSelectio
     if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
         controlLocal.GetValue(6) > 0) {
         selectionDirectRowStride = static_cast<int64_t>(controlLocal.GetValue(6));
+        CommitOffloadCurrentKv(runInfo, constInfo, controlLocal);
     }
     selectionPlanOffset = planOffset;
     int64_t chunkPlanCount = static_cast<int64_t>(runInfo.s2RealSize);

@@ -531,14 +531,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     const c10::optional<at::Tensor> &stable_prefix_lens,
     int64_t host_kv_address,
     int64_t host_block_count,
-    int64_t membership_control_offset)
+    int64_t membership_control_offset,
+    int64_t output_tokens)
 {
-    return npu_kv_quant_sparse_flash_attention_meta(
+    TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= query.sym_size(0)),
+                "output_tokens must cover all TND query rows");
+    auto result = npu_kv_quant_sparse_flash_attention_meta(
         query, key, value, sparse_indices, scale_value, key_quant_mode, value_quant_mode,
         key_dequant_scale, value_dequant_scale, block_table, actual_seq_lengths_query,
         actual_seq_lengths_kv, sparse_block_size, layout_query, layout_kv, sparse_mode,
         pre_tokens, next_tokens, attention_mode, quant_scale_repo_mode, tile_size,
         rope_head_dim, return_softmax_lse);
+    if (output_tokens != 0) {
+        std::get<0>(result) = at::empty_symint(
+            {c10::SymInt(output_tokens), query.sym_size(1), query.sym_size(2) - c10::SymInt(rope_head_dim)},
+            query.options());
+    }
+    return result;
 }
 
 at::Tensor npu_fused_sparse_attention_overlap_meta(
@@ -589,6 +598,93 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
         out_sizes[0] = output_tokens;
     }
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
+}
+
+std::tuple<at::Tensor, at::Tensor> dsa_sparse_turbo_lookup_update_batch_sim_meta(
+    at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots,
+    at::Tensor& free_head, const at::Tensor& req_pool_entries,
+    const at::Tensor& query_start_loc, const at::Tensor& query_index,
+    const at::Tensor& query_positions, const at::Tensor& tail_starts,
+    int64_t req_num, int64_t block_size)
+{
+    TORCH_CHECK(req_num > 0 && block_size > 0, "invalid fused lookup request count or block size");
+    TORCH_CHECK(index.dim() == 2 && index.sym_size(1) >= 10240 &&
+                slot_to_index.dim() == 2 && slot_to_index.sym_size(1) == 10240 &&
+                free_slots.dim() == 2 && free_slots.sym_size(1) == 2048 &&
+                free_head.dim() == 2 && free_head.sym_size(1) == 16,
+                "invalid fused lookup state geometry");
+    TORCH_CHECK(req_pool_entries.dim() == 1 && req_pool_entries.sym_size(0) == req_num &&
+                query_start_loc.dim() == 1 && query_start_loc.sym_size(0) == req_num + 1 &&
+                query_index.dim() == 2 && query_index.sym_size(0) >= req_num &&
+                query_index.sym_size(1) == 2048 && query_positions.dim() == 1 &&
+                query_positions.sym_size(0) == query_index.sym_size(0) &&
+                tail_starts.dim() == 1 && tail_starts.sym_size(0) == req_num,
+                "invalid fused lookup query geometry");
+    return {at::empty_like(query_index), at::empty_like(query_index)};
+}
+
+std::tuple<at::Tensor, at::Tensor> dsa_sparse_turbo_fused_lookup_update_batch_meta(
+    at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots,
+    at::Tensor& free_head, const at::Tensor& request_rows,
+    const at::Tensor& query_start_loc, const at::Tensor& query_index,
+    const at::Tensor& query_positions, const at::Tensor& verify_starts,
+    const at::Tensor& tail_starts, int64_t req_num, int64_t block_size, int64_t is_mtp)
+{
+    TORCH_CHECK(is_mtp == 0 || is_mtp == 1, "is_mtp must be 0 or 1");
+    TORCH_CHECK(request_rows.dim() == 1 && request_rows.sym_size(0) == req_num &&
+                verify_starts.dim() == 1 && verify_starts.sym_size(0) == req_num,
+                "invalid fused lookup request metadata");
+    return dsa_sparse_turbo_lookup_update_batch_sim_meta(
+        index, slot_to_index, free_slots, free_head, request_rows,
+        query_start_loc, query_index, query_positions, tail_starts, req_num, block_size);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+           at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+dsa_sparse_turbo_fused_lookup_update_prepare_plan_meta(
+    at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots, at::Tensor& free_head,
+    const at::Tensor& request_ids, const at::Tensor& cumulative, const at::Tensor& topk,
+    const at::Tensor& sequence_lengths, const at::Tensor& token_to_req,
+    const at::Tensor& host_block_table, int64_t block_size, int64_t is_mtp, bool write_host)
+{
+    TORCH_CHECK(index.dim() == 2 && index.scalar_type() == at::kInt && index.sym_size(1) >= 10240,
+                "index must be [pool, capacity>=10240] int32");
+    TORCH_CHECK(block_size > 0 && block_size <= 1024 && (is_mtp == 0 || is_mtp == 1),
+                "block size or MTP mode is invalid");
+    const auto pools = index.sym_size(0), requests = request_ids.sym_numel();
+    TORCH_CHECK(request_ids.dim() == 1 && requests > 0 && requests <= pools &&
+                topk.dim() == 2 && topk.sym_size(1) == 2048 && topk.sym_size(0) >= requests &&
+                topk.scalar_type() == at::kInt, "invalid lookup plan query geometry");
+    const auto rows = topk.sym_size(0);
+    TORCH_CHECK(slot_to_index.dim() == 2 && slot_to_index.sym_size(0) == pools && slot_to_index.sym_size(1) == 10240 &&
+                free_slots.dim() == 2 && free_slots.sym_size(0) == pools && free_slots.sym_size(1) == 2048 &&
+                free_head.dim() == 2 && free_head.sym_size(0) == pools && free_head.sym_size(1) == 16,
+                "lookup state shapes do not match");
+    for (const auto* state : {&slot_to_index, &free_slots, &free_head})
+        TORCH_CHECK(state->scalar_type() == at::kInt, "lookup states must be int32");
+    TORCH_CHECK(cumulative.dim() == 1 && cumulative.sym_numel() == requests &&
+                sequence_lengths.dim() == 1 && sequence_lengths.sym_numel() == requests &&
+                token_to_req.dim() == 1 && token_to_req.sym_numel() == rows &&
+                host_block_table.dim() == 2 && host_block_table.sym_size(0) == requests &&
+                host_block_table.sym_size(1) > 0 && host_block_table.scalar_type() == at::kInt,
+                "request and query metadata shapes do not match");
+    for (const auto* metadata : {&request_ids, &cumulative, &sequence_lengths, &token_to_req})
+        TORCH_CHECK(metadata->scalar_type() == at::kInt || metadata->scalar_type() == at::kLong,
+                    "request and query metadata must be int32 or int64");
+    for (const at::Tensor* tensor : {static_cast<const at::Tensor*>(&index),
+                              static_cast<const at::Tensor*>(&slot_to_index), static_cast<const at::Tensor*>(&free_slots),
+                              static_cast<const at::Tensor*>(&free_head), &request_ids,
+                              &cumulative, &topk, &sequence_lengths, &token_to_req, &host_block_table})
+        TORCH_CHECK(tensor->device() == index.device() && tensor->is_contiguous(),
+                    "lookup plan inputs must be contiguous and on one device");
+    const int64_t pages = (8192 + block_size - 1) / block_size + (2048 + block_size - 1) / block_size + 3;
+    TORCH_CHECK(pages * block_size < 32768, "hot-cache stride must fit int16 membership");
+    return {at::empty_like(topk), at::empty_like(topk),
+        at::empty_symint(c10::SymDimVector{rows, 1, 16400}, index.options().dtype(at::kShort)), at::empty_like(topk),
+        at::empty_symint(c10::SymDimVector{rows, pages}, index.options()),
+        at::empty_symint(c10::SymDimVector{8, rows}, index.options()),
+        at::empty_symint(c10::SymDimVector{rows, host_block_table.sym_size(1)}, index.options()),
+        at::empty_symint(c10::SymDimVector{1}, index.options())};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> dsa_lookup_meta(
@@ -656,7 +752,7 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
     TORCH_CHECK(topk.dim() == 2 && topk.sym_size(1) == 2048, "raw TopK must be [tokens, 2048]");
@@ -2435,6 +2531,12 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("dsa_lookup_functional", &vllm_ascend::meta::dsa_lookup_functional_meta);
     ops.impl("dsa_maintain", &vllm_ascend::meta::dsa_maintain_meta);
     ops.impl("dsa_maintain_functional", &vllm_ascend::meta::dsa_maintain_functional_meta);
+    ops.impl("dsa_sparse_turbo_lookup_update_batch_sim",
+             &vllm_ascend::meta::dsa_sparse_turbo_lookup_update_batch_sim_meta);
+    ops.impl("dsa_sparse_turbo_fused_lookup_update_batch",
+             &vllm_ascend::meta::dsa_sparse_turbo_fused_lookup_update_batch_meta);
+    ops.impl("dsa_sparse_turbo_fused_lookup_update_prepare_plan",
+             &vllm_ascend::meta::dsa_sparse_turbo_fused_lookup_update_prepare_plan_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_sparse_attention_score", &vllm_ascend::meta::npu_sparse_attention_score_meta);

@@ -237,18 +237,16 @@ void FlushModifiedTokenPositionToResidentSlotLines(int32_t* token_position_to_re
     }
 }
 
-// === 阶段 0：基于 resident_slots 写 indexGm（dual_core_opt 新增） ===
-// lookup（dual_core_opt）不写 indexGm，只写 slotToIndexGm。
-// maintain 负责在驱逐前，基于 resident_slots 中的 slot 值和 slotToIndexGm 中的 tokenId
-// 补写 indexGm[tokenId] = slot，恢复双向映射。
-// AICPU 单线程执行，无 cacheLine 冲突。
-void WriteTokenPositionToResidentSlotFromSlots(int32_t* token_position_to_resident_slot,
-                           int32_t* resident_slot_to_token_position,
-                           const int32_t* resident_slots,
-                           uint64_t* modified_index_lines,
-                           uint32_t pool_entry,
-                           uint32_t req_id,
-                           const MaintainGeometry& geo)
+// Commit the pending forward index and protect the canonical copy while the
+// query row is in cache. Duplicate misses remain orphaned for free-list reuse.
+uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
+                             int32_t* resident_slot_to_token_position,
+                             const int32_t* resident_slots,
+                             uint64_t* modified_index_lines,
+                             uint64_t* protected_slots,
+                             uint32_t pool_entry,
+                             uint32_t req_id,
+                             const MaintainGeometry& geo)
 {
     int32_t* req_token_position_to_resident_slot = token_position_to_resident_slot + pool_entry * INDEX_SIZE;
     int32_t* req_slot_to_index =
@@ -258,20 +256,27 @@ void WriteTokenPositionToResidentSlotFromSlots(int32_t* token_position_to_reside
 
     for (uint32_t i = 0; i < QUERY_COUNT; ++i) {
         const int32_t slot_value = req_last_query_slots[i];
-        if (slot_value == NOT_FOUND || slot_value < 0) {
+        if (slot_value == NOT_FOUND) {
             continue;
+        }
+        if (slot_value < 0 || static_cast<uint32_t>(slot_value) >= geo.slot_count) {
+            KERNEL_LOG_ERROR(
+                "DsaMaintain invariant failed: "
+                "invariant_code=%u invariant_name=%s "
+                "req_id=%u pool_entry=%u query_offset=%u slot=%d",
+                PROTECTED_SLOT_OUT_OF_RANGE,
+                InvariantName(PROTECTED_SLOT_OUT_OF_RANGE),
+                req_id, pool_entry, i, slot_value);
+            return PROTECTED_SLOT_OUT_OF_RANGE;
         }
         const uint32_t slot = static_cast<uint32_t>(slot_value);
-        if (slot >= geo.slot_count) {
-            continue;
-        }
         const int32_t slot_state = req_slot_to_index[slot];
         if (slot_state == NOT_FOUND) {
             continue;
         }
         const int32_t token_id = ClearReferenced(slot_state);
         if (token_id < 0 || static_cast<uint32_t>(token_id) >= INDEX_SIZE) {
-            continue;
+            return VICTIM_TOKEN_OUT_OF_RANGE;
         }
         const int32_t cur = req_token_position_to_resident_slot[static_cast<uint32_t>(token_id)];
         if (cur == NOT_FOUND) {
@@ -281,8 +286,12 @@ void WriteTokenPositionToResidentSlotFromSlots(int32_t* token_position_to_reside
         } else if (cur != static_cast<int32_t>(slot)) {
             // 孤儿：同一 token 跨 MTP 行重复 miss，本 slot 冗余，回收成空洞
             req_slot_to_index[slot] = NOT_FOUND;
+            continue;
         }
+        MarkProtectedSlot(protected_slots, slot);
+        req_slot_to_index[slot] = SetReferenced(slot_state);
     }
+    return MAINTAIN_OK;
 }
 
 uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
@@ -485,62 +494,18 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
             FlushDataCacheNoSync(row_query_slots, QUERY_COUNT * sizeof(int32_t));
             DataCacheSyncBarrier();
 
-            // Phase 0: 回填 indexGm + 孤儿回收（跨行重复 miss 回收）
-            WriteTokenPositionToResidentSlotFromSlots(
+            // Commit index entries and protect canonical slots in one scan.
+            const uint32_t status = CommitAndProtectRow(
                 token_position_to_resident_slot,
                 resident_slot_to_token_position,
                 resident_slots,
                 modified_index_lines,
+                protected_slots.data(),
                 pool_entry,
                 r,
                 geo);
-
-            // Phase 1: 保护该行 hit+miss slot（孤儿槽已回收为 NOT_FOUND，跳过）
-            for (uint32_t i = 0; i < QUERY_COUNT; ++i) {
-                const int32_t slot_value = row_query_slots[i];
-                if (slot_value == NOT_FOUND) {
-                    continue;
-                }
-                if (slot_value < 0 ||
-                    static_cast<uint32_t>(slot_value) >= geo.slot_count) {
-                    KERNEL_LOG_ERROR(
-                        "DsaMaintain invariant failed: "
-                        "invariant_code=%u invariant_name=%s "
-                        "req_id=%u pool_entry=%u query_offset=%u slot=%d",
-                        PROTECTED_SLOT_OUT_OF_RANGE,
-                        InvariantName(PROTECTED_SLOT_OUT_OF_RANGE),
-                        r, pool_entry, i, slot_value);
-                    return PROTECTED_SLOT_OUT_OF_RANGE;
-                }
-                const uint32_t protected_slot = static_cast<uint32_t>(slot_value);
-                const int32_t slot_state = req_slot_to_index[protected_slot];
-                if (slot_state == NOT_FOUND) {
-                    // 孤儿槽（跨行重复 miss 被回收），无需保护
-                    continue;
-                }
-                const int32_t protected_index = ClearReferenced(slot_state);
-                if (protected_index < 0 ||
-                    static_cast<uint32_t>(protected_index) >= INDEX_SIZE) {
-                    return VICTIM_TOKEN_OUT_OF_RANGE;
-                }
-                if (req_token_position_to_resident_slot[static_cast<uint32_t>(protected_index)] !=
-                    slot_value) {
-                    KERNEL_LOG_ERROR(
-                        "DsaMaintain invariant failed: "
-                        "invariant_code=%u invariant_name=%s "
-                        "req_id=%u pool_entry=%u query_offset=%u slot=%u "
-                        "token=%d forward_slot=%d",
-                        PROTECTED_SLOT_FORWARD_MISMATCH,
-                        InvariantName(PROTECTED_SLOT_FORWARD_MISMATCH),
-                        r, pool_entry, i, protected_slot, protected_index,
-                        protected_index >= 0 &&
-                                static_cast<uint32_t>(protected_index) < INDEX_SIZE
-                            ? req_token_position_to_resident_slot[static_cast<uint32_t>(protected_index)]
-                            : NOT_FOUND);
-                    return PROTECTED_SLOT_FORWARD_MISMATCH;
-                }
-                MarkProtectedSlot(protected_slots.data(), protected_slot);
-                req_slot_to_index[protected_slot] = SetReferenced(slot_state);
+            if (status != MAINTAIN_OK) {
+                return status;
             }
         }
 

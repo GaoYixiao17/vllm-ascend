@@ -492,6 +492,22 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<QSFAT>::Init(__gm__ uint8_
     valueGm.SetGlobalBuffer((__gm__ KV_T *)valuePtr);
 
     attentionOutGm.SetGlobalBuffer((__gm__ OUT_T *)attentionOut);
+    if ASCEND_IS_AIV {
+        if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+            const uint64_t outputRows = tilingData->baseParams.outputTokens;
+            if (outputRows > constInfo.qSeqSize) {
+                const uint64_t rows = outputRows - constInfo.qSeqSize;
+                const uint64_t perCore = (rows + 2 * GetBlockNum() - 1) / (2 * GetBlockNum());
+                const uint64_t start = GetBlockIdx() * perCore;
+                if (start < rows) {
+                    const uint64_t count = rows - start < perCore ? rows - start : perCore;
+                    const uint64_t rowElements = constInfo.qHeadNum * headDim;
+                    matmul::InitOutput<OUT_T>(attentionOutGm[(constInfo.qSeqSize + start) * rowElements],
+                        count * rowElements, 0);
+                }
+            }
+        }
+    }
     softmaxMaxGm.SetGlobalBuffer((__gm__ T *)softmaxMax);
     softmaxSumGm.SetGlobalBuffer((__gm__ T *)softmaxSum);
 

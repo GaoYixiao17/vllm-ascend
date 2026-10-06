@@ -57,11 +57,81 @@ def _make_memory_plan_inputs(max_num_seqs=2):
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
+    def test_fused_lookup_waits_for_group_payload_before_next_lookup(self):
+        manager = object.__new__(SparseKVOffloadManager)
+        manager.lookup_backend = "fused_lookup_update"
+        state = SimpleNamespace(pending_maintain=None)
+        plan = SimpleNamespace(group=("owner", "follower"), next_layer=1, state=state)
+        context = SimpleNamespace(_npu_sparse_offload_plans={"owner": plan}, capturing=False)
+        stream = MagicMock()
+        completion = object()
+        stream.record_event.return_value = completion
+        with (
+            patch.object(manager_module, "get_forward_context", return_value=context),
+            patch.object(manager_module.torch_npu.npu, "current_stream", return_value=stream),
+        ):
+            manager.finish_npu_fused_layer("follower", plan)
+        self.assertIs(state.pending_maintain, completion)
+        self.assertNotIn("owner", context._npu_sparse_offload_plans)
+
+    def test_fused_lookup_does_not_export_completion_event_from_graph_capture(self):
+        manager = object.__new__(SparseKVOffloadManager)
+        manager.lookup_backend = "fused_lookup_update"
+        state = SimpleNamespace(pending_maintain=None)
+        plan = SimpleNamespace(group=("owner", "follower"), next_layer=1, state=state)
+        context = SimpleNamespace(_npu_sparse_offload_plans={"owner": plan}, capturing=True)
+        stream = MagicMock()
+        with (
+            patch.object(manager_module, "get_forward_context", return_value=context),
+            patch.object(manager_module.torch_npu.npu, "current_stream", return_value=stream),
+        ):
+            manager.finish_npu_fused_layer("follower", plan)
+        stream.record_event.assert_not_called()
+        self.assertIsNone(state.pending_maintain)
+        self.assertNotIn("owner", context._npu_sparse_offload_plans)
+
+    def test_npu_current_store_defers_host_writeback_to_sfa(self):
+        for backend in ("turbo_lookup", "fused_lookup_update"):
+            for dtype in (manager_module.torch.int8, manager_module.torch.bfloat16):
+                for tp_rank in (0, 1):
+                    with self.subTest(backend=backend, dtype=dtype, tp_rank=tp_rank):
+                        manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
+                        manager.lookup_backend = backend
+                        manager.tp_rank = tp_rank
+                        manager.npu_width, manager.npu_slot_count, manager.block_size = 4, 10240, 128
+                        manager.topk_buffers_k = [SimpleNamespace(dtype=dtype)]
+                        manager.topk_buffers_v = [object()]
+                        manager._get_offload_layer_id = lambda name: 0
+                        manager.get_fused_overlap_cpu_kv_inputs = MagicMock(return_value=(object(), object()))
+                        manager.current_kv_by_layer = {}
+                        metadata = SimpleNamespace(
+                            token_to_req=object(), req_ids_tensor=object(), cum_query_lens=object(), seq_lens=object()
+                        )
+                        context = SimpleNamespace()
+                        k, v = object(), object()
+                        with (
+                            patch.object(manager_module, "get_forward_context", return_value=context),
+                            patch("vllm_ascend.ops.triton.sparse_offload_plan.store_current") as store,
+                        ):
+                            manager.store_npu_current_kv("layer.0", k, v, metadata)
+                        self.assertEqual(len(store.call_args.args), 9)
+                        manager.get_fused_overlap_cpu_kv_inputs.assert_not_called()
+                        self.assertEqual(manager.current_kv_by_layer, {})
+                        self.assertFalse(hasattr(context, "_npu_current_kv_stored"))
+
+    def test_fused_lookup_geometry_reserves_alternating_tail_and_fallback(self):
+        config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
+        for block_size, expected_stride in ((64, 10432), (128, 10624)):
+            with self.subTest(block_size=block_size):
+                width, slots, stride = manager_module._npu_cache_geometry(config, block_size, "fused_lookup_update")
+                self.assertEqual((width, slots, stride), (4, 10240, expected_stride))
+                self.assertGreaterEqual(stride, slots + 3 * block_size)
+
     def test_non_a3_is_rejected(self):
         with (
             patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
             patch.object(manager_module, "get_ascend_device_type", return_value=AscendDeviceType.A2),
-            self.assertRaisesRegex(RuntimeError, "Sparse KV offload is only support on A3"),
+            self.assertRaisesRegex(RuntimeError, "Sparse KV offload requires A3"),
         ):
             manager_module.init_sparse_kv_offload_manager(None, None, None)
 
@@ -271,7 +341,6 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             lookup_backend="cpu",
             topk_buffer_size=1,
             topk=1,
-            use_fused_overlap=False,
             dram_size_per_dp_GB=dram_size_per_dp_gb,
         )
         return vllm_config, kv_cache_config, offload_config
