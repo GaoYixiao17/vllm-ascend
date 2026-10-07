@@ -3,17 +3,17 @@
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
  */
 
-#ifndef DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_SIMT_H
-#define DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_SIMT_H
+#ifndef DSA_LOOKUP_UPDATE_SIMT_H
+#define DSA_LOOKUP_UPDATE_SIMT_H
 
-#include "../dsa_sparse_turbo_fused_lookup_update_batch_common.h"
+#include "../dsa_lookup_update_common.h"
 
 #include "simt_api/common_functions.h"
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 
-namespace DsaSparseTurboFusedLookupUpdateBatch {
+namespace DsaLookupUpdate {
 
 constexpr uint32_t kPoolEntryScalar = 0U;
 constexpr uint32_t kFreeHeadScalar = 1U;
@@ -27,13 +27,13 @@ constexpr uint32_t kTailStartScalar = 9U;
 constexpr uint32_t kErrorScalar = 10U;
 constexpr uint32_t kRefillEmptyScalar = 11U;
 constexpr uint32_t kRefillVictimScalar = 12U;
-constexpr int32_t kFreeListed = DSA_SPARSE_TURBO_FUSED_FREE_LISTED;
+constexpr int32_t kFreeListed = DSA_LOOKUP_UPDATE_FREE_LISTED;
 
 __simt_callee__ inline uint32_t CursorSlot(uint32_t cursor, uint32_t position)
 {
     uint32_t slot = cursor + position;
-    if (slot >= DSA_SPARSE_TURBO_FUSED_SLOT_COUNT)
-        slot -= DSA_SPARSE_TURBO_FUSED_SLOT_COUNT;
+    if (slot >= DSA_LOOKUP_UPDATE_SLOT_COUNT)
+        slot -= DSA_LOOKUP_UPDATE_SLOT_COUNT;
     return slot;
 }
 
@@ -49,10 +49,10 @@ __simt_callee__ inline int32_t LookupOffset(
     int32_t replaceable_base)
 {
     return slot < static_cast<int32_t>(
-                      DSA_SPARSE_TURBO_FUSED_RESIDENT_SLOT_COUNT)
+                      DSA_LOOKUP_UPDATE_RESIDENT_SLOT_COUNT)
         ? slot
         : slot - static_cast<int32_t>(
-                      DSA_SPARSE_TURBO_FUSED_RESIDENT_SLOT_COUNT) +
+                      DSA_LOOKUP_UPDATE_RESIDENT_SLOT_COUNT) +
               replaceable_base;
 }
 
@@ -62,16 +62,16 @@ __simt_callee__ inline int32_t InternalSlotFromMapped(
 {
     if (mapped >= 0 &&
         mapped < static_cast<int32_t>(
-                     DSA_SPARSE_TURBO_FUSED_RESIDENT_SLOT_COUNT)) {
+                     DSA_LOOKUP_UPDATE_RESIDENT_SLOT_COUNT)) {
         return mapped;
     }
     if (mapped >= replaceable_base &&
         mapped < replaceable_base + static_cast<int32_t>(
-                     DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT)) {
+                     DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT)) {
         return mapped - replaceable_base + static_cast<int32_t>(
-                                            DSA_SPARSE_TURBO_FUSED_RESIDENT_SLOT_COUNT);
+                                            DSA_LOOKUP_UPDATE_RESIDENT_SLOT_COUNT);
     }
-    return DSA_SPARSE_TURBO_FUSED_NOT_FOUND;
+    return DSA_LOOKUP_UPDATE_NOT_FOUND;
 }
 
 __simt_callee__ inline void ProtectSlot(
@@ -98,30 +98,30 @@ __simt_callee__ inline int32_t BlockExclusiveScan(
 {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane =
-        tid & (DSA_SPARSE_TURBO_FUSED_WARP_SIZE - 1U);
-    const uint32_t warp = tid / DSA_SPARSE_TURBO_FUSED_WARP_SIZE;
+        tid & (DSA_LOOKUP_UPDATE_WARP_SIZE - 1U);
+    const uint32_t warp = tid / DSA_LOOKUP_UPDATE_WARP_SIZE;
 
     int32_t inclusive = value;
     for (uint32_t delta = 1U;
-         delta < DSA_SPARSE_TURBO_FUSED_WARP_SIZE;
+         delta < DSA_LOOKUP_UPDATE_WARP_SIZE;
          delta <<= 1U) {
         const int32_t upstream = asc_shfl_up(inclusive, delta);
         if (lane >= delta) {
             inclusive += upstream;
         }
     }
-    if (lane == DSA_SPARSE_TURBO_FUSED_WARP_SIZE - 1U) {
+    if (lane == DSA_LOOKUP_UPDATE_WARP_SIZE - 1U) {
         warp_totals[warp] = inclusive;
     }
     asc_syncthreads();
 
     if (warp == 0U) {
         int32_t warp_inclusive =
-            lane < DSA_SPARSE_TURBO_FUSED_WARP_COUNT
+            lane < DSA_LOOKUP_UPDATE_WARP_COUNT
                 ? warp_totals[lane]
                 : 0;
         for (uint32_t delta = 1U;
-             delta < DSA_SPARSE_TURBO_FUSED_WARP_SIZE;
+             delta < DSA_LOOKUP_UPDATE_WARP_SIZE;
              delta <<= 1U) {
             const int32_t upstream =
                 asc_shfl_up(warp_inclusive, delta);
@@ -129,7 +129,7 @@ __simt_callee__ inline int32_t BlockExclusiveScan(
                 warp_inclusive += upstream;
             }
         }
-        if (lane < DSA_SPARSE_TURBO_FUSED_WARP_COUNT) {
+        if (lane < DSA_LOOKUP_UPDATE_WARP_COUNT) {
             warp_totals[lane] = warp_inclusive;
         }
     }
@@ -145,8 +145,8 @@ __simt_callee__ inline void EmitPlanStats(
     __gm__ int16_t* membership, uint32_t flags, uint32_t query, __ubuf__ int32_t* totals)
 {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    constexpr uint32_t width = DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
-    constexpr uint32_t threads = DSA_SPARSE_TURBO_FUSED_SIMT_THREADS;
+    constexpr uint32_t width = DSA_LOOKUP_UPDATE_QUERY_WIDTH;
+    constexpr uint32_t threads = DSA_LOOKUP_UPDATE_SIMT_THREADS;
     constexpr uint32_t lanes = width / threads;
     constexpr uint32_t COUNT_BITS = 12U;
     constexpr uint32_t COUNT_MASK = (1U << COUNT_BITS) - 1U;
@@ -158,7 +158,7 @@ __simt_callee__ inline void EmitPlanStats(
         unsafe += ((flags >> (lane + 16U)) & 1U) << shift;
     }
     uint32_t prefix = BlockExclusiveScan(counts, totals);
-    const uint32_t total = totals[DSA_SPARSE_TURBO_FUSED_WARP_COUNT - 1U];
+    const uint32_t total = totals[DSA_LOOKUP_UPDATE_WARP_COUNT - 1U];
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (((flags >> lane) & 1U) != 0U) {
             const uint32_t rank = tid + lane * threads;
@@ -173,7 +173,7 @@ __simt_callee__ inline void EmitPlanStats(
     asc_syncthreads();
     BlockExclusiveScan(unsafe, totals);
     if (tid == 0U) {
-        const uint32_t invalid = totals[DSA_SPARSE_TURBO_FUSED_WARP_COUNT - 1U];
+        const uint32_t invalid = totals[DSA_LOOKUP_UPDATE_WARP_COUNT - 1U];
         membership[base + 16392U] = static_cast<int16_t>((invalid & COUNT_MASK) + (invalid >> COUNT_BITS));
         for (uint32_t half = 0; half < 2U; ++half) {
             const uint64_t descriptor = base + DSA_PLAN_MISS_DESCRIPTOR + half * 16U;
@@ -199,21 +199,21 @@ __simt_callee__ inline void RefillRequest(
 {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     constexpr uint32_t slot_chunk =
-        DSA_SPARSE_TURBO_FUSED_SLOT_COUNT / DSA_SPARSE_TURBO_FUSED_SIMT_THREADS;
+        DSA_LOOKUP_UPDATE_SLOT_COUNT / DSA_LOOKUP_UPDATE_SIMT_THREADS;
     const uint32_t cursor = static_cast<uint32_t>(scalars[kCursorScalar]);
     const int32_t available = scalars[kAvailableScalar];
     int32_t empty_count = 0;
     for (uint32_t pos = tid * slot_chunk; pos < (tid + 1U) * slot_chunk; ++pos) {
         const uint32_t slot = CursorSlot(cursor, pos);
         if (!IsProtectedSlot(protected_bits, slot) &&
-            request_slot_to_index[slot] == DSA_SPARSE_TURBO_FUSED_NOT_FOUND) ++empty_count;
+            request_slot_to_index[slot] == DSA_LOOKUP_UPDATE_NOT_FOUND) ++empty_count;
     }
     const int32_t empty_prefix = BlockExclusiveScan(empty_count, warp_totals);
     if (tid == 0U) {
-        const int32_t total = warp_totals[DSA_SPARSE_TURBO_FUSED_WARP_COUNT - 1U];
-        const int32_t needed = static_cast<int32_t>(DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT) - available;
+        const int32_t total = warp_totals[DSA_LOOKUP_UPDATE_WARP_COUNT - 1U];
+        const int32_t needed = static_cast<int32_t>(DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT) - available;
         scalars[kRefillEmptyScalar] = total < needed ? total : needed;
-        scalars[kLastVictimScalar] = DSA_SPARSE_TURBO_FUSED_NOT_FOUND;
+        scalars[kLastVictimScalar] = DSA_LOOKUP_UPDATE_NOT_FOUND;
     }
     asc_syncthreads();
     const int32_t take_empty = scalars[kRefillEmptyScalar];
@@ -222,7 +222,7 @@ __simt_callee__ inline void RefillRequest(
         for (uint32_t pos = tid * slot_chunk; pos < (tid + 1U) * slot_chunk; ++pos) {
             const uint32_t slot = CursorSlot(cursor, pos);
             if (IsProtectedSlot(protected_bits, slot) ||
-                request_slot_to_index[slot] != DSA_SPARSE_TURBO_FUSED_NOT_FOUND) continue;
+                request_slot_to_index[slot] != DSA_LOOKUP_UPDATE_NOT_FOUND) continue;
             if (rank < take_empty) {
                 request_slot_to_index[slot] = kFreeListed;
                 request_free_slots[available + rank] = static_cast<int32_t>(slot);
@@ -234,7 +234,7 @@ __simt_callee__ inline void RefillRequest(
     asc_threadfence_block();
     asc_syncthreads();
 
-    if (available + take_empty < static_cast<int32_t>(DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT)) {
+    if (available + take_empty < static_cast<int32_t>(DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT)) {
         int32_t victim_count = 0;
         for (uint32_t pos = tid * slot_chunk; pos < (tid + 1U) * slot_chunk; ++pos) {
             const uint32_t slot = CursorSlot(cursor, pos);
@@ -243,9 +243,9 @@ __simt_callee__ inline void RefillRequest(
         }
         const int32_t victim_prefix = BlockExclusiveScan(victim_count, warp_totals);
         if (tid == 0U) {
-            const int32_t total = warp_totals[DSA_SPARSE_TURBO_FUSED_WARP_COUNT - 1U];
+            const int32_t total = warp_totals[DSA_LOOKUP_UPDATE_WARP_COUNT - 1U];
             const int32_t needed =
-                static_cast<int32_t>(DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT) - available - take_empty;
+                static_cast<int32_t>(DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT) - available - take_empty;
             scalars[kRefillVictimScalar] = total < needed ? total : needed;
         }
         asc_syncthreads();
@@ -260,7 +260,7 @@ __simt_callee__ inline void RefillRequest(
                 if (rank < take_victim) {
                     if (token < static_cast<int32_t>(index_capacity) &&
                         request_index[token] == static_cast<int32_t>(slot))
-                        request_index[token] = DSA_SPARSE_TURBO_FUSED_NOT_FOUND;
+                        request_index[token] = DSA_LOOKUP_UPDATE_NOT_FOUND;
                     request_slot_to_index[slot] = kFreeListed;
                     request_free_slots[available + take_empty + rank] = static_cast<int32_t>(slot);
                     if (rank == take_victim - 1) scalars[kLastVictimScalar] = static_cast<int32_t>(slot);
@@ -279,7 +279,7 @@ __simt_callee__ inline void RefillRequest(
         request_free_head[3] = count;
         const int32_t last = scalars[kLastVictimScalar];
         if (last >= 0) {
-            scalars[kCursorScalar] = (last + 1) % DSA_SPARSE_TURBO_FUSED_SLOT_COUNT;
+            scalars[kCursorScalar] = (last + 1) % DSA_LOOKUP_UPDATE_SLOT_COUNT;
             request_free_head[1] = scalars[kCursorScalar];
         }
     }
@@ -326,11 +326,11 @@ __simt_callee__ inline void ProcessQuery(
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t thread_count = static_cast<uint32_t>(blockDim.x);
     constexpr uint32_t query_chunk =
-        DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH /
-        DSA_SPARSE_TURBO_FUSED_SIMT_THREADS;
+        DSA_LOOKUP_UPDATE_QUERY_WIDTH /
+        DSA_LOOKUP_UPDATE_SIMT_THREADS;
     const uint64_t query_base =
         static_cast<uint64_t>(query_id) *
-        DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+        DSA_LOOKUP_UPDATE_QUERY_WIDTH;
     const uint32_t query_begin = tid * query_chunk;
 
     const int32_t tail_start = scalars[kTailStartScalar];
@@ -381,7 +381,7 @@ __simt_callee__ inline void ProcessQuery(
             request_index[static_cast<uint32_t>(token)];
         if (observed >= 0 &&
             observed < static_cast<int32_t>(
-                           DSA_SPARSE_TURBO_FUSED_SLOT_COUNT)) {
+                           DSA_LOOKUP_UPDATE_SLOT_COUNT)) {
             local_mapped[local_entry] = LookupOffset(
                 observed, replaceable_base);
             ProtectSlot(protected_bits,
@@ -401,7 +401,7 @@ __simt_callee__ inline void ProcessQuery(
         if (local_miss_candidates[local_entry] == 0) continue;
         const uint32_t position = query_begin + local_entry;
         const int32_t reservation = -static_cast<int32_t>(
-            DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH + 1U - position);
+            DSA_LOOKUP_UPDATE_QUERY_WIDTH + 1U - position);
         asc_atomic_min(request_index + static_cast<uint32_t>(query_values[local_entry]),
                        reservation);
     }
@@ -416,7 +416,7 @@ __simt_callee__ inline void ProcessQuery(
         if (local_miss_candidates[local_entry] == 0) continue;
         const uint32_t position = query_begin + local_entry;
         const int32_t reservation = -static_cast<int32_t>(
-            DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH + 1U - position);
+            DSA_LOOKUP_UPDATE_QUERY_WIDTH + 1U - position);
         const int32_t token = query_values[local_entry];
         local_miss_candidates[local_entry] =
             request_index[static_cast<uint32_t>(token)] == reservation ? 1 : 2;
@@ -425,7 +425,7 @@ __simt_callee__ inline void ProcessQuery(
     const int32_t miss_prefix =
         BlockExclusiveScan(local_miss_count, warp_totals);
     const int32_t total_misses =
-        warp_totals[DSA_SPARSE_TURBO_FUSED_WARP_COUNT - 1U];
+        warp_totals[DSA_LOOKUP_UPDATE_WARP_COUNT - 1U];
 
     if (total_misses > scalars[kAvailableScalar]) {
         // Refill is the only point where an unvisited MTP row could lose an
@@ -433,10 +433,10 @@ __simt_callee__ inline void ProcessQuery(
         // common request that fits the 2K list pays no extra index scan.
         const uint64_t future_begin =
             (static_cast<uint64_t>(query_id) + 1U) *
-            DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+            DSA_LOOKUP_UPDATE_QUERY_WIDTH;
         const uint64_t future_end =
             static_cast<uint64_t>(query_end) *
-            DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+            DSA_LOOKUP_UPDATE_QUERY_WIDTH;
         for (uint64_t offset = future_begin + tid;
              offset < future_end; offset += thread_count) {
             const int32_t token = query_index[offset];
@@ -444,7 +444,7 @@ __simt_callee__ inline void ProcessQuery(
                 token >= tail_start) continue;
             const int32_t slot = request_index[static_cast<uint32_t>(token)];
             if (slot >= 0 && slot < static_cast<int32_t>(
-                DSA_SPARSE_TURBO_FUSED_SLOT_COUNT)) {
+                DSA_LOOKUP_UPDATE_SLOT_COUNT)) {
                 ProtectSlot(protected_bits, static_cast<uint32_t>(slot));
             }
         }
@@ -486,7 +486,7 @@ __simt_callee__ inline void ProcessQuery(
             request_free_slots[static_cast<uint32_t>(available - 1 - miss_rank)];
         if (slot < 0 ||
             slot >= static_cast<int32_t>(
-                        DSA_SPARSE_TURBO_FUSED_SLOT_COUNT) ||
+                        DSA_LOOKUP_UPDATE_SLOT_COUNT) ||
             request_slot_to_index[static_cast<uint32_t>(slot)] != kFreeListed) {
             asc_atomic_or(scalars + kErrorScalar, 1);
             request_index[static_cast<uint32_t>(token)] = kInvalidIndex;
@@ -514,7 +514,7 @@ __simt_callee__ inline void ProcessQuery(
         const int32_t token = query_values[local_entry];
         const int32_t slot = request_index[static_cast<uint32_t>(token)];
         if (slot >= 0 && slot < static_cast<int32_t>(
-            DSA_SPARSE_TURBO_FUSED_SLOT_COUNT)) {
+            DSA_LOOKUP_UPDATE_SLOT_COUNT)) {
             local_mapped[local_entry] = LookupOffset(slot, replaceable_base);
             ProtectSlot(protected_bits, static_cast<uint32_t>(slot));
         } else if (local_miss_candidates[local_entry] == 1) {
@@ -560,15 +560,15 @@ __simt_callee__ inline void InitializeInvalidQueryRange(
 {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     constexpr uint32_t query_chunk =
-        DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH /
-        DSA_SPARSE_TURBO_FUSED_SIMT_THREADS;
+        DSA_LOOKUP_UPDATE_QUERY_WIDTH /
+        DSA_LOOKUP_UPDATE_SIMT_THREADS;
     const uint32_t entry_begin = tid * query_chunk;
     for (uint32_t query_id = query_begin;
          query_id < query_end;
          ++query_id) {
         const uint64_t query_base =
             static_cast<uint64_t>(query_id) *
-            DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+            DSA_LOOKUP_UPDATE_QUERY_WIDTH;
 #pragma unroll
         for (uint32_t local_entry = 0U;
              local_entry < query_chunk;
@@ -611,12 +611,12 @@ __simt_callee__ inline void ProcessRequest(
     __ubuf__ uint32_t* protected_bits = shared_scratch;
     __ubuf__ int32_t* warp_totals =
         reinterpret_cast<__ubuf__ int32_t*>(
-            protected_bits + DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS);
+            protected_bits + DSA_LOOKUP_UPDATE_PROTECTED_WORDS);
     __ubuf__ int32_t* scalars =
-        warp_totals + DSA_SPARSE_TURBO_FUSED_WARP_COUNT;
+        warp_totals + DSA_LOOKUP_UPDATE_WARP_COUNT;
 
     for (uint32_t word = tid;
-         word < DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS;
+         word < DSA_LOOKUP_UPDATE_PROTECTED_WORDS;
          word += thread_count) {
         protected_bits[word] = 0U;
     }
@@ -627,7 +627,7 @@ __simt_callee__ inline void ProcessRequest(
         scalars[kPoolEntryScalar] = pool_entry;
         scalars[kFreeHeadScalar] = 0;
         scalars[kCursorScalar] = 0;
-        scalars[kLastVictimScalar] = DSA_SPARSE_TURBO_FUSED_NOT_FOUND;
+        scalars[kLastVictimScalar] = DSA_LOOKUP_UPDATE_NOT_FOUND;
         scalars[kQueryBeginScalar] = query_begin;
         scalars[kQueryEndScalar] = query_end;
         scalars[kAvailableScalar] = 0;
@@ -638,12 +638,12 @@ __simt_callee__ inline void ProcessRequest(
             pool_entry < static_cast<int32_t>(pool_capacity)) {
             __gm__ int32_t* request_free_head =
                 free_head + static_cast<uint64_t>(pool_entry) *
-                                DSA_SPARSE_TURBO_FUSED_FREE_HEAD_STRIDE;
+                                DSA_LOOKUP_UPDATE_FREE_HEAD_STRIDE;
             scalars[kFreeHeadScalar] = request_free_head[0];
             int32_t cursor = request_free_head[1];
             if (cursor < 0 ||
                 cursor >= static_cast<int32_t>(
-                              DSA_SPARSE_TURBO_FUSED_SLOT_COUNT)) {
+                              DSA_LOOKUP_UPDATE_SLOT_COUNT)) {
                 cursor = 0;
             }
             scalars[kCursorScalar] = cursor;
@@ -685,19 +685,19 @@ __simt_callee__ inline void ProcessRequest(
                     index_capacity;
     __gm__ int32_t* request_slot_to_index =
         slot_to_index + static_cast<uint64_t>(pool_entry) *
-                            DSA_SPARSE_TURBO_FUSED_SLOT_COUNT;
+                            DSA_LOOKUP_UPDATE_SLOT_COUNT;
     __gm__ int32_t* request_free_slots =
         free_slots + static_cast<uint64_t>(pool_entry) *
-                         DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT;
+                         DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT;
     __gm__ int32_t* request_free_head =
         free_head + static_cast<uint64_t>(pool_entry) *
-                        DSA_SPARSE_TURBO_FUSED_FREE_HEAD_STRIDE;
+                        DSA_LOOKUP_UPDATE_FREE_HEAD_STRIDE;
     if (tid == 0U) {
         const int32_t available = request_free_head[3];
         scalars[kAvailableScalar] = available;
         request_free_head[0] = 1;
         if (available < 0 || available > static_cast<int32_t>(
-            DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT)) {
+            DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT)) {
             scalars[kErrorScalar] = 1;
         }
     }
@@ -743,17 +743,17 @@ __simt_callee__ inline void ProcessRequest(
     // newly allocated slot to a Host read for this transaction. The slot is
     // still filled and becomes a regular hit in the next invocation.
     for (uint32_t word = tid;
-         word < DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS;
+         word < DSA_LOOKUP_UPDATE_PROTECTED_WORDS;
          word += thread_count) {
         protected_bits[word] = 0U;
     }
     asc_syncthreads();
     const uint32_t request_entries =
         static_cast<uint32_t>(query_end_value - query_begin_value) *
-        DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+        DSA_LOOKUP_UPDATE_QUERY_WIDTH;
     const uint64_t request_offset =
         static_cast<uint64_t>(query_begin_value) *
-        DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+        DSA_LOOKUP_UPDATE_QUERY_WIDTH;
     for (uint32_t entry = tid; entry < request_entries;
          entry += thread_count) {
         const uint64_t offset = request_offset + entry;
@@ -785,8 +785,8 @@ __simt_callee__ inline void ProcessRequest(
     }
 }
 
-__simt_vf__ __launch_bounds__(DSA_SPARSE_TURBO_FUSED_SIMT_THREADS) inline void
-DsaSparseTurboFusedLookupUpdateBatchSimt(
+__simt_vf__ __launch_bounds__(DSA_LOOKUP_UPDATE_SIMT_THREADS) inline void
+DsaLookupUpdateSimt(
     __gm__ int32_t* index,
     __gm__ int32_t* slot_to_index,
     __gm__ int32_t* free_slots,
@@ -828,7 +828,7 @@ DsaSparseTurboFusedLookupUpdateBatchSimt(
     const uint32_t request_stride = core_count;
     const uint32_t worker = static_cast<uint32_t>(threadIdx.x);
     const uint32_t workers = static_cast<uint32_t>(blockDim.x);
-    const DsaSparseTurboFusedLookupUpdateBatchTilingData plan_tiling{
+    const DsaLookupUpdateTilingData plan_tiling{
         req_num, pool_capacity, query_num, index_capacity, is_mtp,
         replaceable_base, tail_base, fallback_slot, block_size,
         prepare_plan, metadata_flags, host_pages, write_host};
@@ -884,7 +884,7 @@ DsaSparseTurboFusedLookupUpdateBatchSimt(
                     asc_threadfence_block();
                     asc_syncthreads();
                     auto* warp_totals = reinterpret_cast<__ubuf__ int32_t*>(
-                        shared_scratch + DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS);
+                        shared_scratch + DSA_LOOKUP_UPDATE_PROTECTED_WORDS);
                     EmitPlanStats(membership, flags, query, warp_totals);
                 }
                 const int32_t pool = metadata[0];
@@ -914,6 +914,6 @@ DsaSparseTurboFusedLookupUpdateBatchSimt(
     }
 }
 
-}  // namespace DsaSparseTurboFusedLookupUpdateBatch
+}  // namespace DsaLookupUpdate
 
-#endif  // DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_SIMT_H
+#endif  // DSA_LOOKUP_UPDATE_SIMT_H

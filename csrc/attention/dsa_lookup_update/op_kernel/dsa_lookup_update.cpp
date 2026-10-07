@@ -5,14 +5,14 @@
 
 #include "kernel_operator.h"
 
-#include "dsa_sparse_turbo_fused_lookup_update_batch_common.h"
+#include "dsa_lookup_update_common.h"
 #if (__CCE_AICORE__ == 310)
-#include "arch35/dsa_sparse_turbo_fused_lookup_update_batch_simt.h"
+#include "arch35/dsa_lookup_update_simt.h"
 #else
 #include "arch32/dsa_lookup_update_a3_turbo.h"
 #endif
 
-extern "C" __global__ __aicore__ void dsa_sparse_turbo_fused_lookup_update_batch(
+extern "C" __global__ __aicore__ void dsa_lookup_update(
     GM_ADDR index,
     GM_ADDR slot_to_index,
     GM_ADDR free_slots,
@@ -51,18 +51,18 @@ extern "C" __global__ __aicore__ void dsa_sparse_turbo_fused_lookup_update_batch
     (void)tiling;
 #else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    REGISTER_TILING_DEFAULT(DsaSparseTurboFusedLookupUpdateBatchTilingData);
+    REGISTER_TILING_DEFAULT(DsaLookupUpdateTilingData);
     GET_TILING_DATA_WITH_STRUCT(
-        DsaSparseTurboFusedLookupUpdateBatchTilingData,
+        DsaLookupUpdateTilingData,
         tiling_data,
         tiling);
 
 #if (__CCE_AICORE__ == 310)
     __ubuf__ uint32_t
-        shared_scratch[DSA_SPARSE_TURBO_FUSED_UB_SCRATCH_WORDS];
+        shared_scratch[DSA_LOOKUP_UPDATE_UB_SCRATCH_WORDS];
     asc_vf_call<
-        DsaSparseTurboFusedLookupUpdateBatch::DsaSparseTurboFusedLookupUpdateBatchSimt>(
-        dim3(DSA_SPARSE_TURBO_FUSED_SIMT_THREADS),
+        DsaLookupUpdate::DsaLookupUpdateSimt>(
+        dim3(DSA_LOOKUP_UPDATE_SIMT_THREADS),
         reinterpret_cast<__gm__ int32_t*>(index),
         reinterpret_cast<__gm__ int32_t*>(slot_to_index),
         reinterpret_cast<__gm__ int32_t*>(free_slots),
@@ -107,14 +107,14 @@ extern "C" __global__ __aicore__ void dsa_sparse_turbo_fused_lookup_update_batch
     __gm__ int32_t* a3_workspace =
         reinterpret_cast<__gm__ int32_t*>(user_workspace);
     auto* transaction_workspace = a3_workspace + (tiling_data.preparePlan != 0U ?
-        AscendC::GetBlockIdx() * (DSA_SPARSE_TURBO_SIM_A3_WORKSPACE_BYTES / sizeof(int32_t)) : 0U);
+        AscendC::GetBlockIdx() * (DSA_LOOKUP_UPDATE_A3_A3_WORKSPACE_BYTES / sizeof(int32_t)) : 0U);
     DsaLookupUpdateA3::GridBarrier barrier;
     barrier.Init(transaction_workspace, &pipe);
     DsaLookupUpdateA3::TurboBatch turbo(
         transaction_workspace + DsaLookupUpdateA3::kSyncWords, barrier, tiling_data.preparePlan != 0U);
     if (tiling_data.preparePlan != 0U) {
         auto* request_scratch = a3_workspace + tiling_data.reqNum *
-            (DSA_SPARSE_TURBO_SIM_A3_WORKSPACE_BYTES / sizeof(int32_t));
+            (DSA_LOOKUP_UPDATE_A3_A3_WORKSPACE_BYTES / sizeof(int32_t));
         auto* info = reinterpret_cast<__gm__ int32_t*>(query_info);
         auto* ids = reinterpret_cast<__gm__ int32_t*>(request_rows);
         auto* cumulative = reinterpret_cast<__gm__ int32_t*>(query_start_loc);
@@ -152,9 +152,9 @@ extern "C" __global__ __aicore__ void dsa_sparse_turbo_fused_lookup_update_batch
             turbo.Run(reinterpret_cast<__gm__ int32_t*>(index) +
                     static_cast<uint64_t>(safe_pool) * tiling_data.indexCapacity,
                 reinterpret_cast<__gm__ int32_t*>(slot_to_index) +
-                    static_cast<uint64_t>(safe_pool) * DSA_SPARSE_TURBO_FUSED_SLOT_COUNT,
+                    static_cast<uint64_t>(safe_pool) * DSA_LOOKUP_UPDATE_SLOT_COUNT,
                 reinterpret_cast<__gm__ int32_t*>(free_slots) +
-                    static_cast<uint64_t>(safe_pool) * DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT,
+                    static_cast<uint64_t>(safe_pool) * DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT,
                 metadata + 128, metadata + 1, metadata + 32,
                 reinterpret_cast<__gm__ int32_t*>(query_index), info, metadata + 96,
                 reinterpret_cast<__gm__ int32_t*>(mapped_indices),

@@ -596,48 +596,9 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
 }
 
-std::tuple<at::Tensor, at::Tensor> dsa_sparse_turbo_lookup_update_batch_sim_meta(
-    at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots,
-    at::Tensor& free_head, const at::Tensor& req_pool_entries,
-    const at::Tensor& query_start_loc, const at::Tensor& query_index,
-    const at::Tensor& query_positions, const at::Tensor& tail_starts,
-    int64_t req_num, int64_t block_size)
-{
-    TORCH_CHECK(req_num > 0 && block_size > 0, "invalid fused lookup request count or block size");
-    TORCH_CHECK(index.dim() == 2 && index.sym_size(1) >= 10240 &&
-                slot_to_index.dim() == 2 && slot_to_index.sym_size(1) == 10240 &&
-                free_slots.dim() == 2 && free_slots.sym_size(1) == 2048 &&
-                free_head.dim() == 2 && free_head.sym_size(1) == 16,
-                "invalid fused lookup state geometry");
-    TORCH_CHECK(req_pool_entries.dim() == 1 && req_pool_entries.sym_size(0) == req_num &&
-                query_start_loc.dim() == 1 && query_start_loc.sym_size(0) == req_num + 1 &&
-                query_index.dim() == 2 && query_index.sym_size(0) >= req_num &&
-                query_index.sym_size(1) == 2048 && query_positions.dim() == 1 &&
-                query_positions.sym_size(0) == query_index.sym_size(0) &&
-                tail_starts.dim() == 1 && tail_starts.sym_size(0) == req_num,
-                "invalid fused lookup query geometry");
-    return {at::empty_like(query_index), at::empty_like(query_index)};
-}
-
-std::tuple<at::Tensor, at::Tensor> dsa_sparse_turbo_fused_lookup_update_batch_meta(
-    at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots,
-    at::Tensor& free_head, const at::Tensor& request_rows,
-    const at::Tensor& query_start_loc, const at::Tensor& query_index,
-    const at::Tensor& query_positions, const at::Tensor& verify_starts,
-    const at::Tensor& tail_starts, int64_t req_num, int64_t block_size, int64_t is_mtp)
-{
-    TORCH_CHECK(is_mtp == 0 || is_mtp == 1, "is_mtp must be 0 or 1");
-    TORCH_CHECK(request_rows.dim() == 1 && request_rows.sym_size(0) == req_num &&
-                verify_starts.dim() == 1 && verify_starts.sym_size(0) == req_num,
-                "invalid fused lookup request metadata");
-    return dsa_sparse_turbo_lookup_update_batch_sim_meta(
-        index, slot_to_index, free_slots, free_head, request_rows,
-        query_start_loc, query_index, query_positions, tail_starts, req_num, block_size);
-}
-
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
            at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-dsa_sparse_turbo_fused_lookup_update_prepare_plan_meta(
+dsa_lookup_update_meta(
     at::Tensor& index, at::Tensor& slot_to_index, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& request_ids, const at::Tensor& cumulative, const at::Tensor& topk,
     const at::Tensor& sequence_lengths, const at::Tensor& token_to_req,
@@ -2527,12 +2488,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("dsa_lookup_functional", &vllm_ascend::meta::dsa_lookup_functional_meta);
     ops.impl("dsa_maintain", &vllm_ascend::meta::dsa_maintain_meta);
     ops.impl("dsa_maintain_functional", &vllm_ascend::meta::dsa_maintain_functional_meta);
-    ops.impl("dsa_sparse_turbo_lookup_update_batch_sim",
-             &vllm_ascend::meta::dsa_sparse_turbo_lookup_update_batch_sim_meta);
-    ops.impl("dsa_sparse_turbo_fused_lookup_update_batch",
-             &vllm_ascend::meta::dsa_sparse_turbo_fused_lookup_update_batch_meta);
-    ops.impl("dsa_sparse_turbo_fused_lookup_update_prepare_plan",
-             &vllm_ascend::meta::dsa_sparse_turbo_fused_lookup_update_prepare_plan_meta);
+    ops.impl("dsa_lookup_update",
+             &vllm_ascend::meta::dsa_lookup_update_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_sparse_attention_score", &vllm_ascend::meta::npu_sparse_attention_score_meta);

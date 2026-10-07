@@ -3,42 +3,42 @@
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
  */
 
-#ifndef DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_COMMON_H
-#define DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_COMMON_H
+#ifndef DSA_LOOKUP_UPDATE_COMMON_H
+#define DSA_LOOKUP_UPDATE_COMMON_H
 
 #include <cstdint>
 
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_SIMT_THREADS = 256U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_SLOT_COUNT = 10U * 1024U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT = 2U * 1024U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_RESIDENT_SLOT_COUNT =
-    DSA_SPARSE_TURBO_FUSED_SLOT_COUNT - DSA_SPARSE_TURBO_FUSED_FREE_SLOT_COUNT;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH = 2U * 1024U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_FREE_HEAD_STRIDE = 16U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_WARP_SIZE = 32U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_WARP_COUNT =
-    DSA_SPARSE_TURBO_FUSED_SIMT_THREADS / DSA_SPARSE_TURBO_FUSED_WARP_SIZE;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS =
-    DSA_SPARSE_TURBO_FUSED_SLOT_COUNT / 32U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_SIMT_THREADS = 256U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_SLOT_COUNT = 10U * 1024U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT = 2U * 1024U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_RESIDENT_SLOT_COUNT =
+    DSA_LOOKUP_UPDATE_SLOT_COUNT - DSA_LOOKUP_UPDATE_FREE_SLOT_COUNT;
+constexpr uint32_t DSA_LOOKUP_UPDATE_QUERY_WIDTH = 2U * 1024U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_FREE_HEAD_STRIDE = 16U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_WARP_SIZE = 32U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_WARP_COUNT =
+    DSA_LOOKUP_UPDATE_SIMT_THREADS / DSA_LOOKUP_UPDATE_WARP_SIZE;
+constexpr uint32_t DSA_LOOKUP_UPDATE_PROTECTED_WORDS =
+    DSA_LOOKUP_UPDATE_SLOT_COUNT / 32U;
 // Request scalars, including the persistent free count and refill totals.
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_SHARED_SCALARS = 13U;
-constexpr uint32_t DSA_SPARSE_TURBO_FUSED_UB_SCRATCH_WORDS =
-    DSA_SPARSE_TURBO_FUSED_PROTECTED_WORDS +
-    DSA_SPARSE_TURBO_FUSED_WARP_COUNT +
-    DSA_SPARSE_TURBO_FUSED_SHARED_SCALARS;
-constexpr int32_t DSA_SPARSE_TURBO_FUSED_NOT_FOUND = -1;
-constexpr int32_t DSA_SPARSE_TURBO_FUSED_FREE_LISTED = -2;
-constexpr int32_t DSA_SPARSE_TURBO_FUSED_FALLBACK_SLOT =
-    static_cast<int32_t>(DSA_SPARSE_TURBO_FUSED_SLOT_COUNT);
+constexpr uint32_t DSA_LOOKUP_UPDATE_SHARED_SCALARS = 13U;
+constexpr uint32_t DSA_LOOKUP_UPDATE_UB_SCRATCH_WORDS =
+    DSA_LOOKUP_UPDATE_PROTECTED_WORDS +
+    DSA_LOOKUP_UPDATE_WARP_COUNT +
+    DSA_LOOKUP_UPDATE_SHARED_SCALARS;
+constexpr int32_t DSA_LOOKUP_UPDATE_NOT_FOUND = -1;
+constexpr int32_t DSA_LOOKUP_UPDATE_FREE_LISTED = -2;
+constexpr int32_t DSA_LOOKUP_UPDATE_FALLBACK_SLOT =
+    static_cast<int32_t>(DSA_LOOKUP_UPDATE_SLOT_COUNT);
 
 static_assert(
-    DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH % DSA_SPARSE_TURBO_FUSED_SIMT_THREADS == 0U,
+    DSA_LOOKUP_UPDATE_QUERY_WIDTH % DSA_LOOKUP_UPDATE_SIMT_THREADS == 0U,
     "query work must divide evenly across SIMT threads");
 static_assert(
-    DSA_SPARSE_TURBO_FUSED_SLOT_COUNT % DSA_SPARSE_TURBO_FUSED_SIMT_THREADS == 0U,
+    DSA_LOOKUP_UPDATE_SLOT_COUNT % DSA_LOOKUP_UPDATE_SIMT_THREADS == 0U,
     "slot scan must divide evenly across SIMT threads");
 static_assert(
-    DSA_SPARSE_TURBO_FUSED_SIMT_THREADS % DSA_SPARSE_TURBO_FUSED_WARP_SIZE == 0U,
+    DSA_LOOKUP_UPDATE_SIMT_THREADS % DSA_LOOKUP_UPDATE_WARP_SIZE == 0U,
     "SIMT thread count must contain complete warps");
 
 constexpr uint32_t DSA_PLAN_MISS_DESCRIPTOR = 14304U;
@@ -48,7 +48,7 @@ constexpr int16_t DSA_PLAN_COMPACT_READY = 0x5A50;
 
 constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
 
-struct DsaSparseTurboFusedLookupUpdateBatchTilingData {
+struct DsaLookupUpdateTilingData {
     uint32_t reqNum;
     uint32_t poolCapacity;
     uint32_t queryNum;
@@ -87,7 +87,7 @@ DSA_PLAN_INLINE void DsaPreparePlanRequest(
     __gm__ int32_t* lengths, __gm__ int32_t* mapping,
     __gm__ int32_t* scratch, __gm__ int32_t* query_info,
     uint32_t request, uint32_t worker, uint32_t workers,
-    const DsaSparseTurboFusedLookupUpdateBatchTilingData& tiling)
+    const DsaLookupUpdateTilingData& tiling)
 {
     const int32_t begin = request == 0U ? 0 : DsaPlanInteger(cumulative, request - 1U, tiling.metadataFlags & 2U);
     const int32_t end = DsaPlanInteger(cumulative, request, tiling.metadataFlags & 2U);
@@ -99,6 +99,19 @@ DSA_PLAN_INLINE void DsaPreparePlanRequest(
             pool = -1;
             break;
         }
+    }
+    // Validate device metadata before deriving row addresses or mutating a pool.
+    // The persistent 10K layout supports at most four verification queries.
+    constexpr int32_t MAX_QUERY_ROWS = 4;
+    if (begin < 0 || end < begin || end > static_cast<int32_t>(tiling.queryNum) ||
+        end - begin > MAX_QUERY_ROWS ||
+        (request_id > 0 && (length < end - begin || length > static_cast<int32_t>(tiling.indexCapacity)))) {
+#if (__CCE_AICORE__ == 310)
+        __builtin_trap();
+#else
+        AscendC::Trap();
+#endif
+        return;
     }
     const int32_t prefix = length - (end - begin);
     const int32_t page = tiling.blockSize;
@@ -136,7 +149,7 @@ DSA_PLAN_INLINE void DsaPreparePlanRequest(
 DSA_PLAN_INLINE void DsaEmitPlanTables(
     __gm__ int32_t* host_table, __gm__ int32_t* query_table, __gm__ int32_t* query_info,
     __gm__ int32_t* query_host_table, uint32_t query, uint32_t active_queries,
-    uint32_t worker, uint32_t workers, const DsaSparseTurboFusedLookupUpdateBatchTilingData& tiling)
+    uint32_t worker, uint32_t workers, const DsaLookupUpdateTilingData& tiling)
 {
     const uint32_t pages = (tiling.tailBase + 3 * tiling.blockSize) / tiling.blockSize;
     const int32_t pool = query >= active_queries ? -1 : query_info[tiling.queryNum + query];
@@ -158,9 +171,9 @@ DSA_PLAN_INLINE uint32_t DsaEmitPlanQuery(
     __gm__ int32_t* query_host_table,
     uint32_t query, uint32_t active_queries, bool cold,
     uint32_t worker, uint32_t workers,
-    const DsaSparseTurboFusedLookupUpdateBatchTilingData& tiling, bool emit_tables = true)
+    const DsaLookupUpdateTilingData& tiling, bool emit_tables = true)
 {
-    constexpr uint32_t width = DSA_SPARSE_TURBO_FUSED_QUERY_WIDTH;
+    constexpr uint32_t width = DSA_LOOKUP_UPDATE_QUERY_WIDTH;
     constexpr uint32_t storage = 16400U;
     constexpr uint32_t control = 16384U;
     const int32_t stride = tiling.tailBase + 3 * tiling.blockSize;
@@ -246,4 +259,4 @@ DSA_PLAN_INLINE uint32_t DsaEmitPlanQuery(
 #undef DSA_PLAN_INLINE
 #endif
 
-#endif  // DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_COMMON_H
+#endif  // DSA_LOOKUP_UPDATE_COMMON_H

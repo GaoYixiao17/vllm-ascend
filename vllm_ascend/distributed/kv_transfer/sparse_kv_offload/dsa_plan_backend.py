@@ -135,7 +135,7 @@ class DsaPlanBackend:
     @staticmethod
     def validate_operators(lookup_backend: str) -> None:
         names = (
-            ("dsa_sparse_turbo_fused_lookup_update_prepare_plan",)
+            ("dsa_lookup_update",)
             if lookup_backend == "fused_lookup_update"
             else ("dsa_lookup_prepare_plan", "dsa_maintain")
         )
@@ -431,7 +431,7 @@ class DsaPlanBackend:
                 torch_npu.npu.current_stream().wait_event(state.payload_ready)
             state.payload_ready = None
         mapped, misses, membership, attention_topk, query_table, query_info, query_host_table, query_count = (
-            torch.ops._C_ascend.dsa_sparse_turbo_fused_lookup_update_prepare_plan(
+            torch.ops._C_ascend.dsa_lookup_update(
                 state.index,
                 state.reverse,
                 state.free_slots,

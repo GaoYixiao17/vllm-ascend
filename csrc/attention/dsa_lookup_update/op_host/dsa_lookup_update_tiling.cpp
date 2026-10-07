@@ -3,8 +3,8 @@
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
  */
 
-#include "dsa_sparse_turbo_fused_lookup_update_batch_tiling.h"
-#include "../../dsa_sparse_turbo_lookup_update_batch_sim/op_kernel/dsa_sparse_turbo_lookup_update_batch_sim_common.h"
+#include "dsa_lookup_update_tiling.h"
+#include "../op_kernel/arch32/dsa_lookup_update_a3_common.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -169,7 +169,7 @@ bool RequireOutputShape(
 
 namespace optiling {
 
-static ge::graphStatus DsaSparseTurboFusedLookupUpdateBatchTilingFunc(
+static ge::graphStatus DsaLookupUpdateTilingFunc(
     gert::TilingContext* context)
 {
     if (context == nullptr) {
@@ -287,7 +287,7 @@ static ge::graphStatus DsaSparseTurboFusedLookupUpdateBatchTilingFunc(
     }
 
     auto* tiling_data =
-        context->GetTilingData<DsaSparseTurboFusedLookupUpdateBatchTilingData>();
+        context->GetTilingData<DsaLookupUpdateTilingData>();
     if (tiling_data == nullptr) {
         OPS_LOG_E(context->GetNodeName(), "tiling data is null.");
         return ge::GRAPH_FAILED;
@@ -336,7 +336,7 @@ static ge::graphStatus DsaSparseTurboFusedLookupUpdateBatchTilingFunc(
         platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
     const uint64_t workspace_bytes = static_cast<uint64_t>(
         platform.GetLibApiWorkSpaceSize()) +
-        (is_a5 ? 0U : static_cast<uint64_t>(DSA_SPARSE_TURBO_SIM_A3_WORKSPACE_BYTES) *
+        (is_a5 ? 0U : static_cast<uint64_t>(DSA_LOOKUP_UPDATE_A3_A3_WORKSPACE_BYTES) *
             (prepare_plan ? static_cast<uint64_t>(req_num) : 1U)) +
         (prepare_plan ? static_cast<uint64_t>(req_num) * 160U * sizeof(int32_t) : 0U);
     if (workspace_bytes > static_cast<uint64_t>(
@@ -362,16 +362,16 @@ static ge::graphStatus DsaSparseTurboFusedLookupUpdateBatchTilingFunc(
     return ge::GRAPH_SUCCESS;
 }
 
-static ge::graphStatus TilingParseForDsaSparseTurboFusedLookupUpdateBatch(
+static ge::graphStatus TilingParseForDsaLookupUpdate(
     gert::TilingParseContext* context)
 {
     (void)context;
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_OPTILING(DsaSparseTurboFusedLookupUpdateBatch)
-    .Tiling(DsaSparseTurboFusedLookupUpdateBatchTilingFunc)
-    .TilingParse<DsaSparseTurboFusedLookupUpdateBatchCompileInfo>(
-        TilingParseForDsaSparseTurboFusedLookupUpdateBatch);
+IMPL_OP_OPTILING(DsaLookupUpdate)
+    .Tiling(DsaLookupUpdateTilingFunc)
+    .TilingParse<DsaLookupUpdateCompileInfo>(
+        TilingParseForDsaLookupUpdate);
 
 }  // namespace optiling

@@ -3,12 +3,12 @@
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
  */
 
-#ifndef DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_TILING_H
-#define DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_TILING_H
+#ifndef DSA_LOOKUP_UPDATE_TILING_H
+#define DSA_LOOKUP_UPDATE_TILING_H
 
 #include <cstdint>
 
-struct DsaSparseTurboFusedLookupUpdateBatchTilingData {
+struct DsaLookupUpdateTilingData {
     uint32_t reqNum;
     uint32_t poolCapacity;
     uint32_t queryNum;
@@ -24,6 +24,6 @@ struct DsaSparseTurboFusedLookupUpdateBatchTilingData {
     uint32_t writeHost;
 };
 
-struct DsaSparseTurboFusedLookupUpdateBatchCompileInfo {};
+struct DsaLookupUpdateCompileInfo {};
 
-#endif  // DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_TILING_H
+#endif  // DSA_LOOKUP_UPDATE_TILING_H

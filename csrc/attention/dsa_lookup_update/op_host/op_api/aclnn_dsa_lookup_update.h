@@ -3,8 +3,8 @@
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
  */
 
-#ifndef ACLNN_DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_H
-#define ACLNN_DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_H
+#ifndef ACLNN_DSA_LOOKUP_UPDATE_H
+#define ACLNN_DSA_LOOKUP_UPDATE_H
 
 #include "aclnn/aclnn_base.h"
 
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 __attribute__((visibility("default"))) aclnnStatus
-aclnnDsaSparseTurboFusedLookupUpdateBatchGetWorkspaceSize(
+aclnnDsaLookupUpdateGetWorkspaceSize(
     const aclTensor* index,
     const aclTensor* slotToIndex,
     const aclTensor* freeSlots,
@@ -41,7 +41,7 @@ aclnnDsaSparseTurboFusedLookupUpdateBatchGetWorkspaceSize(
     aclOpExecutor** executor);
 
 __attribute__((visibility("default"))) aclnnStatus
-aclnnDsaSparseTurboFusedLookupUpdateBatch(
+aclnnDsaLookupUpdate(
     void* workspace,
     uint64_t workspaceSize,
     aclOpExecutor* executor,
@@ -51,4 +51,4 @@ aclnnDsaSparseTurboFusedLookupUpdateBatch(
 }
 #endif
 
-#endif  // ACLNN_DSA_SPARSE_LOOKUP_UPDATE_TURBO_FUSED_H
+#endif  // ACLNN_DSA_LOOKUP_UPDATE_H

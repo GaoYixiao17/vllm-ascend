@@ -15,7 +15,7 @@ constexpr size_t kMappedIndicesOutput = 0;
 constexpr size_t kMissMaskOutput = 1;
 }
 
-static ge::graphStatus InferShapeForDsaSparseTurboFusedLookupUpdateBatch(
+static ge::graphStatus InferShapeForDsaLookupUpdate(
     gert::InferShapeContext* context)
 {
     if (context == nullptr) {
@@ -68,7 +68,7 @@ static ge::graphStatus InferShapeForDsaSparseTurboFusedLookupUpdateBatch(
     return ge::GRAPH_SUCCESS;
 }
 
-static ge::graphStatus InferDataTypeForDsaSparseTurboFusedLookupUpdateBatch(
+static ge::graphStatus InferDataTypeForDsaLookupUpdate(
     gert::InferDataTypeContext* context)
 {
     if (context == nullptr) {
@@ -81,8 +81,8 @@ static ge::graphStatus InferDataTypeForDsaSparseTurboFusedLookupUpdateBatch(
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(DsaSparseTurboFusedLookupUpdateBatch)
-    .InferShape(InferShapeForDsaSparseTurboFusedLookupUpdateBatch)
-    .InferDataType(InferDataTypeForDsaSparseTurboFusedLookupUpdateBatch);
+IMPL_OP_INFERSHAPE(DsaLookupUpdate)
+    .InferShape(InferShapeForDsaLookupUpdate)
+    .InferDataType(InferDataTypeForDsaLookupUpdate);
 
 }  // namespace ops

@@ -42,9 +42,9 @@ void AddIntegerInput(OpDef& op, const char* name, uint32_t bit)
 
 }  // namespace
 
-class DsaSparseTurboFusedLookupUpdateBatch : public OpDef {
+class DsaLookupUpdate : public OpDef {
 public:
-    explicit DsaSparseTurboFusedLookupUpdateBatch(const char* name) : OpDef(name)
+    explicit DsaLookupUpdate(const char* name) : OpDef(name)
     {
         AddInt32Input(*this, "index");
         AddInt32Input(*this, "slotToIndex");
@@ -77,6 +77,6 @@ public:
     }
 };
 
-OP_ADD(DsaSparseTurboFusedLookupUpdateBatch);
+OP_ADD(DsaLookupUpdate);
 
 }  // namespace ops

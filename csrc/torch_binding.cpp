@@ -43,8 +43,7 @@
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
 #include "attention/dsa_lookup/dsa_lookup_torch_adpt.h"
 #include "attention/dsa_maintain/dsa_maintain_torch_adpt.h"
-#include "attention/dsa_sparse_turbo_lookup_update_batch_sim/dsa_sparse_turbo_lookup_update_batch_sim_torch_adpt.h"
-#include "attention/dsa_sparse_turbo_fused_lookup_update_batch/dsa_sparse_turbo_fused_lookup_update_batch_torch_adpt.h"
+#include "attention/dsa_lookup_update/dsa_lookup_update_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
@@ -3232,24 +3231,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("dsa_maintain_functional", torch::kPrivateUse1, &vllm_ascend::dsa_maintain_functional);
 
-    ops.def("dsa_sparse_turbo_lookup_update_batch_sim(Tensor(a!) index, Tensor(b!) slot_to_index, "
-            "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor req_pool_entries, "
-            "Tensor query_start_loc, Tensor query_index, Tensor query_positions, Tensor tail_starts, "
-            "int req_num, int block_size) -> (Tensor, Tensor)");
-    ops.impl("dsa_sparse_turbo_lookup_update_batch_sim", torch::kPrivateUse1,
-             &vllm_ascend::dsa_sparse_turbo_lookup_update_batch_sim);
-    ops.def("dsa_sparse_turbo_fused_lookup_update_batch(Tensor(a!) index, Tensor(b!) slot_to_index, "
-            "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor request_rows, "
-            "Tensor query_start_loc, Tensor query_index, Tensor query_positions, Tensor verify_starts, "
-            "Tensor tail_starts, int req_num, int block_size, int is_mtp) -> (Tensor, Tensor)");
-    ops.impl("dsa_sparse_turbo_fused_lookup_update_batch", torch::kPrivateUse1,
-             &vllm_ascend::dsa_sparse_turbo_fused_lookup_update_batch);
-    ops.def("dsa_sparse_turbo_fused_lookup_update_prepare_plan(Tensor(a!) index, Tensor(b!) slot_to_index, "
+    ops.def("dsa_lookup_update(Tensor(a!) index, Tensor(b!) slot_to_index, "
             "Tensor(c!) free_slots, Tensor(d!) free_head, Tensor request_ids, Tensor cumulative, Tensor topk, "
             "Tensor sequence_lengths, Tensor token_to_req, Tensor host_block_table, int block_size, int is_mtp, bool write_host=False) "
             "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
-    ops.impl("dsa_sparse_turbo_fused_lookup_update_prepare_plan", torch::kPrivateUse1,
-             &vllm_ascend::dsa_sparse_turbo_fused_lookup_update_prepare_plan);
+    ops.impl("dsa_lookup_update", torch::kPrivateUse1,
+             &vllm_ascend::dsa_lookup_update);
 
     ops.def(
         "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "

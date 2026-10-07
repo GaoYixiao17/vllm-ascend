@@ -6,21 +6,21 @@
 #define DSA_LOOKUP_UPDATE_A3_TURBO_H
 
 #include "dsa_lookup_update_a3_reference.h"
-#include "dsa_sparse_turbo_lookup_update_batch_sim_common.h"
-#include "../dsa_sparse_turbo_fused_lookup_update_batch_common.h"
+#include "dsa_lookup_update_a3_common.h"
+#include "../dsa_lookup_update_common.h"
 
 namespace DsaLookupUpdateA3 {
 
 // A3 fused transaction with a three-state reverse table. Keep its scratch
 // isolated from the legacy per-query lookup/update operator.
-constexpr uint32_t kTurboWidth = DSA_SPARSE_TURBO_SIM_QUERY_WIDTH;
-constexpr uint32_t kTurboSlots = DSA_SPARSE_TURBO_SIM_SLOT_COUNT;
-constexpr uint32_t kTurboFree = DSA_SPARSE_TURBO_SIM_FREE_SLOT_COUNT;
-constexpr int32_t kFreeListed = DSA_SPARSE_TURBO_FUSED_FREE_LISTED;
+constexpr uint32_t kTurboWidth = DSA_LOOKUP_UPDATE_A3_QUERY_WIDTH;
+constexpr uint32_t kTurboSlots = DSA_LOOKUP_UPDATE_A3_SLOT_COUNT;
+constexpr uint32_t kTurboFree = DSA_LOOKUP_UPDATE_A3_FREE_SLOT_COUNT;
+constexpr int32_t kFreeListed = DSA_LOOKUP_UPDATE_FREE_LISTED;
 constexpr uint32_t kTurboScratchWords = kProtectedWords + kCoreCountWords +
     kDCacheLineWords + kTurboWidth + 2U * kTurboFree;
 static_assert((kSyncWords + kTurboScratchWords) * sizeof(int32_t) <=
-    DSA_SPARSE_TURBO_SIM_A3_WORKSPACE_BYTES, "Turbo workspace is too small");
+    DSA_LOOKUP_UPDATE_A3_A3_WORKSPACE_BYTES, "Turbo workspace is too small");
 
 class TurboBatch {
 public:

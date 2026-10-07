@@ -371,7 +371,7 @@ encode the logical token as unsigned low/high 16-bit halves, word 13 enables
 writing only on TP0, word 14 is the local physical hot-cache slot, and word 15
 is the descriptor marker `0x5A57`. Padding and invalid pools disable writing.
 `dsa_lookup_prepare_plan` adds the optional `write_host=false` argument;
-`dsa_sparse_turbo_fused_lookup_update_prepare_plan` keeps its existing argument.
+`dsa_lookup_update` keeps its existing argument.
 
 Prolog or the native RMSNorm/RoPE store produces HBM tail KV before SFA.
 The corresponding offload SFA writes the current payload once per active query,
@@ -439,10 +439,11 @@ implementation reference rather than a second manager ABI. The A5 fused
 10K kernel remains a separate backend. The original A3 fused reference
 returned raw slots; the imported A3 kernel maps them to final attention
 slots.
-The legacy 10K fused entry returns mapped slots and misses. The
-`dsa_sparse_turbo_fused_lookup_update_prepare_plan` entry also prepares
-membership, attention indices, physical block tables and query metadata
-inside the same launch. The manager shares this immutable plan with every
+The public `torch.ops._C_ascend.dsa_lookup_update` entry returns eight
+tensors: mapped slots, misses, membership, attention indices, physical block
+tables, query metadata, Host block tables and query count. It prepares these
+outputs inside the same launch; the legacy two-output Torch entry is removed.
+The manager shares this immutable plan with every
 IndexShare layer's offload SFA.
 In the direct plan, membership entries `[0:14336]` are reserved and are not
 initialized or consumed. Routing occupies `[14336:16384]`; control words

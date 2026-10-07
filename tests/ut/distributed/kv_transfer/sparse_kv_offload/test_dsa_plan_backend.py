@@ -87,13 +87,11 @@ def test_capture_dummy_state_reset_waits_for_payload_before_reuse():
     assert not backend.npu_capture_needs_reset
 
 
-def test_capability_check_requires_prepare_plan_entry():
-    legacy_only = SimpleNamespace(
-        dsa_sparse_turbo_fused_lookup_update_batch=object(), npu_fused_sparse_attention_overlap=object()
-    )
+def test_capability_check_requires_lookup_update_entry():
+    legacy_only = SimpleNamespace(npu_fused_sparse_attention_overlap=object())
     with (
         patch.object(plan_module.torch.ops, "_C_ascend", legacy_only),
-        pytest.raises(RuntimeError, match="dsa_sparse_turbo_fused_lookup_update_prepare_plan"),
+        pytest.raises(RuntimeError, match="dsa_lookup_update"),
     ):
         DsaPlanBackend.validate_operators("fused_lookup_update")
 
@@ -187,7 +185,7 @@ def test_fused_lookup_joins_payload_before_mutating_metadata(capturing):
         patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
         patch.object(
             plan_module.torch.ops._C_ascend,
-            "dsa_sparse_turbo_fused_lookup_update_prepare_plan",
+            "dsa_lookup_update",
             side_effect=checked_kernel,
             create=True,
         ),
