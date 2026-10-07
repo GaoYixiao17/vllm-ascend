@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_plan_backend as plan_module
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DsaPlanBackend,
+    _npu_cache_geometry,
+)
+
+
+def make_backend(name="fused_lookup_update"):
+    model = SimpleNamespace(
+        hf_text_config=SimpleNamespace(num_hidden_layers=4, index_topk_freq=4, index_skip_topk_offset=1)
+    )
+    config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
+    geometry = _npu_cache_geometry(config, 128, name)
+    caches = [torch.empty((2, geometry[2], 1), dtype=torch.int8) for _ in range(4)]
+    layers = [f"model.layers.{layer}.self_attn" for layer in range(4)]
+    return DsaPlanBackend(
+        model_config=model,
+        lookup_backend=name,
+        block_size=128,
+        geometry=geometry,
+        pool_capacity=2,
+        max_num_topk_rows=8,
+        layer_names=layers,
+        topk_buffers_k=caches,
+        topk_buffers_v=caches,
+        tp_rank=0,
+        async_maintain=False,
+        device=torch.device("cpu"),
+    )
+
+
+@pytest.mark.parametrize("name", ["turbo_lookup", "fused_lookup_update"])
+def test_request_reentry_resets_state_after_all_dependencies(name):
+    backend = make_backend(name)
+    assert backend.assign_npu_request_pools(["a", "b"]) == [1, 2]
+    assert backend.assign_npu_request_pools(["b", "a"]) == [2, 1]
+    state = next(iter(backend.npu_states.values()))
+    state.index[0, 4] = 2
+    state.reverse[0, 2] = 4
+    state.maintain_done, state.payload_ready = object(), object()
+    events = (state.maintain_done, state.payload_ready)
+    stream = MagicMock()
+    with patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream):
+        assert backend.assign_npu_request_pools(["b", "c"]) == [2, 1]
+    assert [call.args[0] for call in stream.wait_event.call_args_list] == list(events)
+    assert state.maintain_done is None and state.payload_ready is None
+    assert (state.index[0] == -1).all()
+    assert torch.equal(state.free_slots[0], backend.npu_initial_free_slots)
+    if name == "fused_lookup_update":
+        assert (state.reverse[0, 8192:] == -2).all()
+        assert state.free_head[0, 3] == 2048
+    else:
+        assert (state.reverse[0] == -1).all()
+        assert (state.free_head[0] == 0).all()
+
+
+@pytest.mark.parametrize("requests", [["a", "a"], ["a", "b", "c"]])
+def test_invalid_requests_do_not_mutate_pool_assignment(requests):
+    backend = make_backend()
+    with pytest.raises(ValueError, match="unique request IDs"):
+        backend.assign_npu_request_pools(requests)
+    assert backend.npu_request_pools == {}
+
+
+def test_capture_dummy_state_reset_waits_for_payload_before_reuse():
+    backend = make_backend()
+    backend.assign_npu_request_pools(["old"])
+    backend.npu_capture_needs_reset = True
+    state = next(iter(backend.npu_states.values()))
+    state.payload_ready = object()
+    event = state.payload_ready
+    stream = MagicMock()
+    with patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream):
+        assert backend.assign_npu_request_pools(["new"]) == [1]
+    stream.wait_event.assert_called_once_with(event)
+    stream.synchronize.assert_called_once()
+    assert backend.npu_request_pools == {"new": 0}
+    assert not backend.npu_capture_needs_reset
+
+
+def test_capability_check_requires_prepare_plan_entry():
+    legacy_only = SimpleNamespace(
+        dsa_sparse_turbo_fused_lookup_update_batch=object(), npu_fused_sparse_attention_overlap=object()
+    )
+    with (
+        patch.object(plan_module.torch.ops, "_C_ascend", legacy_only),
+        pytest.raises(RuntimeError, match="dsa_sparse_turbo_fused_lookup_update_prepare_plan"),
+    ):
+        DsaPlanBackend.validate_operators("fused_lookup_update")
+
+
+def test_both_lookup_backends_share_plan_with_followers():
+    for name in ("turbo_lookup", "fused_lookup_update"):
+        backend = make_backend(name)
+        layer = "model.layers.1.self_attn"
+        group = backend.npu_layer_groups[layer]
+        plan = SimpleNamespace(group=group, next_layer=1, topk=torch.empty(4, 2048))
+        context = SimpleNamespace(_npu_sparse_offload_plans={group[0]: plan}, capturing=False)
+        with patch.object(plan_module, "get_forward_context", return_value=context):
+            args = (layer, plan.topk, torch.empty(1), torch.empty(1), torch.empty(1))
+            if name == "turbo_lookup":
+                actual = backend.prepare_npu_fused_plan(*args, torch.empty(1, 1))
+            else:
+                actual = backend.prepare_fused_lookup_update_plan(*args, torch.empty(4), torch.empty(1, 1))
+        assert actual is plan
+
+
+def test_capture_finalizer_joins_only_its_maintain_dependency():
+    backend = make_backend("turbo_lookup")
+    state = next(iter(backend.npu_states.values()))
+    event = object()
+    plan = SimpleNamespace(group=("owner",), next_layer=0, state=state, maintain_done=event)
+    finalizers = MagicMock()
+    context = SimpleNamespace(
+        capturing=True, _graph_capture_finalizers=finalizers, _npu_sparse_offload_plans={"owner": plan}
+    )
+    stream = MagicMock()
+    with (
+        patch.object(plan_module, "get_forward_context", return_value=context),
+        patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
+    ):
+        backend.finish_npu_fused_layer("owner", plan)
+        assert state.maintain_done is event
+        assert state.payload_ready is None
+        stream.wait_event.assert_not_called()
+        finalizer, *args = finalizers.callback.call_args.args
+        finalizer(*args)
+        stream.wait_event.assert_called_once_with(event)
+        assert state.maintain_done is None
+        finalizer(*args)
+        stream.wait_event.assert_called_once()
+    assert context._npu_sparse_offload_plans == {}
+
+
+def test_eager_group_completion_joins_maintain_after_last_reader():
+    backend = make_backend("turbo_lookup")
+    state = next(iter(backend.npu_states.values()))
+    event = object()
+    plan = SimpleNamespace(group=("owner", "follower"), next_layer=0, state=state, maintain_done=event)
+    context = SimpleNamespace(capturing=False, _npu_sparse_offload_plans={"owner": plan})
+    stream = MagicMock()
+    with (
+        patch.object(plan_module, "get_forward_context", return_value=context),
+        patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
+        patch.object(plan_module, "is_mtp_layer", return_value=False),
+    ):
+        backend.finish_npu_fused_layer("owner", plan)
+        stream.wait_event.assert_not_called()
+        backend.finish_npu_fused_layer("follower", plan)
+        stream.wait_event.assert_called_once_with(event)
+    assert state.payload_ready is None
+    assert context._npu_sparse_offload_plans == {}
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_fused_lookup_joins_payload_before_mutating_metadata(capturing):
+    backend = make_backend()
+    backend.assign_npu_request_pools(["a", "b"])
+    layer = "model.layers.0.self_attn"
+    state = backend.npu_states[layer]
+    event = MagicMock()
+    state.payload_ready = event
+    context = SimpleNamespace(capturing=capturing)
+    stream = MagicMock()
+
+    def checked_kernel(*args):
+        assert state.payload_ready is None
+        if capturing:
+            event.synchronize.assert_called_once()
+            stream.wait_event.assert_not_called()
+        else:
+            stream.wait_event.assert_called_once_with(event)
+            event.synchronize.assert_not_called()
+        raise RuntimeError("checked lookup dependency")
+
+    with (
+        patch.object(plan_module, "get_forward_context", return_value=context),
+        patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
+        patch.object(
+            plan_module.torch.ops._C_ascend,
+            "dsa_sparse_turbo_fused_lookup_update_prepare_plan",
+            side_effect=checked_kernel,
+            create=True,
+        ),
+        pytest.raises(RuntimeError, match="checked lookup dependency"),
+    ):
+        backend.prepare_fused_lookup_update_plan(
+            layer,
+            torch.empty(8, 2048),
+            torch.tensor([4, 8]),
+            torch.tensor([1, 2]),
+            torch.tensor([4096, 4096]),
+            torch.empty(8),
+            torch.empty(2, 32),
+        )

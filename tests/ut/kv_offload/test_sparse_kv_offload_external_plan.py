@@ -33,6 +33,7 @@ def _make_sparse_kv_ops():
 def _make_plan_manager():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
     manager.tp_rank = 0
+    manager.offload = MagicMock()
     manager.topk = 4
     manager.topk_buffer_size = 8
     manager.max_model_len = 64
@@ -88,6 +89,7 @@ def _make_plan_manager():
 def test_external_lru_planner_thread_warmup_runs_on_tp0():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
     manager.tp_rank = 0
+    manager.offload = MagicMock()
     manager.lru_workspace_threads = 8
     sparse_kv_ops = _make_sparse_kv_ops()
 
@@ -113,6 +115,7 @@ def test_mapped_membership_allocation_initializes_external_plan_control():
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
     manager.topk = 2048
     manager.tp_rank = 0
+    manager.offload = MagicMock()
     manager.tp_group = MagicMock()
     real_zeros = torch.zeros
 
@@ -123,7 +126,7 @@ def test_mapped_membership_allocation_initializes_external_plan_control():
     with (
         patch.object(manager_module.torch, "zeros", side_effect=cpu_zeros),
         patch.object(
-            manager_module.offload,
+            manager.offload,
             "empty",
             side_effect=lambda shape, dtype, pin_memory: torch.empty(shape, dtype=dtype),
         ),

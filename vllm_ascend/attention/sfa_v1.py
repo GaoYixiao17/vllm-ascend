@@ -42,11 +42,6 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    OFFLOAD_K_CACHE_NPU_INDEX,
-    OFFLOAD_KV_CACHE_TUPLE_LEN,
-    OFFLOAD_V_CACHE_NPU_INDEX,
-)
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -1610,15 +1605,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             return main_cache
         if not self.runtime_has_indexer:
             return main_cache
-
-        # Sparse KV offload registers the main MLA cache as a 6-tuple
-        # (k_npu, v_npu, k_cpu, v_cpu, topk_buffer_k, topk_buffer_v); the
-        # attention kernels only consume the leading NPU pair.
-        if len(main_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN:
-            if self.enable_sparse_sfa_c8:
-                main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX],)
-            else:
-                main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
 
         indexer_cache = self.indexer.k_cache.kv_cache
         if indexer_cache is None:

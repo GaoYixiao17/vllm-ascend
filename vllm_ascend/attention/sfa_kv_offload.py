@@ -38,9 +38,11 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT,
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
+    OFFLOAD_K_CACHE_NPU_INDEX,
+    OFFLOAD_KV_CACHE_TUPLE_LEN,
+    OFFLOAD_V_CACHE_NPU_INDEX,
     get_sparse_kv_offload_manager,
 )
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.utils import enable_dsa_cp
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -122,7 +124,9 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         slot_args = manager.prepare_npu_prolog_slot_buffer(common_attn_metadata, input_positions.numel(), draft_index)
         if slot_args is None:
             return super()._prepare_rope_metadata(common_attn_metadata, input_positions, draft_index)
-        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), prolog_slot_args=slot_args)
+        from vllm_ascend.ops.triton.sparse_offload_plan import get_cos_and_sin_with_prolog_slots
+
+        cos, sin = get_cos_and_sin_with_prolog_slots(input_positions, draft_index is None, slot_args)
         return cos, sin, slot_args[0]
 
     def _populate_offload_metadata(
@@ -233,6 +237,22 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.selection_membership_map: torch.Tensor | None = None
         self.fused_overlap_last_req_ids: torch.Tensor | None = None
         self._fused_overlap_selection_capacity: tuple[int, int, int, int] | None = None
+
+    def _compose_sfa_kv_cache(self, kv_cache):
+        # Only device tensors from the manager's six-tensor registration are
+        # attention inputs. Preserve the base class's indexer composition.
+        if (
+            kv_cache is not None
+            and len(kv_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN
+            and self.runtime_has_indexer
+            and self.qk_rope_head_dim != 0
+        ):
+            kv_cache = (
+                (kv_cache[OFFLOAD_K_CACHE_NPU_INDEX],)
+                if self.enable_sparse_sfa_c8
+                else (kv_cache[OFFLOAD_K_CACHE_NPU_INDEX], kv_cache[OFFLOAD_V_CACHE_NPU_INDEX])
+            )
+        return super()._compose_sfa_kv_cache(kv_cache)
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):

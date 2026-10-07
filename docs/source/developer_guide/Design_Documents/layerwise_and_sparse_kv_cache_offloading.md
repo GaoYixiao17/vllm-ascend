@@ -167,6 +167,51 @@ ranks share that pool, while every TP rank owns the indexer data required by its
 local attention computation. Control-plane ports are assigned as
 `kv_port + dp_rank * d_tp_size + tp_rank`, keeping DP and TP endpoints disjoint.
 
+### Code ownership
+
+The sparse offload package separates KV storage from DSA residency metadata:
+
+- `sparse_kv_offload_manager.py` owns Host and NPU KV buffers, memory budgets,
+  current-KV writes, and transfer resources. Its existing attention and metadata
+  builder entry points delegate plan operations to `DsaPlanBackend`.
+- `dsa_plan_backend.py` owns Lookup state, request-to-pool assignment,
+  IndexShare plans, Prolog slot mappings, and Maintain dependencies for both
+  `turbo_lookup` and `fused_lookup_update`. Cache references are passed explicitly;
+  the backend does not allocate or own the manager's KV storage.
+- `sfa_kv_offload.py` adapts the manager's six-tensor registration to the
+  device-only attention inputs. The common SFA implementation composes main
+  and indexer caches without importing the offload manager.
+- `ops/triton/sparse_offload_plan.py` owns offload Prolog slot preparation,
+  including its fused RoPE gather. Common RoPE exposes table and persistent
+  output selection without depending on offload layouts.
+
+Maintain completion and KV payload readiness are separate dependencies. Pool
+reuse waits for outstanding dependencies before resetting its metadata. A
+fused Lookup plan retains the group dependency until the last layer finishes
+writing its payload; Graph replay preserves the captured stream ordering.
+
+### KVIO transfer adapter
+
+`utils/kvio_transfer_engine.py` provides the optional `KVIOTransferEngine` for
+block-key PUT and sparse-token GET. Register contiguous paged cache planes
+before capture, then finalize registration once. Packed C8 rows, including
+scales, are transferred as bytes; separate K/V planes share one storage key
+with distinct byte offsets.
+
+The caller supplies stable storage IDs and valid descriptor bounds.
+`submit_batch` accepts device-produced byte descriptors directly; the
+`put_blocks` and `get_tokens` helpers construct descriptors from block and
+slot indices. All submissions must use the same persistent NPU stream,
+including eager warmup and Graph capture. Completion is ordered by
+`npu_send_wait` before a task ID is incremented. Consumers on another stream
+must join that stream before reading transferred KV.
+
+The adapter lazily loads `rdma_kv_ops` at registration and requires its
+`aiv_init`, `npu_get_put_batch`, and `npu_send_wait` capabilities. It does not
+supply MemFabric shared Host addresses or select a new manager data path.
+The current sparse manager continues to use MemFabric. Real KVIO transport
+and manager integration require separate validation with the KVIO runtime.
+
 ### Decode step
 
 For each Decode step:

@@ -1,12 +1,15 @@
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_plan_backend as plan_module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
     sparse_kv_offload_manager as manager_module,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlanBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     SparseKVOffloadManager,
     get_sparse_kv_offload_cpu_pool_size_bytes,
@@ -57,37 +60,47 @@ def _make_memory_plan_inputs(max_num_seqs=2):
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
+    def test_memfabric_load_failure_preserves_cause(self):
+        with (
+            patch.dict(sys.modules, {"memfabric_hybrid": None}),
+            self.assertRaisesRegex(RuntimeError, "working memfabric_hybrid.offload") as raised,
+        ):
+            manager_module._memfabric_offload()
+        self.assertIsInstance(raised.exception.__cause__, ImportError)
+
     def test_fused_lookup_waits_for_group_payload_before_next_lookup(self):
         manager = object.__new__(SparseKVOffloadManager)
-        manager.lookup_backend = "fused_lookup_update"
-        state = SimpleNamespace(pending_maintain=None)
+        manager.plan_backend = object.__new__(DsaPlanBackend)
+        manager.plan_backend.lookup_backend = "fused_lookup_update"
+        state = SimpleNamespace(maintain_done=None, payload_ready=None)
         plan = SimpleNamespace(group=("owner", "follower"), next_layer=1, state=state)
         context = SimpleNamespace(_npu_sparse_offload_plans={"owner": plan}, capturing=False)
         stream = MagicMock()
         completion = object()
         stream.record_event.return_value = completion
         with (
-            patch.object(manager_module, "get_forward_context", return_value=context),
-            patch.object(manager_module.torch_npu.npu, "current_stream", return_value=stream),
+            patch.object(plan_module, "get_forward_context", return_value=context),
+            patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
         ):
             manager.finish_npu_fused_layer("follower", plan)
-        self.assertIs(state.pending_maintain, completion)
+        self.assertIs(state.payload_ready, completion)
         self.assertNotIn("owner", context._npu_sparse_offload_plans)
 
     def test_fused_lookup_does_not_export_completion_event_from_graph_capture(self):
         manager = object.__new__(SparseKVOffloadManager)
-        manager.lookup_backend = "fused_lookup_update"
-        state = SimpleNamespace(pending_maintain=None)
+        manager.plan_backend = object.__new__(DsaPlanBackend)
+        manager.plan_backend.lookup_backend = "fused_lookup_update"
+        state = SimpleNamespace(maintain_done=None, payload_ready=None)
         plan = SimpleNamespace(group=("owner", "follower"), next_layer=1, state=state)
         context = SimpleNamespace(_npu_sparse_offload_plans={"owner": plan}, capturing=True)
         stream = MagicMock()
         with (
-            patch.object(manager_module, "get_forward_context", return_value=context),
-            patch.object(manager_module.torch_npu.npu, "current_stream", return_value=stream),
+            patch.object(plan_module, "get_forward_context", return_value=context),
+            patch.object(plan_module.torch_npu.npu, "current_stream", return_value=stream),
         ):
             manager.finish_npu_fused_layer("follower", plan)
         stream.record_event.assert_not_called()
-        self.assertIsNone(state.pending_maintain)
+        self.assertIsNone(state.payload_ready)
         self.assertNotIn("owner", context._npu_sparse_offload_plans)
 
     def test_npu_current_store_defers_host_writeback_to_sfa(self):
@@ -110,7 +123,6 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                         context = SimpleNamespace()
                         k, v = object(), object()
                         with (
-                            patch.object(manager_module, "get_forward_context", return_value=context),
                             patch("vllm_ascend.ops.triton.sparse_offload_plan.store_current") as store,
                         ):
                             manager.store_npu_current_kv("layer.0", k, v, metadata)
@@ -380,9 +392,8 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                     ),
                     patch.object(
                         manager_module,
-                        "offload",
-                        offload_backend,
-                        create=True,
+                        "_memfabric_offload",
+                        return_value=offload_backend,
                     ),
                     patch.object(
                         manager_module.torch,
@@ -444,7 +455,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                 "get_sparse_kv_offload_cpu_pool_size_bytes",
                 return_value=(1 << 30) + 1,
             ),
-            patch.object(manager_module, "offload", offload_backend, create=True),
+            patch.object(manager_module, "_memfabric_offload", return_value=offload_backend),
             patch.object(manager_module.torch, "zeros", return_value=MagicMock()),
             patch.object(manager_module.torch, "empty", return_value=MagicMock()),
             patch.object(manager_module, "_sparse_kv_ops", return_value=MagicMock()),

@@ -1,4 +1,3 @@
-import contextlib
 import typing
 from dataclasses import dataclass
 from zlib import adler32
@@ -6,22 +5,13 @@ from zlib import adler32
 import numpy as np
 import torch
 import torch_npu
-
-with contextlib.suppress(Exception):
-    # we should remove this after memfabric.offload is merged to master and available in ci machine.
-    # Importing the package provisions an AICPU kernel on the fly, which raises its own
-    # ProvisioningError rather than ImportError when the CANN build toolchain is incomplete.
-    # Sparse KV offload is opt-in, so nothing here may abort worker startup.
-    from memfabric_hybrid import offload  # type: ignore
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
@@ -34,7 +24,29 @@ from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type, is_mtp_layer
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DSA_FREE_HEAD_SEGMENT_STRIDE,
+    DsaPlanBackend,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DSA_INDEX_CAPACITY as DSA_INDEX_CAPACITY,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DSA_RESIDENT_SLOTS as DSA_RESIDENT_SLOTS,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DSA_TOPK as DSA_TOPK,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DsaPlan as _NpuFusedPlan,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    _npu_cache_geometry as _npu_cache_geometry,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    _npu_layer_groups as _npu_layer_groups,
+)
+from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
 
 # Main BF16 or packed C8 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -73,78 +85,9 @@ FSA_SELECTION_MEMBERSHIP_REQUIRER_COLUMNS = (
 )
 
 
-DSA_INDEX_CAPACITY = 131072
-DSA_RESIDENT_SLOTS = 8192
-DSA_TOPK = 2048
-DSA_FREE_HEAD_SEGMENT_STRIDE = 16
-DSA_METADATA_ONLY_MODE = 3
 FSA_MEMBERSHIP_READY_MARKER = 0x5A4D
 FSA_DIRECT_SELECTION_MARKER = 0x5A44
 FSA_EXTERNAL_PLAN_OFFSET = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - DSA_TOPK
-
-
-def _npu_cache_geometry(
-    vllm_config: VllmConfig, block_size: int, lookup_backend: str = "turbo_lookup"
-) -> tuple[int, int, int]:
-    speculative = vllm_config.speculative_config
-    width = 1 if speculative is None else speculative.num_speculative_tokens + 1
-    if lookup_backend == "fused_lookup_update":
-        # The 10K kernel shares one 2K free list across all queries of a
-        # request. Its two alternating tail blocks surround a fallback block.
-        slots = DSA_RESIDENT_SLOTS + DSA_TOPK
-        tail_base = (cdiv(DSA_RESIDENT_SLOTS, block_size) + cdiv(DSA_TOPK, block_size)) * block_size
-        return width, slots, tail_base + 3 * block_size
-    slots = DSA_RESIDENT_SLOTS + width * DSA_TOPK
-    # Current speculative KV is not admitted to the persistent token index.
-    # Reserve one tail slot per query and one independent sink per padding row.
-    stride = cdiv(slots + 2 * width, block_size) * block_size
-    return width, slots, stride
-
-
-def _npu_layer_groups(layer_names: list[str], model_config) -> dict[str, tuple[str, ...]]:
-    config = model_config.hf_text_config
-    frequency = getattr(config, "index_topk_freq", 1)
-    offset = getattr(config, "index_skip_topk_offset", 2)
-    pattern = getattr(config, "index_topk_pattern", None)
-    groups: list[list[str]] = []
-    for name in sorted(layer_names, key=lambda name: (is_mtp_layer(config, name), extract_layer_index(name))):
-        layer = extract_layer_index(name)
-        draft = is_mtp_layer(config, name)
-        shared = max(layer - offset + 1, 0) % frequency != 0
-        if pattern is not None:
-            shared = layer < len(pattern) and pattern[layer] == "S"
-        if draft or not shared or not groups:
-            groups.append([])
-        groups[-1].append(name)
-    return {name: tuple(group) for group in groups for name in group}
-
-
-@dataclass
-class _NpuLookupState:
-    index: torch.Tensor
-    reverse: torch.Tensor
-    free_slots: torch.Tensor
-    free_head: torch.Tensor
-    pending_maintain: object | None = None
-
-
-@dataclass
-class _NpuFusedPlan:
-    topk: torch.Tensor
-    membership: torch.Tensor
-    block_table: torch.Tensor
-    block_status: torch.Tensor
-    current_slots: torch.Tensor
-    pools: torch.Tensor
-    modes: torch.Tensor | None
-    resident_slots: torch.Tensor | None
-    state: _NpuLookupState
-    group: tuple[str, ...]
-    next_layer: int = 0
-    maintain_done: object | None = None
-    resident_layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    common_inputs: tuple[torch.Tensor, ...] | None = None
-    query_count: torch.Tensor | None = None
 
 
 _SUBSCRIBED_COMPUTE_STREAMS: set[object] = set()
@@ -291,6 +234,16 @@ _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER = 3 * _CPU_CACHE_ALIGNMENT
 _VLLM_NULL_BLOCK_COUNT = 1
 
 
+def _memfabric_offload():
+    # MemFabric may provision AICPU kernels when imported. Load only for an
+    # enabled local offload path and preserve its original failure as the cause.
+    try:
+        from memfabric_hybrid import offload
+    except Exception as exc:
+        raise RuntimeError("Sparse KV offload requires a working memfabric_hybrid.offload installation") from exc
+    return offload
+
+
 def empty_aligned_int8_cpu_tensors(
     sizes: list[int],
     alignment: int = _CPU_CACHE_ALIGNMENT,
@@ -308,7 +261,7 @@ def empty_aligned_int8_cpu_tensors(
     """
     chunk_nums = [cdiv(size, alignment) for size in sizes]
     total_chunk_num = 1 + sum(chunk_nums)
-    raw_tensor = offload.empty([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
+    raw_tensor = _memfabric_offload().empty([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
     base_addr = raw_tensor.data_ptr()
     if base_addr % alignment:
         base_addr = (base_addr // alignment + 1) * alignment
@@ -619,7 +572,6 @@ class SparseKVOffloadManager:
         self.topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
-        self.npu_request_pools: dict[str, int] = {}
         self.npu_width, self.npu_slot_count, self.npu_cache_stride = _npu_cache_geometry(
             vllm_config, self.block_size, self.lookup_backend
         )
@@ -659,20 +611,7 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if not enable_custom_op():
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
-            names = (
-                ("dsa_sparse_turbo_fused_lookup_update_batch", "npu_fused_sparse_attention_overlap")
-                if self.lookup_backend == "fused_lookup_update"
-                else (
-                    "dsa_lookup",
-                    "dsa_lookup_plan",
-                    "dsa_lookup_prepare_plan",
-                    "dsa_maintain",
-                    "npu_fused_sparse_attention_overlap",
-                )
-            )
-            for name in names:
-                if not hasattr(torch.ops._C_ascend, name):
-                    raise RuntimeError(f"NPU sparse offload requires custom operator {name}")
+            DsaPlanBackend.validate_operators(self.lookup_backend)
         else:
             _sparse_kv_ops()
 
@@ -694,14 +633,15 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config.dram_size_per_dp_GB,
             kv_cache_config.num_blocks,
         )
-        config = offload.OffloadConfig()
+        self.offload = _memfabric_offload()
+        config = self.offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
         config.reserve_size = actual_pool_size_bytes
         config.alloc_size = actual_pool_size_bytes if self.tp_rank == 0 else 0
         config.world_size = self.tp_size
         config.rank_id = self.tp_rank
-        config.scene = offload.Scene.SHARED
-        assert offload.initialize(config) == 0, "Sparse KV offload offload.initialize failed."
+        config.scene = self.offload.Scene.SHARED
+        assert self.offload.initialize(config) == 0, "Sparse KV offload offload.initialize failed."
         self.tp_group.barrier()
 
     def _warmup_external_lru_planner_threads(self) -> int:
@@ -833,7 +773,7 @@ class SparseKVOffloadManager:
         owner_ptr = torch.zeros(1, dtype=torch.int64, device="npu")
         membership_map = None
         if self.tp_rank == 0:
-            membership_map = offload.empty(
+            membership_map = self.offload.empty(
                 [row_capacity * FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT],
                 dtype=torch.int16,
                 pin_memory=True,
@@ -1235,133 +1175,28 @@ class SparseKVOffloadManager:
         self.lru_physical_row_workspace_ptr = self.lru_physical_row_workspace.data_ptr()
 
     def _initialize_npu_lookup_states(self, device: torch.device) -> None:
-        self.npu_prolog_slot_buffers: dict[int | None, torch.Tensor] = {}
-        self.npu_qsfa_cache_lengths = torch.full(
-            (self.max_num_topk_rows,), self.npu_cache_stride, dtype=torch.int32, device=device
+        self.plan_backend = DsaPlanBackend(
+            model_config=self.vllm_config.model_config,
+            lookup_backend=self.lookup_backend,
+            block_size=self.block_size,
+            geometry=(self.npu_width, self.npu_slot_count, self.npu_cache_stride),
+            pool_capacity=self.npu_pool_capacity,
+            max_num_topk_rows=self.max_num_topk_rows,
+            layer_names=self.offload_layer_names,
+            topk_buffers_k=self.topk_buffers_k,
+            topk_buffers_v=self.topk_buffers_v,
+            tp_rank=self.tp_rank,
+            async_maintain=self.sparse_kv_offload_config.async_maintain,
+            device=device,
         )
-        self.npu_fused_block_status = torch.zeros(
-            (self.max_num_topk_rows, 1, DSA_TOPK + 16), dtype=torch.int32, device=device
-        )
-        self.npu_maintain_stream = torch_npu.npu.Stream() if self.sparse_kv_offload_config.async_maintain else None
-        self.npu_layer_groups = _npu_layer_groups(self.offload_layer_names, self.vllm_config.model_config)
-        self.npu_states: dict[str, _NpuLookupState] = {}
-        self.npu_capture_needs_reset = False
-        fused = self.lookup_backend == "fused_lookup_update"
-        self.npu_three_state_free = fused
-        if fused:
-            self.npu_initial_free_slots = torch.arange(
-                DSA_RESIDENT_SLOTS, self.npu_slot_count, dtype=torch.int32, device=device
-            )
-        else:
-            # Maintain enforces independent physical half budgets. Each
-            # query's two 1024-entry lists start in their corresponding half.
-            half_topk = DSA_TOPK // 2
-            self.npu_initial_free_slots = (
-                torch.arange(self.npu_width, dtype=torch.int32, device=device)[:, None, None] * half_topk
-                + torch.arange(2, dtype=torch.int32, device=device)[None, :, None] * (self.npu_slot_count // 2)
-                + torch.arange(half_topk, dtype=torch.int32, device=device)[None, None, :]
-                + DSA_RESIDENT_SLOTS // 2
-            ).flatten()
-        for group in set(self.npu_layer_groups.values()):
-            reverse = torch.full((self.npu_pool_capacity, self.npu_slot_count), -1, dtype=torch.int32, device=device)
-            if self.npu_three_state_free:
-                reverse[:, DSA_RESIDENT_SLOTS:].fill_(-2)
-            heads = torch.zeros(
-                (
-                    self.npu_pool_capacity,
-                    DSA_FREE_HEAD_SEGMENT_STRIDE if fused else self.npu_width * 2 * DSA_FREE_HEAD_SEGMENT_STRIDE,
-                ),
-                dtype=torch.int32,
-                device=device,
-            )
-            if self.npu_three_state_free:
-                heads[:, 3] = self.npu_initial_free_slots.numel()
-            self.npu_states[group[0]] = _NpuLookupState(
-                torch.full((self.npu_pool_capacity, DSA_INDEX_CAPACITY), -1, dtype=torch.int32, device=device),
-                reverse,
-                self.npu_initial_free_slots.expand(self.npu_pool_capacity, -1).clone(),
-                heads,
-            )
-        pages = self.npu_cache_stride // self.block_size
-        table_rows = max(self.npu_pool_capacity, self.max_num_topk_rows)
-        self.npu_block_table = torch.zeros((table_rows, pages), dtype=torch.int32, device=device)
-        self.npu_block_table[: self.npu_pool_capacity].copy_(
-            torch.arange(self.npu_pool_capacity * pages, dtype=torch.int32, device=device).view(-1, pages)
-        )
-        for cache in (*self.topk_buffers_k, *self.topk_buffers_v):
-            if cache.shape[:2] != (self.npu_pool_capacity, self.npu_cache_stride):
-                raise ValueError("NPU sparse offload cache does not match the physical pool layout")
 
     def _validate_npu_maintain_capability(self, device: torch.device) -> None:
         # Older kernels silently ignore mode 3. Probe once at initialization,
         # where a host synchronization is safe, rather than corrupting replay.
-        index = torch.full((1, DSA_INDEX_CAPACITY), -1, dtype=torch.int32, device=device)
-        reverse = torch.full((1, self.npu_slot_count), -1, dtype=torch.int32, device=device)
-        free = self.npu_initial_free_slots.unsqueeze(0).clone()
-        heads = torch.zeros((1, self.npu_width * 2 * DSA_FREE_HEAD_SEGMENT_STRIDE), dtype=torch.int32, device=device)
-        pools = torch.zeros(self.npu_width, dtype=torch.int32, device=device)
-        slots = torch.full((self.npu_width, DSA_TOPK), -1, dtype=torch.int32, device=device)
-        modes = torch.zeros(self.npu_width, dtype=torch.int32, device=device)
-        reverse[0, 0] = 0
-        slots[0, 0] = 0
-        modes[0] = DSA_METADATA_ONLY_MODE
-        torch.ops._C_ascend.dsa_maintain(
-            index, reverse, free, heads, pools, slots, modes, self.npu_width, 0, self.npu_width - 1
-        )
-        if int(index[0, 0].item()) != 0:
-            raise RuntimeError("NPU fused offload requires DsaMaintain metadata-only row mode 3; rebuild custom ops")
+        return self.plan_backend._validate_npu_maintain_capability(device)
 
     def assign_npu_request_pools(self, request_ids: list[str]) -> list[int]:
-        """Assign stable device rows outside graph replay; reset before reuse.
-
-        Unscheduled requests may retain a row until capacity is needed. A
-        resumed evicted request starts cold, using the existing Host KV pool.
-        State resets join any outstanding eager Maintain before row reuse.
-        """
-        if len(set(request_ids)) != len(request_ids) or len(request_ids) > self.npu_pool_capacity:
-            raise ValueError("NPU sparse offload requires unique request IDs within pool capacity")
-        if self.npu_capture_needs_reset:
-            # Capture dummy rows mutate the persistent 10K metadata without
-            # going through request assignment. Clear them before the first
-            # real request can reuse those pool rows.
-            for state in self.npu_states.values():
-                if state.pending_maintain is not None:
-                    torch_npu.npu.current_stream().wait_event(state.pending_maintain)
-                    state.pending_maintain = None
-                state.index.fill_(-1)
-                state.reverse.fill_(-1)
-                if self.npu_three_state_free:
-                    state.reverse[:, DSA_RESIDENT_SLOTS:].fill_(-2)
-                state.free_slots.copy_(self.npu_initial_free_slots.expand_as(state.free_slots))
-                state.free_head.zero_()
-                if self.npu_three_state_free:
-                    state.free_head[:, 3] = self.npu_initial_free_slots.numel()
-            torch_npu.npu.current_stream().synchronize()
-            self.npu_request_pools.clear()
-            self.npu_capture_needs_reset = False
-        required = set(request_ids)
-        for request_id in request_ids:
-            if request_id in self.npu_request_pools:
-                continue
-            used = set(self.npu_request_pools.values())
-            available = next((row for row in range(self.npu_pool_capacity) if row not in used), None)
-            if available is None:
-                victim = next(key for key in self.npu_request_pools if key not in required)
-                available = self.npu_request_pools.pop(victim)
-            for state in self.npu_states.values():
-                if state.pending_maintain is not None:
-                    torch_npu.npu.current_stream().wait_event(state.pending_maintain)
-                    state.pending_maintain = None
-                state.index[available].fill_(-1)
-                state.reverse[available].fill_(-1)
-                if self.npu_three_state_free:
-                    state.reverse[available, DSA_RESIDENT_SLOTS:].fill_(-2)
-                state.free_slots[available].copy_(self.npu_initial_free_slots)
-                state.free_head[available].zero_()
-                if self.npu_three_state_free:
-                    state.free_head[available, 3] = self.npu_initial_free_slots.numel()
-            self.npu_request_pools[request_id] = available
-        return [self.npu_request_pools[key] + 1 for key in request_ids]
+        return self.plan_backend.assign_npu_request_pools(request_ids)
 
     def prepare_npu_fused_plan(
         self,
@@ -1372,107 +1207,9 @@ class SparseKVOffloadManager:
         sequence_lengths: torch.Tensor,
         block_table: torch.Tensor,
     ) -> _NpuFusedPlan:
-        group = self.npu_layer_groups[layer_name]
-        context = get_forward_context()
-        plans = getattr(context, "_npu_sparse_offload_plans", None)
-        if plans is None:
-            plans = {}
-            context._npu_sparse_offload_plans = plans
-        if layer_name != group[0]:
-            plan = plans.get(group[0])
-            if plan is None or plan.next_layer >= len(plan.group) or plan.group[plan.next_layer] != layer_name:
-                raise RuntimeError(f"NPU IndexShare follower {layer_name} has no matching owner plan")
-            if plan.topk.shape != topk_token_positions.shape:
-                raise RuntimeError("NPU IndexShare query shape changed inside a group")
-            return plan
-
-        if group[0] in plans:
-            raise RuntimeError("NPU IndexShare owner reentered before all followers completed")
-        tokens, topk = topk_token_positions.shape
-        if topk != DSA_TOPK or tokens > self.max_num_topk_rows:
-            raise ValueError("NPU sparse offload expects bounded decode rows with TopK=2048")
-        requests = cum_query_lens.numel()
-        if requests <= 0 or requests > self.npu_pool_capacity:
-            raise ValueError("NPU decode request count exceeds pool capacity")
-        rows = requests * self.npu_width
-        state = self.npu_states[group[0]]
-        # Input preparation also mutates lookup state; join before preparing it.
-        if state.pending_maintain is not None:
-            torch_npu.npu.current_stream().wait_event(state.pending_maintain)
-            state.pending_maintain = None
-        result = torch.ops._C_ascend.dsa_lookup_prepare_plan(
-            state.index,
-            state.reverse,
-            state.free_slots,
-            state.free_head,
-            topk_token_positions,
-            request_ids,
-            sequence_lengths,
-            cum_query_lens,
-            block_table,
-            self.npu_width - 1,
-            self.npu_cache_stride,
-            is_mtp_layer(self.vllm_config.model_config.hf_text_config, layer_name),
-            self.tp_rank == 0,
+        return self.plan_backend.prepare_npu_fused_plan(
+            layer_name, topk_token_positions, cum_query_lens, request_ids, sequence_lengths, block_table
         )
-        resident_slots, _, _, membership, indices, table, lengths, block_status, packed = result
-        offset = rows * DSA_TOPK
-        expanded_pools = packed[offset : offset + rows]
-        offset += rows * 5
-        maintain_modes = packed[offset : offset + rows]
-        offset += rows
-        query = packed[offset : offset + tokens * DSA_TOPK].view(tokens, DSA_TOPK)
-        offset += tokens * DSA_TOPK
-        current_slots = packed[offset : offset + tokens]
-        offset += tokens
-        thresholds = packed[offset : offset + tokens]
-        offset += tokens
-        pool_ids = packed[offset : offset + 2 * tokens].view(torch.int64)
-        offset += 2 * tokens
-        prefixes, visible, token_cumulative = packed[offset : offset + 3 * tokens].view(3, tokens).unbind(0)
-        offset += 3 * tokens
-        token_table = packed[offset:].view(tokens, block_table.shape[1])
-        common = (thresholds, pool_ids, prefixes, token_table, visible, token_cumulative)
-        membership = membership.unsqueeze(1)
-        block_status = block_status.unsqueeze(1)
-        resident_layout = None
-        if self.topk_buffers_k[0].dtype == torch.int8:
-            resident_layout = (indices.unsqueeze(1), table, lengths)
-        plan = _NpuFusedPlan(
-            query,
-            membership,
-            self.npu_block_table,
-            block_status,
-            current_slots,
-            expanded_pools[:rows],
-            maintain_modes,
-            resident_slots,
-            state,
-            group,
-        )
-        plan.resident_layout = resident_layout
-        plan.common_inputs = common
-        plans[group[0]] = plan
-        if self.npu_maintain_stream is not None:
-            # The fused kernels only consume the immutable plan and KV payload.
-            # Maintain updates metadata; reclaimed slots cannot be reused until
-            # both this event and all four fused readers have completed.
-            ready = torch_npu.npu.current_stream().record_event()
-            with torch_npu.npu.stream(self.npu_maintain_stream):
-                self.npu_maintain_stream.wait_event(ready)
-                self._maintain_npu_plan(plan)
-                plan.maintain_done = self.npu_maintain_stream.record_event()
-            for tensor in (
-                plan.pools,
-                plan.modes,
-                plan.resident_slots,
-                state.index,
-                state.reverse,
-                state.free_slots,
-                state.free_head,
-            ):
-                tensor.record_stream(self.npu_maintain_stream)
-        return plan
 
     def prepare_fused_lookup_update_plan(
         self,
@@ -1483,148 +1220,20 @@ class SparseKVOffloadManager:
         sequence_lengths: torch.Tensor,
         token_to_req: torch.Tensor,
         host_block_table: torch.Tensor,
-        common_inputs: tuple[torch.Tensor, ...] | None = None,
     ) -> _NpuFusedPlan:
-        """Build one 10K transaction and share its SFA route across the group."""
-        group = self.npu_layer_groups[layer_name]
-        context = get_forward_context()
-        if context.capturing and not self.npu_request_pools:
-            self.npu_capture_needs_reset = True
-        plans = getattr(context, "_npu_sparse_offload_plans", None)
-        if plans is None:
-            plans = {}
-            context._npu_sparse_offload_plans = plans
-        if layer_name != group[0]:
-            plan = plans.get(group[0])
-            if plan is None or plan.next_layer >= len(group) or group[plan.next_layer] != layer_name:
-                raise RuntimeError(f"NPU IndexShare follower {layer_name} has no matching owner plan")
-            if plan.topk.shape != topk.shape:
-                raise RuntimeError("NPU IndexShare query shape changed inside a group")
-            return plan
-        if group[0] in plans:
-            raise RuntimeError("NPU IndexShare owner reentered before its followers completed")
-        tokens, width = topk.shape
-        requests = cumulative.numel()
-        if width != DSA_TOPK or tokens < requests or tokens > self.max_num_topk_rows:
-            raise ValueError("Fused lookup requires bounded [query, 2048] input")
-        if requests <= 0 or requests > self.npu_pool_capacity:
-            raise ValueError("Fused lookup request count exceeds pool capacity")
-        state = self.npu_states[group[0]]
-        if state.pending_maintain is not None:
-            if get_forward_context().capturing:
-                # The previous eager step's record task is outside this graph.
-                # A captured wait on it has no matching record task in CANN.
-                state.pending_maintain.synchronize()
-            else:
-                torch_npu.npu.current_stream().wait_event(state.pending_maintain)
-            state.pending_maintain = None
-        mapped, misses, membership, attention_topk, query_table, query_info, query_host_table, query_count = (
-            torch.ops._C_ascend.dsa_sparse_turbo_fused_lookup_update_prepare_plan(
-                state.index,
-                state.reverse,
-                state.free_slots,
-                state.free_head,
-                request_ids,
-                cumulative,
-                topk,
-                sequence_lengths,
-                token_to_req,
-                host_block_table,
-                self.block_size,
-                int(is_mtp_layer(self.vllm_config.model_config.hf_text_config, layer_name)),
-                self.tp_rank == 0,
-            )
+        return self.plan_backend.prepare_fused_lookup_update_plan(
+            layer_name, topk, cumulative, request_ids, sequence_lengths, token_to_req, host_block_table
         )
-        current_slots = query_info[2]
-        row_pools = query_info[1]
-        status = self.npu_fused_block_status[:tokens]
-        plan = _NpuFusedPlan(
-            attention_topk,
-            membership,
-            self.npu_block_table,
-            status,
-            current_slots,
-            row_pools,
-            None,
-            None,
-            state,
-            group,
-        )
-        plan.common_inputs = (
-            query_info[0],
-            query_info[5],
-            query_info[3],
-            query_host_table,
-            query_info[4],
-            query_info[6],
-        )
-        plan.query_count = query_count
-        if self.topk_buffers_k[0].dtype == torch.int8:
-            plan.resident_layout = (mapped.unsqueeze(1), query_table, self.npu_qsfa_cache_lengths[:tokens])
-        plans[group[0]] = plan
-        return plan
 
     def prepare_npu_prolog_slot_buffer(self, common, tokens, draft_index):
         # Metadata builders run before replay: output addresses must survive
         # repeated builds, including transitions between capture batch sizes.
-        if (
-            not hasattr(self, "npu_prolog_slot_buffers")
-            or common.token_to_req is None
-            or common.req_ids_tensor is None
-            or common.token_to_req.numel() == 0
-            or tokens <= 0
-            or tokens > self.max_num_topk_rows
-        ):
+        if not hasattr(self, "plan_backend"):
             return None
-        if draft_index not in self.npu_prolog_slot_buffers:
-            self.npu_prolog_slot_buffers[draft_index] = torch.empty(
-                self.max_num_topk_rows, dtype=torch.int64, device=self.topk_buffers_k[0].device
-            )
-        return (
-            self.npu_prolog_slot_buffers[draft_index][:tokens],
-            common.token_to_req,
-            common.req_ids_tensor[: common.num_reqs],
-            common.query_start_loc[1 : common.num_reqs + 1],
-            self.npu_width,
-            self.npu_slot_count,
-            self.npu_cache_stride,
-            self.npu_pool_capacity,
-            self.lookup_backend == "fused_lookup_update",
-            self.block_size,
-        )
+        return self.plan_backend.prepare_npu_prolog_slot_buffer(common, tokens, draft_index)
 
     def get_npu_prolog_slots(self, metadata, tokens):
-        prepared = getattr(metadata, "prolog_slot_mapping", None)
-        if prepared is not None and prepared.numel() == tokens:
-            return prepared
-        from vllm_ascend.ops.triton.sparse_offload_plan import prolog_slots
-
-        if metadata.token_to_req is None or metadata.req_ids_tensor is None:
-            raise ValueError("Offload Prolog requires request mapping")
-        context = get_forward_context()
-        cached = getattr(context, "_npu_prolog_slots", None)
-        if cached is None:
-            cached = {}
-            context._npu_prolog_slots = cached
-        key = (id(metadata), tokens)
-        if key not in cached:
-            cache = self.topk_buffers_k[0]
-            slots = prolog_slots(
-                metadata.token_to_req,
-                metadata.req_ids_tensor,
-                metadata.cum_query_lens,
-                tokens,
-                self.npu_width,
-                self.npu_slot_count,
-                cache.shape[1],
-                cache.shape[0],
-                positions=metadata.positions[:tokens] if self.lookup_backend == "fused_lookup_update" else None,
-                fused_layout=self.lookup_backend == "fused_lookup_update",
-                page_size=self.block_size,
-            )
-            # Retain metadata so its identity cannot be reused within this step.
-            cached[key] = (metadata, slots)
-        return cached[key][1]
+        return self.plan_backend.get_npu_prolog_slots(metadata, tokens)
 
     def store_npu_current_kv(self, layer_name, k, v, metadata, norm_rope=None) -> None:
         from vllm_ascend.ops.triton.sparse_offload_plan import store_current
@@ -1674,61 +1283,7 @@ class SparseKVOffloadManager:
                 )
 
     def finish_npu_fused_layer(self, layer_name: str, plan: _NpuFusedPlan) -> None:
-        if plan.group[plan.next_layer] != layer_name:
-            raise RuntimeError("NPU IndexShare layers must execute in group order")
-        plan.next_layer += 1
-        if plan.next_layer == len(plan.group):
-            if self.lookup_backend == "fused_lookup_update":
-                # The fused Lookup has already published the new index, while
-                # each group layer fills its own KV payload during SFA. The
-                # next Lookup must not consume that index before the last
-                # layer's payload writes have completed.
-                # Graph replay orders these writes and the next Lookup on its
-                # captured stream. Do not export a graph event to the next
-                # capture: its wait would lack a record task in that graph.
-                if not get_forward_context().capturing:
-                    plan.state.pending_maintain = torch_npu.npu.current_stream().record_event()
-                del get_forward_context()._npu_sparse_offload_plans[plan.group[0]]
-                return
-            # Immutable payload readers do not consume Maintain's metadata.
-            # Join before its next mutation, or at the graph capture boundary.
-            if plan.maintain_done is not None:
-                context = get_forward_context()
-                finalizers = getattr(context, "_graph_capture_finalizers", None)
-                if context.capturing and finalizers is not None:
-                    plan.state.pending_maintain = plan.maintain_done
-                    finalizers.callback(self._join_npu_maintain, plan.state, plan.maintain_done)
-                elif not context.capturing and is_mtp_layer(self.vllm_config.model_config.hf_text_config, layer_name):
-                    # Eager draft projection/MLP/logits do not consume lookup
-                    # metadata. Join at next state access or pool reset instead.
-                    plan.state.pending_maintain = plan.maintain_done
-                else:
-                    torch_npu.npu.current_stream().wait_event(plan.maintain_done)
-            else:
-                self._maintain_npu_plan(plan)
-            del get_forward_context()._npu_sparse_offload_plans[plan.group[0]]
-
-    @staticmethod
-    def _join_npu_maintain(state, event) -> None:
-        # A subsequent Lookup may already have consumed this dependency.
-        if state.pending_maintain is event:
-            torch_npu.npu.current_stream().wait_event(event)
-            state.pending_maintain = None
-
-    def _maintain_npu_plan(self, plan: _NpuFusedPlan) -> None:
-        state = plan.state
-        torch.ops._C_ascend.dsa_maintain(
-            state.index,
-            state.reverse,
-            state.free_slots,
-            state.free_head,
-            plan.pools,
-            plan.resident_slots,
-            plan.modes,
-            plan.pools.numel(),
-            0,
-            self.npu_width - 1,
-        )
+        return self.plan_backend.finish_npu_fused_layer(layer_name, plan)
 
     def offload_new_kv(
         self,
@@ -1868,7 +1423,7 @@ class SparseKVOffloadManager:
         self.d2h_lengths_npu[token_count : 2 * token_count].masked_fill_(~valid, 0)
         self.d2h_size_npu.fill_(2 * token_count)
 
-        result = offload.sparse_copy(
+        result = self.offload.sparse_copy(
             self.d2h_src_ptrs_npu,
             self.d2h_dst_ptrs_npu,
             self.d2h_lengths_npu,
@@ -1990,7 +1545,7 @@ class SparseKVOffloadManager:
             # Make sure that tp0 d2h is finished before other tp's h2d.
             # NOTE we can't use barrier since it can't be captured in graph.
             self.tp_group.broadcast(torch.empty([], dtype=torch.int8, device="npu"), src=0)
-        offload.sparse_copy(
+        self.offload.sparse_copy(
             self.gvas_buffer_npu,
             self.addr_buffer_npu,
             self.size_buffer_npu,

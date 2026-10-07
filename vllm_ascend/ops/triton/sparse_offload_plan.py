@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla, get_mla_rope_gather_inputs
+
 _PROLOG_SLOT_BLOCK_SIZE = 128
 
 
@@ -293,3 +295,134 @@ def store_current(
         page_size,
         enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _gather_cos_sin_with_prolog_slots(
+    positions,
+    cos_cache,
+    sin_cache,
+    cos,
+    sin,
+    slot_output,
+    mapping,
+    request_ids,
+    cumulative,
+    ROWS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PREPARE_SLOTS: tl.constexpr,
+    MAPPED_TOKENS: tl.constexpr,
+    REQUESTS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SLOTS: tl.constexpr,
+    STRIDE: tl.constexpr,
+    POOLS: tl.constexpr,
+    FUSED_LAYOUT: tl.constexpr,
+    PAGE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    raw_position = tl.load(positions + row)
+    position = raw_position
+    position = tl.where(position < 0, position + ROWS, position)
+    col = tl.arange(0, BLOCK)
+    cv = tl.load(cos_cache + position * DIM + col, col < DIM, other=0)
+    sv = tl.load(sin_cache + position * DIM + col, col < DIM, other=0)
+    tl.store(cos + row * DIM + col, cv, col < DIM)
+    tl.store(sin + row * DIM + col, sv, col < DIM)
+    if PREPARE_SLOTS:
+        mapped = row < MAPPED_TOKENS
+        req = tl.load(mapping + row, mapped, other=0).to(tl.int32)
+        mapped = mapped & (req >= 0) & (req < REQUESTS)
+        req = tl.minimum(tl.maximum(req, 0), REQUESTS - 1)
+        start = tl.load(cumulative + tl.maximum(req - 1, 0), mapped & (req > 0), other=0)
+        end = tl.load(cumulative + req, mapped, other=0)
+        pool = tl.load(request_ids + req, mapped, other=0).to(tl.int32) - 1
+        local = row - start
+        active = mapped & (pool >= 0) & (pool < POOLS) & (local >= 0) & (local < WIDTH) & (row < end)
+        if FUSED_LAYOUT:
+            tail_base = STRIDE - 3 * PAGE
+            active = active & (raw_position >= 0)
+            sink = row // WIDTH * STRIDE + tail_base + PAGE + row % PAGE
+            hot = tl.where(
+                active,
+                tl.maximum(pool, 0) * STRIDE
+                + tail_base
+                + ((raw_position // PAGE) % 2) * (2 * PAGE)
+                + raw_position % PAGE,
+                sink,
+            ).to(tl.int64)
+        else:
+            sink = row // WIDTH * STRIDE + SLOTS + WIDTH + row % WIDTH
+            hot = tl.where(active, tl.maximum(pool, 0) * STRIDE + SLOTS + local, sink).to(tl.int64)
+        tl.store(slot_output + row, hot)
+
+
+def gather_cos_sin_with_prolog_slots(positions, cos_cache, sin_cache, outputs=None, prolog_slot_args=None):
+    n = positions.numel()
+    if prolog_slot_args is not None:
+        slot_output, mapping, request_ids, cumulative, width, slots, stride, pools = prolog_slot_args[:8]
+        fused_layout, page = prolog_slot_args[8:]
+        if (
+            slot_output.shape != (n,)
+            or slot_output.dtype != torch.int64
+            or not slot_output.is_contiguous()
+            or slot_output.device != positions.device
+            or not 1 <= width <= 4
+            or n > pools * width
+            or stride < slots + 2 * width
+            or (fused_layout and page <= 0)
+            or any(
+                t.ndim != 1
+                or not t.is_contiguous()
+                or t.device != positions.device
+                or t.dtype not in (torch.int32, torch.int64)
+                for t in (mapping, request_ids, cumulative)
+            )
+        ):
+            raise ValueError("Invalid metadata or output for fused Prolog slot preparation")
+    if outputs is None:
+        outputs = tuple(
+            torch.empty((n, 1, 1, cos_cache.shape[-1]), device=cos_cache.device, dtype=cos_cache.dtype)
+            for _ in range(2)
+        )
+    slot_args = prolog_slot_args or (positions, positions, positions, positions, 1, 0, 0, 0, False, 0)
+    if n:
+        _gather_cos_sin_with_prolog_slots[(n,)](
+            positions,
+            cos_cache,
+            sin_cache,
+            *outputs,
+            *slot_args[:4],
+            cos_cache.shape[0],
+            cos_cache.shape[-1],
+            triton.next_power_of_2(cos_cache.shape[-1]),
+            prolog_slot_args is not None,
+            slot_args[1].numel(),
+            slot_args[2].numel(),
+            *slot_args[4:],
+        )
+    return outputs
+
+
+def get_cos_and_sin_with_prolog_slots(positions, use_cache, slot_args):
+    """Gather RoPE and prepare offload hot-cache slots in one device launch."""
+    gather_inputs = get_mla_rope_gather_inputs(positions, use_cache)
+    if gather_inputs is not None:
+        return gather_cos_sin_with_prolog_slots(positions, *gather_inputs, prolog_slot_args=slot_args)
+    output, mapping, request_ids, cumulative, width, slots, stride, pools, fused_layout, page_size = slot_args
+    prolog_slots(
+        mapping,
+        request_ids,
+        cumulative,
+        positions.numel(),
+        width,
+        slots,
+        stride,
+        pools,
+        output=output,
+        positions=positions,
+        fused_layout=fused_layout,
+        page_size=page_size,
+    )
+    return get_cos_and_sin_mla(positions, use_cache=use_cache)
