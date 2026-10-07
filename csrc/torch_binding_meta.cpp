@@ -501,53 +501,70 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, softmax_max, softmax_sum);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_offload_meta(
+at::Tensor sfa_offload_meta(
     const at::Tensor &query,
-    const at::Tensor &key,
-    const at::Tensor &value,
-    const at::Tensor &sparse_indices,
+    const at::Tensor &kv_cache,
+    const at::Tensor &host_kv_cache,
+    const at::Tensor &topk_indices,
+    const at::Tensor &membership,
+    const at::Tensor &block_table,
+    const at::Tensor &block_status,
+    const at::Tensor &host_block_table,
+    const at::Tensor &actual_seq_lengths_query,
+    const at::Tensor &actual_seq_lengths_kv,
+    const at::Tensor &stable_prefix_lens,
     double scale_value,
-    int64_t key_quant_mode,
-    int64_t value_quant_mode,
-    const c10::optional<at::Tensor> &key_dequant_scale,
-    const c10::optional<at::Tensor> &value_dequant_scale,
-    const c10::optional<at::Tensor> &block_table,
-    const c10::optional<at::Tensor> &actual_seq_lengths_query,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv,
-    int64_t sparse_block_size,
-    c10::string_view layout_query,
-    c10::string_view layout_kv,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t attention_mode,
-    int64_t quant_scale_repo_mode,
-    int64_t tile_size,
-    int64_t rope_head_dim,
-    bool return_softmax_lse,
-    const c10::optional<at::Tensor> &offload_query,
-    const c10::optional<at::Tensor> &offload_membership,
-    const c10::optional<at::Tensor> &host_block_table,
-    const c10::optional<at::Tensor> &stable_prefix_lens,
-    int64_t host_kv_address,
-    int64_t host_block_count,
+    const c10::optional<at::Tensor> &query_rope,
+    const c10::optional<at::Tensor> &kv_cache_rope,
+    const c10::optional<at::Tensor> &host_kv_cache_rope,
+    const c10::optional<at::Tensor> &resident_indices,
+    const c10::optional<at::Tensor> &resident_seq_lengths,
     int64_t membership_control_offset,
     int64_t output_tokens)
 {
+    TORCH_CHECK(membership_control_offset == 16384,
+                "sfa_offload requires the shared Lookup control offset 16384");
+    TORCH_CHECK(query.dim() == 3 && kv_cache.dim() == 3 && host_kv_cache.dim() == 3,
+                "sfa_offload expects TND query and paged KV");
     TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= query.sym_size(0)),
                 "output_tokens must cover all TND query rows");
-    auto result = npu_kv_quant_sparse_flash_attention_meta(
-        query, key, value, sparse_indices, scale_value, key_quant_mode, value_quant_mode,
-        key_dequant_scale, value_dequant_scale, block_table, actual_seq_lengths_query,
-        actual_seq_lengths_kv, sparse_block_size, layout_query, layout_kv, sparse_mode,
-        pre_tokens, next_tokens, attention_mode, quant_scale_repo_mode, tile_size,
-        rope_head_dim, return_softmax_lse);
-    if (output_tokens != 0) {
-        std::get<0>(result) = at::empty_symint(
-            {c10::SymInt(output_tokens), query.sym_size(1), query.sym_size(2) - c10::SymInt(rope_head_dim)},
-            query.options());
+    const bool packed = kv_cache.scalar_type() == at::kChar;
+    TORCH_CHECK(packed || kv_cache.scalar_type() == at::kHalf || kv_cache.scalar_type() == at::kBFloat16,
+                "sfa_offload supports packed C8, FP16 and BF16 KV");
+    TORCH_CHECK((query.scalar_type() == at::kHalf || query.scalar_type() == at::kBFloat16) &&
+                host_kv_cache.scalar_type() == kv_cache.scalar_type(),
+                "sfa_offload requires FP16/BF16 query and matching Host KV dtype");
+    TORCH_CHECK(packed ? (!query_rope && resident_indices && resident_seq_lengths)
+                       : (query_rope && kv_cache_rope && host_kv_cache_rope),
+                "sfa_offload requires KV specialization metadata");
+    TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.sym_size(0) == query.sym_size(0) &&
+                kv_cache.sym_size(1) == host_kv_cache.sym_size(1) &&
+                kv_cache.sym_size(2) == host_kv_cache.sym_size(2),
+                "sfa_offload requires matching query rows and KV page layouts");
+    if (packed) {
+        TORCH_CHECK(query.sym_size(2) == 576 && query.sym_size(1) <= 64 && kv_cache.sym_size(2) == 656 &&
+                    topk_indices.sym_size(1) == 2048,
+                    "Unsupported packed C8 offload layout");
+    } else {
+        TORCH_CHECK(kv_cache_rope->dim() == 3 && host_kv_cache_rope->dim() == 3 &&
+                    kv_cache_rope->scalar_type() == kv_cache.scalar_type() &&
+                    host_kv_cache_rope->scalar_type() == kv_cache.scalar_type() &&
+                    kv_cache_rope->sym_size(0) == kv_cache.sym_size(0) &&
+                    kv_cache_rope->sym_size(1) == kv_cache.sym_size(1) &&
+                    host_kv_cache_rope->sym_size(0) == host_kv_cache.sym_size(0) &&
+                    host_kv_cache_rope->sym_size(1) == host_kv_cache.sym_size(1) &&
+                    kv_cache_rope->sym_size(2) == host_kv_cache_rope->sym_size(2) &&
+                    query.scalar_type() == kv_cache.scalar_type() &&
+                    query_rope->scalar_type() == query.scalar_type() &&
+                    query_rope->dim() == 3 && query_rope->sym_size(0) == query.sym_size(0) &&
+                    query_rope->sym_size(1) == query.sym_size(1) &&
+                    query.sym_size(2) == kv_cache.sym_size(2) &&
+                    query_rope->sym_size(2) == host_kv_cache_rope->sym_size(2),
+                    "C16 query and RoPE must match their KV layout and dtype");
     }
-    return result;
+    return at::empty_symint(
+        {output_tokens == 0 ? query.sym_size(0) : c10::SymInt(output_tokens), query.sym_size(1),
+         packed ? query.sym_size(2) - c10::SymInt(64) : kv_cache.sym_size(2)}, query.options());
 }
 
 at::Tensor npu_fused_sparse_attention_overlap_meta(
@@ -568,35 +585,14 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode,
-    const c10::optional<at::Tensor> &query_rope,
-    int64_t output_tokens)
+    int64_t sparse_mode)
 {
-    if (query_rope.has_value()) {
-        const auto &rope = query_rope.value();
-        TORCH_CHECK(query.dim() == 3 && rope.dim() == 3,
-                    "separate queries must have rank 3 (TND)");
-        TORCH_CHECK(query.sym_size(0) == rope.sym_size(0) && query.sym_size(1) == rope.sym_size(1),
-                    "query and query_rope must have matching token and head dimensions");
-        TORCH_CHECK(query.device() == rope.device() && query.scalar_type() == rope.scalar_type(),
-                    "query and query_rope must have the same device and dtype");
-        TORCH_CHECK(full_k_rope.dim() > 0 && rope.sym_size(2) == full_k_rope.sym_size(full_k_rope.dim() - 1),
-                    "query_rope width must match full_k_rope");
-        TORCH_CHECK(query.sym_size(2) == full_kv_cache.sym_size(full_kv_cache.dim() - 1),
-                    "query_nope width must match full_kv_cache");
-    }
     // The real op returns the nope-width output (query_nope.sizes), i.e. the
     // last dim is full_kv_cache's last dim, not query's. Keep the meta in sync
     // or graph capture allocates/strides the output at the wrong width.
     auto kv_cache_dim = full_kv_cache.sym_size(full_kv_cache.dim() - 1);
     auto out_sizes = c10::SymDimVector(query.sym_sizes().begin(), query.sym_sizes().end());
     out_sizes[query.dim() - 1] = kv_cache_dim;
-    TORCH_CHECK(output_tokens >= 0, "output_tokens must be nonnegative");
-    if (output_tokens != 0) {
-        TORCH_CHECK(layout_query == "TND" && query.dim() == 3 && output_tokens >= query.sym_size(0),
-                    "output_tokens must cover all TND query rows");
-        out_sizes[0] = output_tokens;
-    }
     return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
 }
 
@@ -2546,9 +2542,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_msa_index_score", &vllm_ascend::meta::npu_msa_index_score_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_meta);
-    ops.impl("npu_kv_quant_sparse_flash_attention_offload", &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_offload_meta);
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
+    ops.impl("sfa_offload", &vllm_ascend::meta::sfa_offload_meta);
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
     // Moe_gating_top_k

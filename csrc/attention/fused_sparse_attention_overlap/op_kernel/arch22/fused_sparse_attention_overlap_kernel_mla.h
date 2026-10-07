@@ -452,26 +452,6 @@ __aicore__ inline void FusedSparseAttentionOverlapMla<FusedSparseAttentionOverla
     attentionOutGm.SetGlobalBuffer((__gm__ OUT_T *)attentionOut);
 
     if ASCEND_IS_AIV {
-        if constexpr (LAYOUT_T == FusedSparseAttentionOverlapLayout::TND) {
-            // Padding is disjoint from attention's valid rows. Initialize it
-            // before allocating service buffers, including on otherwise idle cores.
-            uint64_t outputTokens = tilingData->baseParams.outputTokens;
-            if (outputTokens > constInfo.qSeqSize) {
-                uint64_t rows = outputTokens - constInfo.qSeqSize;
-                uint64_t vectorCores = 2 * GetBlockNum();
-                uint64_t rowsPerCore = (rows + vectorCores - 1) / vectorCores;
-                uint64_t start = tmpBlockIdx * rowsPerCore;
-                if (start < rows) {
-                    uint64_t count = rows - start < rowsPerCore ? rows - start : rowsPerCore;
-                    uint64_t rowElements = constInfo.qHeadNum * headDim;
-                    matmul::InitOutput<OUT_T>(
-                        attentionOutGm[(constInfo.qSeqSize + start) * rowElements], count * rowElements, 0);
-                }
-            }
-        }
-    }
-
-    if ASCEND_IS_AIV {
         if (constInfo.needInit && LAYOUT_T != FusedSparseAttentionOverlapLayout::TND) {
             InitOutputSingleCore();
         }

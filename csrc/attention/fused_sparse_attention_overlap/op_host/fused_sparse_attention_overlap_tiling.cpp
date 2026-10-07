@@ -16,7 +16,6 @@
 #include <map>
 #include <vector>
 #include <algorithm>
-#include <limits>
 #include <sstream>
 #include <graph/utils/type_utils.h>
 #include "err/ops_err.h"
@@ -273,8 +272,6 @@ void FusedSparseAttentionOverlapMlaTiling::SplitBalanced()
 
 void FusedSparseAttentionOverlapMlaTiling::FillTilingBaseParamsMla()
 {
-    tilingData_.baseParams.set_outputTokens(sfaInfo_->opParamInfo.outputTokens == nullptr ? 0 :
-        static_cast<uint32_t>(*sfaInfo_->opParamInfo.outputTokens));
     tilingData_.baseParams.set_batchSize(sfaInfo_->bSize);
     tilingData_.baseParams.set_seqSize(sfaInfo_->s2Size);
     tilingData_.baseParams.set_qSeqSize(sfaInfo_->s1Size);
@@ -814,16 +811,6 @@ ge::graphStatus FusedSparseAttentionOverlapTilingCheck::CheckAttenOutShape()
     shapeParams.S = s1Size_;
     shapeParams.D = vHeadDim_;
     shapeParams.T = qTSize_;
-    const int64_t outputTokens = opParamInfo_.outputTokens == nullptr ? 0 : *opParamInfo_.outputTokens;
-    OP_CHECK_IF(outputTokens < 0 || outputTokens > std::numeric_limits<uint32_t>::max(),
-        OP_LOGE(opName_, "output_tokens is out of range"), return ge::GRAPH_FAILED);
-    if (outputTokens != 0) {
-        OP_CHECK_IF(qLayout_ != FusedSparseAttentionOverlapLayout::TND ||
-                    npuArch_ != NpuArch::DAV_2201 || outputTokens < qTSize_,
-            OP_LOGE(opName_, "output_tokens requires A2/A3 TND and must cover query rows"),
-            return ge::GRAPH_FAILED);
-        shapeParams.T = outputTokens;
-    }
     if (CompareShape(shapeParams, attenOutShapeCmp_, outLayout_, ATTEN_OUT_NAME) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
@@ -1385,7 +1372,6 @@ ge::graphStatus FusedSparseAttentionOverlapInfoParser::GetAttrParaInfo()
     opParamInfo_.sparseBlockSize = attrs->GetAttrPointer<int64_t>(SPARSE_BLOCK_SIZE_ATTR_INDEX);
     opParamInfo_.scaleValue = attrs->GetAttrPointer<float>(SCALE_VALUE_ATTR_INDEX);
     opParamInfo_.sparseMode = attrs->GetAttrPointer<int64_t>(SPARSE_MODE_ATTR_INDEX);
-    opParamInfo_.outputTokens = attrs->GetAttrPointer<int64_t>(OUTPUT_TOKENS_ATTR_INDEX);
     return ge::GRAPH_SUCCESS;
 }
 

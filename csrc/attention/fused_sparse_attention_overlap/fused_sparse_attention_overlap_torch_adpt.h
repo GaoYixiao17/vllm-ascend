@@ -103,8 +103,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
     int64_t selection_topk_block_size,
     const std::string &layout_query_str,
     const std::string &layout_kv_str,
-    int64_t sparse_mode,
-    int64_t output_tokens)
+    int64_t sparse_mode)
 {
     TORCH_CHECK(selection_topk_block_size == 1,
                 "fused sparse attention overlap standalone side-effect path requires selection_topk_block_size=1, "
@@ -125,14 +124,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
     at::Tensor value = key;
     at::Tensor actual_seq_query = BuildActualSeqQueryForSfa(full_q_actual_seq, bsz_seq, selection_topk_indices);
     at::Tensor actual_seq_kv = full_kv_actual_seq.contiguous();
-    TORCH_CHECK(output_tokens >= 0, "output_tokens must be nonnegative");
-    auto output_sizes = query_nope.sizes().vec();
-    if (output_tokens != 0) {
-        TORCH_CHECK(layout_query_str == "TND" && query_nope.dim() == 3 && output_tokens >= bsz_seq,
-                    "output_tokens must cover all TND query rows");
-        output_sizes[0] = output_tokens;
-    }
-    at::Tensor sfa_output = at::empty(output_sizes, query_nope.options());
+    at::Tensor sfa_output = at::empty(query_nope.sizes(), query_nope.options().dtype(query_nope.dtype()));
 
     c10::optional<at::Tensor> block_table_opt = full_kv_block_table;
     c10::optional<at::Tensor> actual_seq_query_opt = actual_seq_query;
@@ -165,7 +157,6 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
                  layout_query_ptr,
                  layout_kv_ptr,
                  sparse_mode,
-                 output_tokens,
                  sfa_output,
                  selection_kv_actual_seq);
 
@@ -190,8 +181,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffect(
     int64_t selection_topk_block_size,
     const std::string &layout_query_str,
     const std::string &layout_kv_str,
-    int64_t sparse_mode,
-    int64_t output_tokens)
+    int64_t sparse_mode)
 {
     CheckPositiveShape(query, "query");
     int64_t last_dim = query.dim() - 1;
@@ -225,8 +215,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffect(
         selection_topk_block_size,
         layout_query_str,
         layout_kv_str,
-        sparse_mode,
-        output_tokens);
+        sparse_mode);
 
     return sfa_output;
 }
@@ -249,30 +238,8 @@ inline at::Tensor npu_fused_sparse_attention_overlap(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode,
-    const c10::optional<at::Tensor> &query_rope,
-    int64_t output_tokens)
+    int64_t sparse_mode)
 {
-    if (query_rope.has_value()) {
-        const auto &rope = query_rope.value();
-        TORCH_CHECK(query.dim() == 3 && rope.dim() == 3,
-                    "separate queries must have rank 3 (TND)");
-        TORCH_CHECK(query.size(0) == rope.size(0) && query.size(1) == rope.size(1),
-                    "query and query_rope must have matching token and head dimensions");
-        TORCH_CHECK(query.device() == rope.device() && query.scalar_type() == rope.scalar_type(),
-                    "query and query_rope must have the same device and dtype");
-        TORCH_CHECK(full_k_rope.dim() > 0 &&
-                    rope.size(2) == full_k_rope.size(full_k_rope.dim() - 1),
-                    "query_rope width must match full_k_rope");
-        return RunFusedSparseAttentionOverlapSideEffectImpl(
-            query, rope, selection_k_rope, selection_kv_cache,
-            selection_kv_block_table, selection_kv_block_status,
-            selection_membership_map, selection_topk_indices,
-            full_k_rope, full_kv_cache, full_kv_block_table,
-            full_kv_actual_seq, full_q_actual_seq, scale_value,
-            sparse_block_size, selection_topk_block_size,
-            std::string(layout_query), std::string(layout_kv), sparse_mode, output_tokens);
-    }
     return RunFusedSparseAttentionOverlapSideEffect(
         query,
         selection_k_rope,
@@ -291,8 +258,7 @@ inline at::Tensor npu_fused_sparse_attention_overlap(
         selection_topk_block_size,
         std::string(layout_query),
         std::string(layout_kv),
-        sparse_mode,
-        output_tokens);
+        sparse_mode);
 }
 
 } // namespace vllm_ascend

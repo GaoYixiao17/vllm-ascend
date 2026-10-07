@@ -58,9 +58,7 @@ public:
                                 __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
                                 __gm__ uint8_t *attentionOut, __gm__ uint8_t *workspace,
                                 const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling,
-			                TPipe *tPipe);
-    __aicore__ inline void InitOffload(__gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
-        __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens);
+				                TPipe *tPipe);
     __aicore__ inline void Process();
 
 private:
@@ -174,16 +172,6 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
         workspace, tiling, tPipe); // gm设置
     this->InitCalcParamsEach();
     this->InitLocalBuffer();
-}
-
-template <typename CubeBlockType, typename VecBlockType>
-__aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockType>::InitOffload(
-    __gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
-    __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens)
-{
-    if ASCEND_IS_AIV {
-        vecBlock.InitOffload(offloadQuery, offloadMembership, hostBlockTable, stablePrefixLens);
-    }
 }
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -425,7 +413,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     constInfo.sparseBlockCount = sharedParams.sparseBlockCount;
     constInfo.sparseBlockSize = 1;
 
-    constInfo.sparseMode = sharedParams.cmpMaskMode;
+    constInfo.sparseMode = sharedParams.maskMode;
     constInfo.n2G = constInfo.n2Size * constInfo.gSize;
 
     constInfo.s1Dv = constInfo.s1Size * constInfo.dSizeV;
@@ -461,9 +449,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     }
 
     if ASCEND_IS_AIV {
-        constInfo.cmpBlockSize = sharedParams.cmpBlockSize;
+        constInfo.blockSize = sharedParams.blockSize;
         constInfo.softmaxScale = sharedParams.softmaxScale;
-        constInfo.cmpMaxBlockNumPerBatch = sharedParams.cmpMaxBlockNumPerBatch;
+        constInfo.maxBlockNumPerBatch = sharedParams.maxBlockNumPerBatch;
     }
 
     InitUniqueConstInfo();

@@ -49,6 +49,7 @@
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
+#include "attention/sfa_offload/sfa_offload_torch_adpt.h"
 #include "attention/lightning_indexer_quant/lightning_indexer_quant_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule/recurrent_gated_delta_rule_torch_adpt.h"
@@ -3326,32 +3327,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_kv_quant_sparse_flash_attention", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention);
 
-    ops.def(
-        "npu_kv_quant_sparse_flash_attention_offload(Tensor query, Tensor(a!) key, Tensor(a!) value,"
-        "                                    Tensor sparse_indices, float scale_value, *,"
-        "                                    int key_quant_mode=1, int value_quant_mode=1,"
-        "                                    Tensor? key_dequant_scale=None,"
-        "                                    Tensor? value_dequant_scale=None,"
-        "                                    Tensor? block_table=None,"
-        "                                    Tensor? actual_seq_lengths_query=None,"
-        "                                    Tensor? actual_seq_lengths_kv=None,"
-        "                                    int sparse_block_size=1,"
-        "                                    str layout_query='BSND', str layout_kv='BSND',"
-        "                                    int sparse_mode=3,"
-        "                                    int pre_tokens=9223372036854775807,"
-        "                                    int next_tokens=9223372036854775807,"
-        "                                    int attention_mode=2,"
-        "                                    int quant_scale_repo_mode=1,"
-        "                                    int tile_size=128,"
-        "                                    int rope_head_dim=64,"
-        "                                    bool return_softmax_lse=False,"
-        " Tensor? offload_query=None, Tensor? offload_membership=None,"
-        " Tensor? host_block_table=None, Tensor? stable_prefix_lens=None,"
-        " int host_kv_address=0, int host_block_count=0, int membership_control_offset=0, int output_tokens=0)"
-        " -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
-    );
-    ops.impl("npu_kv_quant_sparse_flash_attention_offload", torch::kPrivateUse1,
-             &vllm_ascend::npu_kv_quant_sparse_flash_attention_offload);
 
     ops.def(
         "dispatch_ffn_combine(Tensor x, Tensor[] weight1, Tensor[] weight2, Tensor expert_idx,"
@@ -3863,12 +3838,24 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor(b!) selection_kv_cache, Tensor(c!) selection_kv_block_table, "
         "Tensor(d!) selection_kv_block_status, Tensor(e!) selection_membership_map, "
         "Tensor selection_topk_indices, "
-        "Tensor(f!) full_k_rope, Tensor(g!) full_kv_cache, Tensor full_kv_block_table, "
+        "Tensor full_k_rope, Tensor full_kv_cache, Tensor full_kv_block_table, "
         "Tensor full_kv_actual_seq, Tensor full_q_actual_seq, "
         "float scale_value, int sparse_block_size, int selection_topk_block_size, *, "
-        "str layout_query='TND', str layout_kv='PA_BSND', int sparse_mode=3, Tensor? query_rope=None, int output_tokens=0) -> Tensor"
+        "str layout_query='TND', str layout_kv='PA_BSND', int sparse_mode=3) -> Tensor"
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);
+
+    ops.def(
+        "sfa_offload(Tensor query, Tensor(a!) kv_cache, Tensor(b!) host_kv_cache, "
+        "Tensor topk_indices, Tensor(c!) membership, Tensor(d!) block_table, "
+        "Tensor(e!) block_status, Tensor host_block_table, Tensor actual_seq_lengths_query, "
+        "Tensor actual_seq_lengths_kv, Tensor stable_prefix_lens, float scale_value, *, "
+        "Tensor? query_rope=None, Tensor(f!)? kv_cache_rope=None, "
+        "Tensor(g!)? host_kv_cache_rope=None, Tensor? resident_indices=None, "
+        "Tensor? resident_seq_lengths=None, int membership_control_offset=16384, "
+        "int output_tokens=0) -> Tensor"
+    );
+    ops.impl("sfa_offload", torch::kPrivateUse1, &vllm_ascend::sfa_offload);
 }
 #endif

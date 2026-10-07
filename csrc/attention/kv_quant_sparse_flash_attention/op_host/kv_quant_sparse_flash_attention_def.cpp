@@ -64,18 +64,6 @@ public:
             .DataType({ge::DT_INT32, ge::DT_INT32})
             .Format({ge::FORMAT_ND, ge::FORMAT_ND})
             .AutoContiguous();
-        this->Input("offload_query").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32})
-            .Format({ge::FORMAT_ND, ge::FORMAT_ND}).AutoContiguous();
-        this->Input("offload_membership").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT16, ge::DT_INT16})
-            .Format({ge::FORMAT_ND, ge::FORMAT_ND}).AutoContiguous();
-        this->Input("host_block_table").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32})
-            .Format({ge::FORMAT_ND, ge::FORMAT_ND}).AutoContiguous();
-        this->Input("stable_prefix_lens").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32})
-            .Format({ge::FORMAT_ND, ge::FORMAT_ND}).AutoContiguous();
         this->Output("attention_out")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT16, ge::DT_BF16})
@@ -102,10 +90,6 @@ public:
         this->Attr("tile_size").AttrType(OPTIONAL).Int(128);     // 128:默认值
         this->Attr("rope_head_dim").AttrType(OPTIONAL).Int(64);  // 64:默认值
         this->Attr("return_softmax_lse").AttrType(OPTIONAL).Bool(false);
-        this->Attr("host_kv_address").AttrType(OPTIONAL).Int(0);
-        this->Attr("host_block_count").AttrType(OPTIONAL).Int(0);
-        this->Attr("membership_control_offset").AttrType(OPTIONAL).Int(0);
-        this->Attr("output_tokens").AttrType(OPTIONAL).Int(0);
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)
@@ -162,14 +146,6 @@ public:
             .DataTypeList({ge::DT_INT32})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
-        aicore_config_95.Input("offload_query").ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        aicore_config_95.Input("offload_membership").ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT16}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        aicore_config_95.Input("host_block_table").ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        aicore_config_95.Input("stable_prefix_lens").ParamType(OPTIONAL)
-            .DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         aicore_config_95.Output("attention_out")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT16, ge::DT_FLOAT16})

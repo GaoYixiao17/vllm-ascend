@@ -34,10 +34,6 @@ constexpr uint32_t VALUE_DEQUANT_SCALE_INPUT_INDEX = 3;
 constexpr uint32_t BLOCK_TABLE_INPUT_INDEX = 6;
 constexpr uint32_t ACT_SEQ_LEN_Q_INPUT_INDEX = 7;
 constexpr uint32_t ACT_SEQ_LEN_KV_INPUT_INDEX = 8;
-constexpr uint32_t OFFLOAD_QUERY_INPUT_INDEX = 9;
-constexpr uint32_t OFFLOAD_MEMBERSHIP_INPUT_INDEX = 10;
-constexpr uint32_t HOST_BLOCK_TABLE_INPUT_INDEX = 11;
-constexpr uint32_t STABLE_PREFIX_INPUT_INDEX = 12;
 // Outputs Index
 constexpr uint32_t OUTPUT_INDEX = 0;
 constexpr uint32_t SOFTMAXMAX_INDEX = 1;
@@ -57,10 +53,6 @@ constexpr uint32_t QUANT_SCALE_REPO_MODE_ATTR_INDEX = 10;
 constexpr uint32_t TILE_SIZE_ATTR_INDEX = 11;
 constexpr uint32_t ROPE_HEAD_DIM_ATTR_INDEX = 12;
 constexpr uint32_t RETURN_SOFTMAX_LSE_ATTR_INDEX = 13;
-constexpr uint32_t HOST_KV_ADDRESS_ATTR_INDEX = 14;
-constexpr uint32_t HOST_BLOCK_COUNT_ATTR_INDEX = 15;
-constexpr uint32_t MEMBERSHIP_CONTROL_OFFSET_ATTR_INDEX = 16;
-constexpr uint32_t OUTPUT_TOKENS_ATTR_INDEX = 17;
 // Dim Num
 constexpr size_t DIM_NUM_TWO = 2;
 constexpr size_t DIM_NUM_THREE = 3;
@@ -156,7 +148,6 @@ struct QSFAParaInfo {
     const int64_t *preTokens = nullptr;
     const int64_t *nextTokens = nullptr;
     const bool *returnSoftmaxLse = nullptr;
-    const int64_t *outputTokens = nullptr;
 };
 
 struct InnerSplitParams {
@@ -183,12 +174,6 @@ TILING_DATA_FIELD_DEF(int64_t, dSizeVInput)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsNull)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsKVNull)
 TILING_DATA_FIELD_DEF(uint32_t, returnSoftmaxLse)
-TILING_DATA_FIELD_DEF(int64_t, hostKvAddress)
-TILING_DATA_FIELD_DEF(int64_t, hostBlockCount)
-TILING_DATA_FIELD_DEF(int64_t, membershipControlOffset)
-TILING_DATA_FIELD_DEF(int64_t, membershipRowStride)
-TILING_DATA_FIELD_DEF(int64_t, hostTableColumns)
-TILING_DATA_FIELD_DEF(uint32_t, outputTokens)
 END_TILING_DATA_DEF
 
 REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionBaseParamsMlaOp, KvQuantSparseFlashAttentionBaseParamsMla)

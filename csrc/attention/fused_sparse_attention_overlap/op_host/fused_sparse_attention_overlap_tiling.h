@@ -49,7 +49,6 @@ constexpr uint32_t SPARSE_BLOCK_SIZE_ATTR_INDEX = 1;
 constexpr uint32_t LAYOUT_QUERY_ATTR_INDEX = 2;
 constexpr uint32_t LAYOUT_KV_ATTR_INDEX = 3;
 constexpr uint32_t SPARSE_MODE_ATTR_INDEX = 4;
-constexpr uint32_t OUTPUT_TOKENS_ATTR_INDEX = 5;
 // Dim Num
 constexpr size_t DIM_NUM_TWO = 2;
 constexpr size_t DIM_NUM_THREE = 3;
@@ -127,7 +126,6 @@ struct FusedSparseAttentionOverlapParaInfo {
     const int64_t *sparseBlockSize = nullptr;
     const float *scaleValue = nullptr;
     const int64_t *sparseMode = nullptr;
-    const int64_t *outputTokens = nullptr;
 };
 
 // -----------Operator TilingData definitions---------------
@@ -154,7 +152,6 @@ TILING_DATA_FIELD_DEF(uint32_t, selectionStatusStride)
 TILING_DATA_FIELD_DEF(uint32_t, selectionMembershipStride)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsNull)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsKVNull)
-TILING_DATA_FIELD_DEF(uint32_t, outputTokens)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(FusedSparseAttentionOverlapBaseParamsMlaOp, FusedSparseAttentionOverlapBaseParamsMla)
 

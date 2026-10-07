@@ -71,7 +71,6 @@ public:
                                    uint32_t dealRowCount, uint32_t columnCount, uint32_t actualColumnCount);
     // ================================Vector0==========================================
     __aicore__ inline void MergeKv(const RunInfo &runInfo);
-    __aicore__ inline void CommitOffloadCurrentKv(const RunInfo &runInfo, LocalTensor<int16_t> control);
     __aicore__ inline int64_t GetKeyGmOffset(int64_t realS2Idx, const RunInfo &runInfo, int64_t s2IdLimit);
     __aicore__ inline int64_t GetKeyRopeGmOffset(int64_t realS2Idx, const RunInfo &runInfo, int64_t s2IdLimit);
     __aicore__ inline bool CanUsePairedKvCopy(
@@ -335,7 +334,6 @@ private:
     int64_t selectionDataRow_ = -1;
     int64_t selectionDirectRowStride_ = 0;
     bool selectionPairedCopyActive_ = false;
-    bool selectionNativePairOrder_ = false;
 
     // ================================Local Buffer Area====================================
     TBuf<> inputBuff1;            // 64K
@@ -1700,7 +1698,7 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsS
 
     DataCopyExtParams controlParams;
     controlParams.blockCount = 1;
-    controlParams.blockLen = 16 * sizeof(int16_t);
+    controlParams.blockLen = SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT * sizeof(int16_t);
     controlParams.srcStride = 0;
     controlParams.dstStride = 0;
     DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
@@ -1710,12 +1708,6 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsS
         controlParams, controlPadParams);
     SetFlag<AscendC::HardEvent::MTE2_S>(0);
     WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-    if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
-        controlLocal.GetValue(10) == 0x5A46 &&
-        controlLocal.GetValue(9) != 0) {
-        AscendC::Trap();
-        return false;
-    }
     return controlLocal.GetValue(0) == SELECTION_MEMBERSHIP_READY_MARKER;
 }
 
@@ -2603,9 +2595,7 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
                 int64_t keyOffset1 = GetKeyGmOffset(realS2Idx1, runInfo, s2IdLimit);
                 int64_t keySrcStride = 0;
                 int64_t keyRopeSrcStride = 0;
-                // External hit/mixed pairs use the same permutation as native all-miss pairs.
-                bool usedPairedCopy = (selectionNativePairOrder_ || !pairHasSelectionHit) &&
-                    keyOffset0 >= 0 && keyOffset1 >= 0 &&
+                bool usedPairedCopy = !pairHasSelectionHit && keyOffset0 >= 0 && keyOffset1 >= 0 &&
                     CanUsePairedKvCopy(
                         realS2Idx0, realS2Idx1, keyOffset0, keyOffset1, s2IdLimit,
                         runInfo, keySrcStride, keyRopeSrcStride);
@@ -3016,43 +3006,6 @@ MergeKvFromSelectionWithSparseUpdates(const RunInfo &runInfo)
         v0ValidSizeUb_, validSizeParams);
 }
 
-// Current KV is produced into HBM before SFA. TP0 commits it once per
-// query, including queries whose TopK contains no current token.
-template <typename FusedSparseAttentionOverlapTraits>
-__aicore__ inline void
-FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::CommitOffloadCurrentKv(
-    const RunInfo &runInfo, LocalTensor<int16_t> control)
-{
-    constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
-    if constexpr (!PAGE_ATTENTION) { return; }
-    if (GetSubBlockIdx() != 0 || runInfo.s2Idx != 0 || runInfo.gS1Idx % constInfo.gSize != 0 ||
-        control.GetValue(15) != CURRENT_KV_DESCRIPTOR_MARKER || control.GetValue(13) == 0) { return; }
-    const uint32_t token = static_cast<uint16_t>(control.GetValue(11)) |
-        (static_cast<uint32_t>(static_cast<uint16_t>(control.GetValue(12))) << 16U);
-    const int64_t slot = control.GetValue(14);
-    if (slot < 0 || slot >= selectionDirectRowStride_ ||
-        token / constInfo.kvCacheBlockSize >= constInfo.maxBlockNumPerBatch) { AscendC::Trap(); return; }
-    const int32_t page = blkTableGm_.GetValue(
-        runInfo.bIdx * constInfo.maxBlockNumPerBatch + token / constInfo.kvCacheBlockSize);
-    if (page < 0) { AscendC::Trap(); return; }
-    const int64_t source = selectionDataRow_ * selectionDirectRowStride_ + slot;
-    const int64_t target = (static_cast<int64_t>(page) * constInfo.kvCacheBlockSize +
-        token % constInfo.kvCacheBlockSize) * constInfo.kvHeadNum + runInfo.n2Idx;
-    DataCopyExtParams kvCopy{1, static_cast<uint32_t>(constInfo.headDim * sizeof(KV_T)), 0, 0, 0};
-    DataCopyExtParams ropeCopy{1, static_cast<uint32_t>(constInfo.headDimRope * sizeof(KV_T)), 0, 0, 0};
-    DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
-    SetFlag<HardEvent::MTE3_MTE2>(0);
-    WaitFlag<HardEvent::MTE3_MTE2>(0);
-    DataCopyPad(kvMergUb_, selectionKvCacheGm_[source * constInfo.headDim], kvCopy, pad);
-    DataCopyPad(ropeMergUb_, selectionKRopeGm_[source * constInfo.headDimRope], ropeCopy, pad);
-    SetFlag<HardEvent::MTE2_MTE3>(0);
-    WaitFlag<HardEvent::MTE2_MTE3>(0);
-    DataCopyPad(keyGm_[target * constInfo.headDim], kvMergUb_, kvCopy);
-    DataCopyPad(keyRopeGm_[target * constInfo.headDimRope], ropeMergUb_, ropeCopy);
-    SetFlag<HardEvent::MTE3_MTE2>(0);
-    WaitFlag<HardEvent::MTE3_MTE2>(0);
-}
-
 // b s1 k
 template <typename FusedSparseAttentionOverlapTraits>
 __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::MergeKv(const RunInfo &runInfo)
@@ -3063,7 +3016,6 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     selectionUpdatePlanCount_ = 0;
     selectionDirectRowStride_ = 0;
     selectionPairedCopyActive_ = false;
-    selectionNativePairOrder_ = false;
     bool useSelectionPlanSource = false;
     bool useExternalPlanSource = false;
     int64_t selectionRow = -1;
@@ -3084,7 +3036,6 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             planMarker == SELECTION_EXTERNAL_PLAN_READY_MARKER;
         useExternalPlanSource =
             planMarker == SELECTION_EXTERNAL_PLAN_READY_MARKER;
-        selectionNativePairOrder_ = useExternalPlanSource && constInfo.sparseBlockSize == 1;
         int64_t externalPhysicalRow =
             static_cast<int64_t>(controlLocal.GetValue(4));
         if (useExternalPlanSource && externalPhysicalRow >= 0) {
@@ -3094,7 +3045,6 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             if (controlLocal.GetValue(5) == SELECTION_DIRECT_LAYOUT_MARKER &&
                 externalDirectRowStride > 0) {
                 selectionDirectRowStride_ = externalDirectRowStride;
-                CommitOffloadCurrentKv(runInfo, controlLocal);
             }
             selectionPairedCopyActive_ =
                 controlLocal.GetValue(7) == SELECTION_PAIRED_COPY_MARKER &&
@@ -3150,12 +3100,12 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
         v0ValidSizeBuff.Get<int16_t>()[SELECTION_STATUS_UB_OFFSET * sizeof(int32_t) / sizeof(int16_t)];
     LocalTensor<uint32_t> packedSelectionPlanLocal =
         selectionPlanLocal.ReinterpretCast<uint32_t>();
-    int64_t logicalPlanStart =
-        static_cast<int64_t>(runInfo.s2Idx) *
-            static_cast<int64_t>(constInfo.s2BaseSize) +
-        s2GmStartOffset;
-    int64_t planCount = s2GmLimit - s2GmStartOffset;
     if (useSelectionPlanSource && s2GmStartOffset < s2GmLimit) {
+        int64_t logicalPlanStart =
+            static_cast<int64_t>(runInfo.s2Idx) *
+                static_cast<int64_t>(constInfo.s2BaseSize) +
+            s2GmStartOffset;
+        int64_t planCount = s2GmLimit - s2GmStartOffset;
         DataCopyExtParams planParams;
         planParams.blockCount = 1;
         planParams.blockLen = static_cast<uint32_t>(planCount * sizeof(int16_t));
@@ -3168,35 +3118,6 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             planParams, planPadParams);
         SetFlag<AscendC::HardEvent::MTE2_S>(1);
         WaitFlag<AscendC::HardEvent::MTE2_S>(1);
-    }
-
-    // Preload the current external-plan half's TopK indices into UB to
-    // avoid scalar GM reads in the per-pair MergeKv path.
-    constexpr int64_t TOPK_PREFETCH_UB_OFFSET = 768;
-    constexpr int64_t TOPK_PREFETCH_MAX_COUNT = 256;
-    constexpr int32_t TOPK_PREFETCH_MTE2_S_EVENT = 2;
-    LocalTensor<int32_t> topkPrefetchLocal =
-        v0ValidSizeBuff.Get<int32_t>()[TOPK_PREFETCH_UB_OFFSET];
-    int64_t topkPrefetchStart = logicalPlanStart;
-    int64_t topkPrefetchCount = 0;
-    bool topkPrefetchActive = selectionNativePairOrder_ &&
-        constInfo.sparseBlockSize == 1 && useSelectionPlanSource &&
-        planCount > 0 && planCount <= TOPK_PREFETCH_MAX_COUNT &&
-        planCount <= constInfo.sparseBlockCount && topkPrefetchStart >= 0 &&
-        topkPrefetchStart <= constInfo.sparseBlockCount - planCount;
-    if (topkPrefetchActive) {
-        topkPrefetchCount = planCount;
-        DataCopyExtParams topkPrefetchParams;
-        topkPrefetchParams.blockCount = 1;
-        topkPrefetchParams.blockLen = static_cast<uint32_t>(topkPrefetchCount * sizeof(int32_t));
-        topkPrefetchParams.srcStride = 0;
-        topkPrefetchParams.dstStride = 0;
-        DataCopyPadExtParams<int32_t> topkPrefetchPadParams{false, 0, 0, 0};
-        DataCopyPad(topkPrefetchLocal,
-            topkGm_[topkGmBaseOffset + topkPrefetchStart],
-            topkPrefetchParams, topkPrefetchPadParams);
-        SetFlag<AscendC::HardEvent::MTE2_S>(TOPK_PREFETCH_MTE2_S_EVENT);
-        WaitFlag<AscendC::HardEvent::MTE2_S>(TOPK_PREFETCH_MTE2_S_EVENT);
     }
     int64_t s2IdLimit = runInfo.curActualSeqLenOri;
     if (constInfo.sparseMode == 3) {
@@ -3216,10 +3137,6 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             int64_t remainingTokenCount = s2GmLimit - s2GmOffsetArray;
             if (selectionRunLimit > remainingTokenCount) {
                 selectionRunLimit = remainingTokenCount;
-            }
-            // Without a cached TopK half, preserve the scalar pair path.
-            if (selectionNativePairOrder_ && !topkPrefetchActive) {
-                selectionRunLimit = 1;
             }
             int64_t localPlanStart = s2GmOffsetArray - s2GmStartOffset;
             uint32_t packedPlanValue =
@@ -3269,39 +3186,7 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
                 }
                 selectionRunCount++;
             }
-            if (selectionNativePairOrder_) {
-                // Runs must end on a full pair boundary. An unmatched tail is handled
-                // by the ordinary per-pair path below.
-                if ((selectionRunCount & 1) != 0) {
-                    selectionRunCount--;
-                }
-                int64_t safeSelectionRunCount = 0;
-                while (safeSelectionRunCount + 1 < selectionRunCount) {
-                    int64_t topkLocalPairStart =
-                        s2GmOffsetArray + safeSelectionRunCount - s2GmStartOffset;
-                    if (!topkPrefetchActive || topkLocalPairStart < 0 ||
-                        topkLocalPairStart + 1 >= topkPrefetchCount) {
-                        break;
-                    }
-                    int64_t logicalToken0 = static_cast<int64_t>(
-                        topkPrefetchLocal.GetValue(topkLocalPairStart));
-                    int64_t logicalToken1 = static_cast<int64_t>(
-                        topkPrefetchLocal.GetValue(topkLocalPairStart + 1));
-                    if (logicalToken0 < 0 || logicalToken1 < 0 ||
-                        logicalToken0 >= s2IdLimit || logicalToken1 >= s2IdLimit ||
-                        logicalToken0 > logicalToken1) {
-                        break;
-                    }
-                    if constexpr (PAGE_ATTENTION) {
-                        if (logicalToken0 / constInfo.kvCacheBlockSize !=
-                            logicalToken1 / constInfo.kvCacheBlockSize) {
-                            break;
-                        }
-                    }
-                    safeSelectionRunCount += 2;
-                }
-                selectionRunCount = safeSelectionRunCount;
-            } else if (selectionRunCount > 2 && (selectionRunCount & 1) != 0 &&
+            if (selectionRunCount > 2 && (selectionRunCount & 1) != 0 &&
                 s2GmOffsetArray + selectionRunCount < s2GmLimit) {
                 selectionRunCount--;
             }
@@ -3336,11 +3221,14 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
                     cachedSelectionBlockNum);
             }
         }
-        int64_t topkLocalIdx = s2GmOffsetArray - s2GmStartOffset;
-        if (topkPrefetchActive && topkLocalIdx >= 0 &&
-            topkLocalIdx < topkPrefetchCount) {
-            s2IdxArray0 = static_cast<int64_t>(
-                topkPrefetchLocal.GetValue(topkLocalIdx));
+        bool externalHit0 = useExternalPlanSource &&
+            constInfo.sparseBlockSize == 1 &&
+            selectionTokenOffset0 >= 0;
+        bool externalHit1 = useExternalPlanSource &&
+            constInfo.sparseBlockSize == 1 &&
+            selectionTokenOffset1 >= 0;
+        if (externalHit0) {
+            s2IdxArray0 = 0;
         } else {
             GetRealS2Idx(s2GmOffsetArray, s2IdxArray0, topkGmBaseOffset, runInfo);
         }
@@ -3350,33 +3238,11 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
             mergeMte3Idx++;
             break;
         }
-        if (topkPrefetchActive && topkLocalIdx + 1 >= 0 &&
-            topkLocalIdx + 1 < topkPrefetchCount) {
-            s2IdxArray1 = static_cast<int64_t>(
-                topkPrefetchLocal.GetValue(topkLocalIdx + 1));
+        if (externalHit1) {
+            s2IdxArray1 = 0;
         } else {
-            // Keep the original lookup for odd or out-of-range tail pairs.
             GetRealS2Idx(s2GmOffsetArray + constInfo.sparseBlockSize,
                          s2IdxArray1, topkGmBaseOffset, runInfo);
-        }
-        // The all-miss branch of CopyInKv already applies native physical pair order.
-        // Apply the same order to hit/mixed pairs, keeping each payload route attached.
-        if (selectionNativePairOrder_ && s2GmOffsetArray + 1 < s2GmLimit &&
-            (selectionTokenOffset0 >= 0 || selectionTokenOffset1 >= 0)) {
-            int64_t keyOffset0 = GetKeyGmOffset(s2IdxArray0, runInfo, s2IdLimit);
-            int64_t keyOffset1 = GetKeyGmOffset(s2IdxArray1, runInfo, s2IdLimit);
-            int64_t keySrcStride = 0;
-            int64_t keyRopeSrcStride = 0;
-            if (keyOffset0 >= 0 && keyOffset1 >= 0 && keyOffset1 < keyOffset0 &&
-                CanUsePairedKvCopy(s2IdxArray0, s2IdxArray1, keyOffset0, keyOffset1,
-                                  s2IdLimit, runInfo, keySrcStride, keyRopeSrcStride)) {
-                int64_t token = s2IdxArray0;
-                s2IdxArray0 = s2IdxArray1;
-                s2IdxArray1 = token;
-                int64_t selectionOffset = selectionTokenOffset0;
-                selectionTokenOffset0 = selectionTokenOffset1;
-                selectionTokenOffset1 = selectionOffset;
-            }
         }
         CopyInKv(mte2Size, mte3Size, mergeMte3Idx, s2IdxArray0, s2IdxArray1,
                  selectionTokenOffset0, selectionTokenOffset1, s2IdLimit, runInfo);

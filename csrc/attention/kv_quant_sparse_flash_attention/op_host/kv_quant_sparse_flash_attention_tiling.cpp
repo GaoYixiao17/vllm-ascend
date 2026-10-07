@@ -451,20 +451,6 @@ void QSFAMlaTiling::Split()
 
 void QSFAMlaTiling::FillTilingBaseParamsMla()
 {
-    const auto *outputTokens = context_->GetAttrs()->GetAttrPointer<int64_t>(OUTPUT_TOKENS_ATTR_INDEX);
-    tilingData_.baseParams.set_outputTokens(outputTokens == nullptr ? 0 : *outputTokens);
-    const auto *hostKvAddress = context_->GetAttrs()->GetAttrPointer<int64_t>(HOST_KV_ADDRESS_ATTR_INDEX);
-    tilingData_.baseParams.set_hostKvAddress(hostKvAddress == nullptr ? 0 : *hostKvAddress);
-    const auto *hostBlockCount = context_->GetAttrs()->GetAttrPointer<int64_t>(HOST_BLOCK_COUNT_ATTR_INDEX);
-    tilingData_.baseParams.set_hostBlockCount(hostBlockCount == nullptr ? 0 : *hostBlockCount);
-    const auto *membershipControlOffset = context_->GetAttrs()->GetAttrPointer<int64_t>(MEMBERSHIP_CONTROL_OFFSET_ATTR_INDEX);
-    tilingData_.baseParams.set_membershipControlOffset(membershipControlOffset == nullptr ? 0 : *membershipControlOffset);
-    const auto *membership = context_->GetOptionalInputShape(OFFLOAD_MEMBERSHIP_INPUT_INDEX);
-    const auto *hostTable = context_->GetOptionalInputShape(HOST_BLOCK_TABLE_INPUT_INDEX);
-    tilingData_.baseParams.set_membershipRowStride(membership == nullptr ? 0 :
-        membership->GetStorageShape().GetShapeSize() / qsfaInfo_->qTSize);
-    tilingData_.baseParams.set_hostTableColumns(hostTable == nullptr ? 0 :
-        hostTable->GetStorageShape().GetDim(1));
     tilingData_.baseParams.set_batchSize(qsfaInfo_->bSize);
     tilingData_.baseParams.set_seqSize(qsfaInfo_->s2Size);
     tilingData_.baseParams.set_qSeqSize(qsfaInfo_->s1Size);
@@ -627,23 +613,6 @@ ge::graphStatus TilingKvQuantSparseFlashAttention(gert::TilingContext *context)
     QSFAInfoParser qsfaInfoParser(context);
     if (qsfaInfoParser.Parse(qsfaInfo) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
-    }
-
-    const auto *hostAddress = context->GetAttrs()->GetAttrPointer<int64_t>(HOST_KV_ADDRESS_ATTR_INDEX);
-    if (hostAddress != nullptr && *hostAddress != 0) {
-        // The offload ABI uses one query per block-table row and packed C8 MLA.
-        OP_CHECK_IF(qsfaInfo.qLayout != QSFALayout::TND ||
-            qsfaInfo.kvLayout != QSFALayout::PA_BSND || qsfaInfo.n2Size != 1 ||
-            qsfaInfo.n1Size > 64 || qsfaInfo.sparseBlockSize != 1 ||
-            qsfaInfo.sparseBlockCount != 2048 || qsfaInfo.kHeadDim != 656 ||
-            qsfaInfo.bSize != qsfaInfo.qTSize,
-            OPS_REPORT_VECTOR_INNER_ERR(context->GetNodeName(), "Unsupported C8 offload layout."),
-            return ge::GRAPH_FAILED);
-        for (size_t i = OFFLOAD_QUERY_INPUT_INDEX; i <= STABLE_PREFIX_INPUT_INDEX; ++i) {
-            OP_CHECK_IF(context->GetOptionalInputShape(i) == nullptr,
-                OPS_REPORT_VECTOR_INNER_ERR(context->GetNodeName(), "Missing C8 offload input."),
-                return ge::GRAPH_FAILED);
-        }
     }
 
     QSFATilingCheck tilingChecker(qsfaInfo);
@@ -1046,11 +1015,7 @@ ge::graphStatus QSFATilingCheck::CheckAttenOutShape()
     shapeParams.N = n1Size_;
     shapeParams.S = s1Size_;
     shapeParams.D = 512; // 512:输出的head_dim
-    const int64_t outputTokens = opParamInfo_.outputTokens == nullptr ? 0 : *opParamInfo_.outputTokens;
-    OP_CHECK_IF(outputTokens < 0 || outputTokens > UINT32_MAX ||
-        (outputTokens != 0 && (outLayout_ != QSFALayout::TND || outputTokens < qTSize_)),
-        OP_LOGE(opName_, "output_tokens must cover all TND query rows"), return ge::GRAPH_FAILED);
-    shapeParams.T = outputTokens == 0 ? qTSize_ : outputTokens;
+    shapeParams.T = qTSize_;
     if (CompareShape(shapeParams, attenOutShapeCmp_, outLayout_, ATTEN_OUT_NAME) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
@@ -1704,7 +1669,7 @@ ge::graphStatus QSFAInfoParser::GetAttrParaInfo()
     opParamInfo_.tileSize = attrs->GetAttrPointer<int64_t>(TILE_SIZE_ATTR_INDEX);
     opParamInfo_.ropeHeadDim = attrs->GetAttrPointer<int64_t>(ROPE_HEAD_DIM_ATTR_INDEX);
     opParamInfo_.returnSoftmaxLse = attrs->GetAttrPointer<bool>(RETURN_SOFTMAX_LSE_ATTR_INDEX);
-    opParamInfo_.outputTokens = attrs->GetAttrPointer<int64_t>(OUTPUT_TOKENS_ATTR_INDEX);
+    OP_LOGE("ccccc"," ============ tiling入口 ============");
     return ge::GRAPH_SUCCESS;
 }
 
