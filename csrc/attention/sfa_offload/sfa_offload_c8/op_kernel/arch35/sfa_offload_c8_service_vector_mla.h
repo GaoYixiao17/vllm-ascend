@@ -159,7 +159,9 @@ private:
     GlobalTensor<int32_t> stablePrefixGm;
     GlobalTensor<KV_T> hostKvGm;
     bool offloadEnabled = false;
+    static constexpr int64_t COMPACT_PLAN_CONTROL_OFFSET = 2080;
     bool offloadPayloadReady = false;
+    int64_t offloadPoolBase = 0;
     bool offloadBatchLoaded = false;
     int64_t offloadBatchRank = 0;
     static constexpr uint32_t OFFLOAD_BATCH_ROWS = 16;
@@ -211,17 +213,31 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS
     if (unlikely(qsfaTopkIdx >= constInfo.sparseBlockCount)) {
         token0Idx = -1;
     } else {
-        token0Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
-            OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
-            SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
+        if (tilingData->baseParams.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET) {
+            const int32_t encoded = commonTBuf.template Get<int16_t>().GetValue(qsfaTopkIdx - offloadBatchRank);
+            token0Idx = (encoded == 0 ?
+                (commonTBuf.template Get<int32_t>().GetValue(OFFLOAD_QUERY_OFFSET + qsfaTopkIdx - offloadBatchRank) < 0 ? -1 : 0) :
+                (encoded < 0 ? -encoded : encoded) - 1) + runInfo.s2StartIdx;
+        } else {
+            token0Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
+                OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
+                SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
+        }
     }
     qsfaTopkIdx += 1;
     if (unlikely((qsfaTopkIdx >= constInfo.sparseBlockCount) || (s2IdxInBase + 1 >= sparseS2End))) {
         token1Idx = -1;
     } else {
-        token1Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
-            OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
-            SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
+        if (tilingData->baseParams.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET) {
+            const int32_t encoded = commonTBuf.template Get<int16_t>().GetValue(qsfaTopkIdx - offloadBatchRank);
+            token1Idx = (encoded == 0 ?
+                (commonTBuf.template Get<int32_t>().GetValue(OFFLOAD_QUERY_OFFSET + qsfaTopkIdx - offloadBatchRank) < 0 ? -1 : 0) :
+                (encoded < 0 ? -encoded : encoded) - 1) + runInfo.s2StartIdx;
+        } else {
+            token1Idx = (offloadBatchLoaded ? commonTBuf.template Get<int32_t>().GetValue(
+                OFFLOAD_TOPK_OFFSET + qsfaTopkIdx - offloadBatchRank) :
+                SparseIndicesGm.GetValue(topkBS1Idx + qsfaTopkIdx)) + runInfo.s2StartIdx;
+        }
     }
 }
 
@@ -229,6 +245,10 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t SFAC8VectorService<TEMPLATE_A
 {
     if (s2Idx < 0) {
         return -1;
+    }
+    const auto &params = tilingData->baseParams;
+    if (params.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET) {
+        return (offloadPoolBase + s2Idx) * constInfo.dSizeVInput;
     }
     int64_t realkeyOffset = 0;
     if constexpr (isPa) {
@@ -580,7 +600,9 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::CommitOffloadCurrentKv
         const int64_t stride = offloadMembershipGm.GetValue(control + 6);
         const int64_t slot = offloadMembershipGm.GetValue(control + 14);
         if (slot < 0 || slot >= stride) { AscendC::Trap(); return; }
-        const int64_t source = GetkeyOffset(slot, runInfo, constInfo);
+        const int64_t source = params.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET ?
+            (static_cast<int64_t>(offloadMembershipGm.GetValue(control + 4)) * stride + slot) * constInfo.dSizeVInput :
+            GetkeyOffset(slot, runInfo, constInfo);
         if (source < 0) { AscendC::Trap(); return; }
         auto local = stage0InQue.AllocTensor<KV_T>();
         DataCopyExtParams copy{1, PACKED_C8_ROW_BYTES, 0, 0, 0};
@@ -648,6 +670,8 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::ProcessSparseKv(
             offloadMembershipGm.GetValue(control + MISS_DESCRIPTOR_DELTA + 17) == MISS_READY &&
             offloadMembershipGm.GetValue(control + 8) == 0;
         offloadPayloadReady = allHits;
+        offloadPoolBase = static_cast<int64_t>(offloadMembershipGm.GetValue(control + 4)) *
+            offloadMembershipGm.GetValue(control + 6);
     }
     // Left-closed, right-open interval
     // 4x = 2x + 2x
@@ -662,7 +686,7 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
         offloadInstallCount = 0;
-        if (offloadEnabled && !offloadPayloadReady) {
+        if (offloadEnabled && (!offloadPayloadReady || tilingData->baseParams.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET)) {
             // Vec0 uses 160 bytes of the existing 512-byte softmax scratch.
             // Its metadata is consumed before Vec1 reuses this buffer.
             const auto &params = tilingData->baseParams;
@@ -678,9 +702,11 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                 DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int16_t)), 0, 0, 0},
                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
             auto indices = commonTBuf.template Get<int32_t>();
-            DataCopyPad(indices[OFFLOAD_TOPK_OFFSET], SparseIndicesGm[topkBase + offloadBatchRank],
-                DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
-                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            if (params.membershipControlOffset != COMPACT_PLAN_CONTROL_OFFSET) {
+                DataCopyPad(indices[OFFLOAD_TOPK_OFFSET], SparseIndicesGm[topkBase + offloadBatchRank],
+                    DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
             DataCopyPad(indices[OFFLOAD_QUERY_OFFSET], offloadQueryGm[topkBase + offloadBatchRank],
                 DataCopyExtParams{1, rows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});

@@ -18,11 +18,20 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.utils import is_mtp_layer
 
-DSA_INDEX_CAPACITY = 131072
+DSA_INDEX_TILE_SIZE = 16 * 1024
+DSA_FUSED_INDEX_CAPACITY = 128 * 1024
 DSA_RESIDENT_SLOTS = 8192
 DSA_TOPK = 2048
 DSA_FREE_HEAD_SEGMENT_STRIDE = 16
 DSA_METADATA_ONLY_MODE = 3
+DSA_COMPACT_PLAN_CONTROL_OFFSET = DSA_TOPK + 32
+
+
+def _npu_index_capacity(max_model_len: int, lookup_backend: str = "turbo_lookup") -> int:
+    """Round the forward index to the 16K tile consumed by DSA Lookup."""
+    if lookup_backend == "fused_lookup_update":
+        return DSA_FUSED_INDEX_CAPACITY
+    return cdiv(max_model_len, DSA_INDEX_TILE_SIZE) * DSA_INDEX_TILE_SIZE
 
 
 class DsaAttentionInputs(NamedTuple):
@@ -94,9 +103,10 @@ class DsaPlan:
     group: tuple[str, ...]
     next_layer: int = 0
     maintain_done: object | None = None
-    resident_layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    resident_layout: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
     common_inputs: DsaAttentionInputs | None = None
     query_count: torch.Tensor | None = None
+    control_offset: int = 16384
 
 
 class DsaPlanBackend:
@@ -129,6 +139,7 @@ class DsaPlanBackend:
         self.topk_buffers_v = topk_buffers_v
         self.tp_rank = tp_rank
         self.async_maintain = async_maintain
+        self.npu_index_capacity = _npu_index_capacity(model_config.max_model_len, lookup_backend)
         self.npu_request_pools: dict[str, int] = {}
         self._initialize_npu_lookup_states(device)
 
@@ -139,7 +150,7 @@ class DsaPlanBackend:
             if lookup_backend == "fused_lookup_update"
             else ("dsa_lookup_prepare_plan", "dsa_maintain")
         )
-        for name in (*names, "npu_fused_sparse_attention_overlap"):
+        for name in (*names, "sfa_offload"):
             if not hasattr(torch.ops._C_ascend, name):
                 raise RuntimeError(f"NPU sparse offload requires custom operator {name}")
 
@@ -194,7 +205,7 @@ class DsaPlanBackend:
             if self.npu_three_state_free:
                 heads[:, 3] = self.npu_initial_free_slots.numel()
             self.npu_states[group[0]] = DsaLookupState(
-                torch.full((self.npu_pool_capacity, DSA_INDEX_CAPACITY), -1, dtype=torch.int32, device=device),
+                torch.full((self.npu_pool_capacity, self.npu_index_capacity), -1, dtype=torch.int32, device=device),
                 reverse,
                 self.npu_initial_free_slots.expand(self.npu_pool_capacity, -1).clone(),
                 heads,
@@ -212,7 +223,7 @@ class DsaPlanBackend:
     def _validate_npu_maintain_capability(self, device: torch.device) -> None:
         # Older kernels silently ignore mode 3. Probe once at initialization,
         # where a host synchronization is safe, rather than corrupting replay.
-        index = torch.full((1, DSA_INDEX_CAPACITY), -1, dtype=torch.int32, device=device)
+        index = torch.full((1, self.npu_index_capacity), -1, dtype=torch.int32, device=device)
         reverse = torch.full((1, self.npu_slot_count), -1, dtype=torch.int32, device=device)
         free = self.npu_initial_free_slots.unsqueeze(0).clone()
         heads = torch.zeros((1, self.npu_width * 2 * DSA_FREE_HEAD_SEGMENT_STRIDE), dtype=torch.int32, device=device)
@@ -327,8 +338,9 @@ class DsaPlanBackend:
             self.npu_cache_stride,
             is_mtp_layer(self.model_config.hf_text_config, layer_name),
             self.tp_rank == 0,
+            True,  # One signed-slot plan shared by C8 and C16.
         )
-        resident_slots, _, _, membership, indices, table, lengths, block_status, packed = result
+        resident_slots, membership, packed = result
         offset = rows * DSA_TOPK
         expanded_pools = packed[offset : offset + rows]
         offset += rows * 5
@@ -347,10 +359,11 @@ class DsaPlanBackend:
         token_table = packed[offset:].view(tokens, block_table.shape[1])
         common = DsaAttentionInputs(thresholds, pool_ids, prefixes, token_table, visible, token_cumulative)
         membership = membership.unsqueeze(1)
-        block_status = block_status.unsqueeze(1)
+        block_status = self.npu_fused_block_status[:tokens]
         resident_layout = None
         if self.topk_buffers_k[0].dtype == torch.int8:
-            resident_layout = (indices.unsqueeze(1), table, lengths)
+            # C8 derives slots and direct pool addressing from membership.
+            resident_layout = (None, self.npu_block_table[:tokens], self.npu_qsfa_cache_lengths[:tokens])
         plan = DsaPlan(
             query,
             membership,
@@ -363,6 +376,7 @@ class DsaPlanBackend:
             state,
             group,
         )
+        plan.control_offset = DSA_COMPACT_PLAN_CONTROL_OFFSET
         plan.resident_layout = resident_layout
         plan.common_inputs = common
         plans[group[0]] = plan

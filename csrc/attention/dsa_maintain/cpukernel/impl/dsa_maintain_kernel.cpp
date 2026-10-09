@@ -28,7 +28,6 @@ constexpr uint32_t RESIDENT_SLOT_TO_TOKEN_POSITION_OUTPUT = 1U;
 constexpr uint32_t FREE_RESIDENT_SLOTS_OUTPUT = 2U;
 constexpr uint32_t FREE_LIST_STATE_OUTPUT = 3U;
 
-constexpr uint32_t INDEX_SIZE = 128U * 1024U;
 // 几何随 mtp 变化（slot_count / free_slot_count / free_head_stride / rows_per_request /
 // slot_half* / protected_word_count），由 Compute 从输入张量 NumElements + mtp 属性派生，
 // 打包进 MaintainGeometry 传入各 phase。resident 每 half（4096）与每行 free（2048）是固定不变量。
@@ -50,16 +49,16 @@ constexpr uint32_t PROTECTED_WORD_BITS = 64U;
 constexpr uint32_t CACHE_LINE_BYTES = 64U;
 constexpr uint32_t INDEX_CACHE_LINE_ELEMENTS =
     CACHE_LINE_BYTES / sizeof(int32_t);
-constexpr uint32_t INDEX_CACHE_LINE_COUNT =
-    INDEX_SIZE / INDEX_CACHE_LINE_ELEMENTS;
-constexpr uint32_t INDEX_CACHE_WORD_COUNT =
-    INDEX_CACHE_LINE_COUNT / PROTECTED_WORD_BITS;
+constexpr uint32_t INDEX_TILE_ELEMENTS = 16U * 1024U;
+constexpr uint32_t MAX_INDEX_ELEMENTS = 1024U * 1024U;
 constexpr uint32_t REFERENCE_BIT = 1U << 30U;
 constexpr uint32_t TOKEN_ID_MASK = REFERENCE_BIT - 1U;
 constexpr int32_t NOT_FOUND = -1;
 
 // 运行时几何（随 mtp 派生），在各 phase 之间传递。
 struct MaintainGeometry {
+    uint32_t index_width;
+    uint32_t index_cache_word_count;
     uint32_t slot_count;
     uint32_t free_slot_count;
     uint32_t rows_per_request;
@@ -183,9 +182,9 @@ bool IsProtectedSlot(const uint64_t* protected_slots, uint32_t slot)
             (1ULL << (slot % PROTECTED_WORD_BITS))) != 0ULL;
 }
 
-void ClearModifiedIndexLines(uint64_t* modified_lines)
+void ClearModifiedIndexLines(uint64_t* modified_lines, uint32_t word_count)
 {
-    for (uint32_t i = 0; i < INDEX_CACHE_WORD_COUNT; ++i) {
+    for (uint32_t i = 0; i < word_count; ++i) {
         modified_lines[i] = 0ULL;
     }
 }
@@ -219,9 +218,10 @@ static inline void DataCacheSyncBarrier()
 }
 
 void FlushModifiedTokenPositionToResidentSlotLines(int32_t* token_position_to_resident_slot,
-                             const uint64_t* modified_lines)
+                             const uint64_t* modified_lines,
+                             uint32_t word_count)
 {
-    for (uint32_t word_id = 0; word_id < INDEX_CACHE_WORD_COUNT;
+    for (uint32_t word_id = 0; word_id < word_count;
          ++word_id) {
         uint64_t word = modified_lines[word_id];
         while (word != 0ULL) {
@@ -248,7 +248,8 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
                              uint32_t req_id,
                              const MaintainGeometry& geo)
 {
-    int32_t* req_token_position_to_resident_slot = token_position_to_resident_slot + pool_entry * INDEX_SIZE;
+    int32_t* req_token_position_to_resident_slot =
+        token_position_to_resident_slot + static_cast<uint64_t>(pool_entry) * geo.index_width;
     int32_t* req_slot_to_index =
         resident_slot_to_token_position + pool_entry * geo.slot_count;
     const int32_t* req_last_query_slots =
@@ -275,7 +276,7 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
             continue;
         }
         const int32_t token_id = ClearReferenced(slot_state);
-        if (token_id < 0 || static_cast<uint32_t>(token_id) >= INDEX_SIZE) {
+        if (token_id < 0 || static_cast<uint32_t>(token_id) >= geo.index_width) {
             return VICTIM_TOKEN_OUT_OF_RANGE;
         }
         const int32_t cur = req_token_position_to_resident_slot[static_cast<uint32_t>(token_id)];
@@ -339,7 +340,7 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
                 } else {
                     const int32_t token_id = ClearReferenced(slot_state);
                     if (token_id < 0 ||
-                        static_cast<uint32_t>(token_id) >= INDEX_SIZE) {
+                        static_cast<uint32_t>(token_id) >= geo.index_width) {
                         return VICTIM_TOKEN_OUT_OF_RANGE;
                     }
                     if (token_position_to_resident_slot[static_cast<uint32_t>(token_id)] !=
@@ -466,7 +467,8 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
         return INVALID_POOL_ENTRY;
     }
     const uint32_t pool_entry = static_cast<uint32_t>(pool_entry_value);
-    int32_t* req_token_position_to_resident_slot = token_position_to_resident_slot + pool_entry * INDEX_SIZE;
+    int32_t* req_token_position_to_resident_slot =
+        token_position_to_resident_slot + static_cast<uint64_t>(pool_entry) * geo.index_width;
     int32_t* req_slot_to_index = resident_slot_to_token_position + pool_entry * geo.slot_count;
     int32_t* req_free_slots = free_resident_slots + pool_entry * geo.free_slot_count;
     int32_t* req_free_head = free_list_state + pool_entry * geo.free_head_stride;
@@ -475,10 +477,10 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
     DataCacheSyncBarrier();
 
     {
-        uint64_t modified_index_lines[INDEX_CACHE_WORD_COUNT];
+        std::vector<uint64_t> modified_index_lines(geo.index_cache_word_count);
         std::vector<uint64_t> protected_slots(geo.protected_word_count);
         bool has_metadata_only_rows = false;
-        ClearModifiedIndexLines(modified_index_lines);
+        ClearModifiedIndexLines(modified_index_lines.data(), geo.index_cache_word_count);
         ClearProtectedSlots(protected_slots.data(), geo.protected_word_count);
 
         // Phase 0 + 1：处理该 pool 的所有行（3 行共享），孤儿回收 + 保护
@@ -499,7 +501,7 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 token_position_to_resident_slot,
                 resident_slot_to_token_position,
                 resident_slots,
-                modified_index_lines,
+                modified_index_lines.data(),
                 protected_slots.data(),
                 pool_entry,
                 r,
@@ -515,7 +517,7 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 req_token_position_to_resident_slot,
                 req_slot_to_index,
                 req_free_head,
-                modified_index_lines,
+                modified_index_lines.data(),
                 protected_slots.data(),
                 has_metadata_only_rows,
                 pool_entry,
@@ -536,7 +538,10 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
             }
         }
 
-        FlushModifiedTokenPositionToResidentSlotLines(req_token_position_to_resident_slot, modified_index_lines);
+        FlushModifiedTokenPositionToResidentSlotLines(
+            req_token_position_to_resident_slot,
+            modified_index_lines.data(),
+            geo.index_cache_word_count);
         DataCacheSyncBarrier();
     }
 
@@ -709,15 +714,6 @@ uint32_t DsaMaintainCpuKernel::Compute(CpuKernelContext& ctx)
         ctx.Input(FREE_RESIDENT_SLOTS_INPUT)->NumElements();
     const int64_t free_list_state_elements =
         ctx.Input(FREE_LIST_STATE_INPUT)->NumElements();
-    const uint32_t pool_capacity = token_position_to_resident_slot_elements > 0 &&
-                                           token_position_to_resident_slot_elements %
-                                                   static_cast<int64_t>(INDEX_SIZE) ==
-                                               0
-                                       ? static_cast<uint32_t>(
-                                             token_position_to_resident_slot_elements /
-                                             static_cast<int64_t>(INDEX_SIZE))
-                                       : 0U;
-
     // 几何随 mtp 派生：Q = mtp + 1，free 总量 = Q×2048，槽总量 = 8192 + free 总量。
     MaintainGeometry geo;
     geo.rows_per_request = mtp + 1U;
@@ -732,7 +728,24 @@ uint32_t DsaMaintainCpuKernel::Compute(CpuKernelContext& ctx)
     geo.protected_word_count =
         (geo.slot_count + PROTECTED_WORD_BITS - 1U) / PROTECTED_WORD_BITS;
 
+    const uint32_t pool_capacity =
+        slot_elements > 0 && slot_elements % static_cast<int64_t>(geo.slot_count) == 0
+            ? static_cast<uint32_t>(slot_elements / static_cast<int64_t>(geo.slot_count))
+            : 0U;
+    const int64_t index_width =
+        pool_capacity > 0 && token_position_to_resident_slot_elements > 0 &&
+                token_position_to_resident_slot_elements % static_cast<int64_t>(pool_capacity) == 0
+            ? token_position_to_resident_slot_elements / static_cast<int64_t>(pool_capacity)
+            : 0;
+    geo.index_width = index_width > 0 && index_width <= MAX_INDEX_ELEMENTS
+        ? static_cast<uint32_t>(index_width) : 0U;
+    geo.index_cache_word_count = geo.index_width / INDEX_CACHE_LINE_ELEMENTS /
+                                 PROTECTED_WORD_BITS;
+
     if (pool_capacity == 0U ||
+        geo.index_width < INDEX_TILE_ELEMENTS ||
+        geo.index_width % INDEX_TILE_ELEMENTS != 0U ||
+        geo.index_cache_word_count == 0U ||
         slot_elements !=
             static_cast<int64_t>(pool_capacity) *
                 static_cast<int64_t>(geo.slot_count) ||

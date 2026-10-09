@@ -31,8 +31,11 @@ inline at::Tensor sfa_offload(
     int64_t output_tokens)
 {
     constexpr int64_t CONTROL_OFFSET = 16384;
-    TORCH_CHECK(membership_control_offset == CONTROL_OFFSET,
-                "sfa_offload requires the shared Lookup control offset 16384");
+    constexpr int64_t COMPACT_CONTROL_OFFSET = 2080;
+    const bool compact = membership_control_offset == COMPACT_CONTROL_OFFSET;
+    TORCH_CHECK((compact || membership_control_offset == CONTROL_OFFSET) &&
+                membership.size(-1) == membership_control_offset + 16,
+                "sfa_offload requires a complete shared Lookup plan");
     TORCH_CHECK(query.dim() == 3 && kv_cache.dim() == 3 && host_kv_cache.dim() == 3,
                 "sfa_offload expects paged KV [blocks, page_size, width]");
     TORCH_CHECK(kv_cache.is_contiguous() && kv_cache.device() == query.device() &&
@@ -45,11 +48,11 @@ inline at::Tensor sfa_offload(
     TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.size(0) == query.size(0),
                 "sfa_offload TopK must have shape [query_rows, topk]");
     if (kv_cache.scalar_type() == at::kChar) {
-        TORCH_CHECK(!query_rope.has_value() && resident_indices && resident_seq_lengths,
+        TORCH_CHECK(!query_rope.has_value() && (compact || resident_indices) && resident_seq_lengths,
                     "packed C8 requires combined query and resident slot metadata");
         auto key = kv_cache.unsqueeze(2);
         return std::get<0>(npu_sfa_offload_c8(
-            query, key, key, *resident_indices, scale_value, 2, 2,
+            query, key, key, compact ? topk_indices.unsqueeze(1) : *resident_indices, scale_value, 2, 2,
             c10::nullopt, c10::nullopt, block_table, actual_seq_lengths_query,
             resident_seq_lengths, 1, "TND", "PA_BSND", 3, INT64_MAX,
             INT64_MAX, 2, 1, 128, 64, false, topk_indices, membership,

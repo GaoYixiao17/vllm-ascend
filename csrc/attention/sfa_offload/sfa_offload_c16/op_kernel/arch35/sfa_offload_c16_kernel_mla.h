@@ -87,6 +87,7 @@ private:
     __aicore__ inline void InitUniqueRunInfo(const RunParamStr &runParam, RunInfo &runInfo);
 
     __aicore__ inline void InitCalcParamsEach();
+    __aicore__ inline bool ClipOffloadTopkPadding(RunParamStr &runParam);
     __aicore__ inline uint64_t GetBalanceActualSeqLengths(GlobalTensor<int32_t> &actualSeqLengths, uint32_t bIdx);
     __aicore__ inline void GetAxisStartIdx(uint32_t bN2EndPrev, uint32_t s1GEndPrev, uint32_t s2EndPrev);
 
@@ -113,8 +114,9 @@ private:
     GlobalTensor<int32_t> actualSeqLengthsQGm;
     uint32_t usedCoreNum = 0U;
 
-    GlobalTensor<int32_t> oriTopkLengthGm;
-    bool hasOriTopkLength = false;
+    GlobalTensor<int32_t> offloadTopkGm;
+    GlobalTensor<OUTPUT_T> offloadAttentionGm;
+    bool hasOffloadPlan = false;
     /* Workspace */
     BuffersPolicy3buff<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> v0ResGmBuffers;
     /* Core index information */
@@ -161,6 +163,7 @@ template <typename CubeBlockType, typename VecBlockType>
     constInfo.s2BaseSize = 128;
 
     this->pipe = tPipe;
+    offloadAttentionGm.SetGlobalBuffer(reinterpret_cast<__gm__ OUTPUT_T *>(attentionOut));
     vecBlock.InitVecBlock(tPipe, this->tilingData, this->sharedParams,
         constInfo.subBlockIdx, actualSeqLengthsQ, actualSeqLengths);
     if ASCEND_IS_AIV {
@@ -339,6 +342,10 @@ void SfaOffloadC16KernelMla<CubeBlockType, VecBlockType>::InitGlobalBuffer(
     __gm__ uint8_t *selectionMembershipMap, __gm__ uint8_t *selectionKvActualSeq,
     __gm__ uint8_t *workspace, const SfaOffloadC16TilingDataMla *__restrict tiling, TPipe *tPipe)
 {
+    hasOffloadPlan = selectionMembershipMap != nullptr;
+    if (hasOffloadPlan) {
+        offloadTopkGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(sparseIndices));
+    }
     if (actualSeqLengthsQ != nullptr) {
         actualSeqQlenAddr = (__gm__ int32_t *)actualSeqLengthsQ;
     }
@@ -505,6 +512,37 @@ __aicore__ inline void SfaOffloadC16KernelMla<CubeBlockType, VecBlockType>::Proc
 }
 
 template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline bool
+SfaOffloadC16KernelMla<CubeBlockType, VecBlockType>::ClipOffloadTopkPadding(RunParamStr &runParam)
+{
+    if (!hasOffloadPlan) { return false; }
+    const int64_t rowStart = LAYOUT_T == SfaOffloadC16LayoutArch35::TND ?
+        (runParam.boIdx == 0 ? 0 : actualSeqQlenAddr[runParam.boIdx - 1]) :
+        runParam.boIdx * constInfo.s1Size;
+    const int64_t base = (rowStart + runParam.cubeSOuterOffset) * constInfo.sparseBlockCount;
+    uint32_t end = runParam.s2LineEndIdx;
+    // TopK pads its valid prefix with -1. Full rows need only the last-entry
+    // check; padded rows must not read unwritten KV workspace in later tiles.
+    if (end != 0 && offloadTopkGm.GetValue(base + end - 1) < 0) {
+        uint32_t begin = 0;
+        while (begin < end) {
+            const uint32_t middle = begin + (end - begin) / 2;
+            if (offloadTopkGm.GetValue(base + middle) >= 0) { begin = middle + 1; }
+            else { end = middle; }
+        }
+        runParam.s2LineEndIdx = end;
+        runParam.kvLoopEndIdx = CeilDiv(end, constInfo.s2BaseSize);
+        runParam.s2LoopEndIdx = runParam.kvLoopEndIdx;
+    }
+    if (end != 0) { return false; }
+    if ASCEND_IS_AIV {
+        matmul::InitOutput<OUTPUT_T>(offloadAttentionGm[runParam.attentionOutOffset],
+            runParam.halfMRealSize * constInfo.dSizeV, 0);
+    }
+    return true;
+}
+
+template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SfaOffloadC16KernelMla<CubeBlockType, VecBlockType>::ProcessMainLoop()
 {
     bool hasLoad = aicIdx < usedCoreNum;
@@ -585,6 +623,9 @@ __aicore__ inline void SfaOffloadC16KernelMla<CubeBlockType, VecBlockType>::Proc
                 // also complete the taskIdx + 2 work.
                 bool s2NoNeedCalc =
                     ComputeS2LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo);
+                if (!s1NoNeedCalc && !s2NoNeedCalc) {
+                    s2NoNeedCalc = ClipOffloadTopkPadding(runParam);
+                }
                 if (s1NoNeedCalc || s2NoNeedCalc) {
                     continue;
                 }

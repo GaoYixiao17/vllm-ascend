@@ -71,16 +71,22 @@ static ge::graphStatus InferShapeDsaLookup(gert::InferShapeContext* context)
     const auto* stride = attrs->GetAttrPointer<int64_t>(3U);
     OPS_LOG_E_IF_NULL(context, tokens, return ge::GRAPH_FAILED);
     OPS_LOG_E_IF_NULL(context, stride, return ge::GRAPH_FAILED);
-    const int64_t widths[] = {16400, 2048, *stride / 128, 1, 2064};
+    const auto* mode = attrs->GetAttrPointer<int64_t>(4U);
+    OPS_LOG_E_IF_NULL(context, mode, return ge::GRAPH_FAILED);
+    const bool compact = (*mode & 4) != 0;
+    if (compact) {
+        miss_shape->SetDim(0, 0);
+        mapped_slot_shape->SetDim(0, 0);
+    }
+    const int64_t widths[] = {compact ? 2096 : 16400, 2048, *stride / 128, 1, 2064};
     for (uint32_t i = 0; i < 5; ++i) {
         auto* shape = context->GetOutputShape(7U + i);
         OPS_LOG_E_IF_NULL(context, shape, return ge::GRAPH_FAILED);
         shape->SetDimNum(i == 3 ? 1 : 2);
-        shape->SetDim(0, *tokens);
+        shape->SetDim(0, compact && i != 0 ? 0 : *tokens);
         if (i != 3) { shape->SetDim(1, widths[i]); }
     }
-    const auto* mode = attrs->GetAttrPointer<int64_t>(4U);
-    OPS_LOG_E_IF_NULL(context, mode, return ge::GRAPH_FAILED);
+
     auto* prepared = context->GetOutputShape(12U);
     OPS_LOG_E_IF_NULL(context, prepared, return ge::GRAPH_FAILED);
     prepared->SetDimNum(1);

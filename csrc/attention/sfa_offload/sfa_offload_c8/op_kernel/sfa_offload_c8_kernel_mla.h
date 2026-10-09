@@ -843,20 +843,30 @@ __aicore__ inline void SfaOffloadC8Mla<SFAC8T>::ComputeMm2(const RunInfo &info)
 
 template <typename SFAC8T> __aicore__ inline void SfaOffloadC8Mla<SFAC8T>::Process()
 {
+    if ASCEND_IS_AIV {
+        vectorService.AllocEventID();
+        vectorService.InitSoftmaxDefaultBuffer();
+        // Row-private miss destinations need no pre-attention publication.
+        // Shared plans still require every launched AIV at the barrier.
+        if (vectorService.HasSharedMissPlan()) {
+            if (aiCoreIdx < usedCoreNum) {
+                vectorService.PrefetchSharedMisses(2U * usedCoreNum);
+            }
+            SyncAll();
+        }
+    }
     if (aiCoreIdx < usedCoreNum) {
         if ASCEND_IS_AIC {
             matmulService.AllocEventID();
-        } else {
-            vectorService.AllocEventID();
-            vectorService.InitSoftmaxDefaultBuffer();
         }
         ProcessBalance();
 
         if ASCEND_IS_AIC {
             matmulService.FreeEventID();
-        } else {
-            vectorService.FreeEventID();
         }
+    }
+    if ASCEND_IS_AIV {
+        vectorService.FreeEventID();
     }
 }
 

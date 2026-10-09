@@ -35,7 +35,7 @@ ASCENDC_TPL_ARGS_DECL(SfaOffloadC16,
     ASCENDC_TPL_BOOL_DECL(IS_SPLIT_G, 0, 1),
 );
 
-// GLM-5.2 decode uses TND query layout, paged KV, the vector template, and non-split G.
+// Decode uses TND query layout, paged KV and the vector template.
 ASCENDC_TPL_SEL(
     ASCENDC_TPL_ARGS_SEL(
         ASCENDC_TPL_BOOL_SEL(FLASH_DECODE, 0),
@@ -44,7 +44,7 @@ ASCENDC_TPL_SEL(
         ASCENDC_TPL_UINT_SEL(KV_LAYOUT_T, ASCENDC_TPL_UI_LIST,
             SFA_OFFLOAD_C16_LAYOUT_PA_BSND),
         ASCENDC_TPL_UINT_SEL(TEMPLATE_MODE, ASCENDC_TPL_UI_LIST, V_TEMPLATE),
-        ASCENDC_TPL_BOOL_SEL(IS_SPLIT_G, 0),
+        ASCENDC_TPL_BOOL_SEL(IS_SPLIT_G, 0, 1),
     ),
 );
 

@@ -266,7 +266,7 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
     )
 
     with (
-        patch.object(impl, "_require_custom_op", return_value=fused_op),
+        patch.object(impl, "_require_custom_op", return_value=fused_op) as require_op,
         patch(
             "vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager",
             return_value=manager,
@@ -286,6 +286,7 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
             "model.layers.0.self_attn",
         )
 
+    require_op.assert_called_once_with("npu_fused_sparse_attention_overlap")
     torch.testing.assert_close(output, ql_nope + 10)
     assert call_order == [
         "plan",
@@ -417,12 +418,15 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
         token_to_req=torch.tensor([0, 1], dtype=torch.int32),
         block_table=table,
     )
+    compact = lookup_backend == "turbo_lookup"
+    control_offset = 2080 if compact else 16384
     plan = SimpleNamespace(
         topk=topk,
-        membership=torch.zeros((2, 1, 16400), dtype=torch.int16),
+        membership=torch.zeros((2, 1, control_offset + 16), dtype=torch.int16),
         block_table=table,
         block_status=torch.zeros((2, 1, 8), dtype=torch.int32),
-        resident_layout=(topk.unsqueeze(1), table, lengths),
+        resident_layout=(None if compact else topk.unsqueeze(1), table, lengths),
+        control_offset=control_offset,
         common_inputs=(lengths, metadata.req_ids_tensor, lengths - 1, table, lengths, cumulative),
     )
     cache_dtype = torch.int8 if enable_c8 else torch.bfloat16
@@ -440,15 +444,14 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
         wait_for_current_kv_writeback=lambda *args, **kwargs: calls.append("writeback"),
     )
     op_inputs = {}
-    expected_op = "npu_kv_quant_sparse_flash_attention_offload" if enable_c8 else "npu_fused_sparse_attention_overlap"
 
     def require_op(name):
-        assert name == expected_op
+        assert name == "sfa_offload"
 
         def op(**kwargs):
             calls.append("host_capable_sfa")
             op_inputs.update(kwargs)
-            return (query,) if enable_c8 else query
+            return query
 
         return op
 
@@ -471,7 +474,15 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
     else:
         manager.prepare_fused_lookup_update_plan.assert_called_once()
         manager.prepare_npu_fused_plan.assert_not_called()
-    assert op_inputs["offload_membership" if enable_c8 else "selection_membership_map"] is plan.membership
+    assert op_inputs["membership_control_offset"] == plan.control_offset
+    assert op_inputs["membership"] is plan.membership
+    assert op_inputs["topk_indices"] is plan.topk
+    if enable_c8:
+        assert op_inputs["resident_indices"] is plan.resident_layout[0]
+        assert "query_rope" not in op_inputs
+    else:
+        assert op_inputs["query_rope"] is rope
+        assert "resident_indices" not in op_inputs
     assert op_inputs["output_tokens"] == 0
 
 

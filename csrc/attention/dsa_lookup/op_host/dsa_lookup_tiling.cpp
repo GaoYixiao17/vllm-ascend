@@ -23,7 +23,6 @@ constexpr uint32_t MISS_MASK_OUTPUT = 1U;
 constexpr uint32_t ATTENTION_SLOTS_OUTPUT = 2U;
 constexpr uint32_t ATTR_NUM_REQUESTS = 0U;
 constexpr uint32_t ATTR_MTP = 1U;
-constexpr int64_t INDEX_WIDTH = 128 * 1024;
 constexpr int64_t QUERY_WIDTH = 2 * 1024;
 // 几何随 mtp 派生：Q = mtp + 1，free 总量 = Q × 2048，槽总量 = 8192 + free 总量。
 // resident 与每行 free 是固定不变量；其余宽度由 tiling 从 mtp 属性算出并与输入张量
@@ -32,6 +31,7 @@ constexpr int64_t RESIDENT_SLOT_COUNT = 8 * 1024;
 constexpr int64_t FREE_SLOT_PER_ROW = 2 * 1024;
 constexpr int64_t FREE_HEAD_SEG_STRIDE = 16;  // 每段 head 独占一个 64B cache line
 constexpr int64_t INDEX_TILE_LEN = 16 * 1024;  // lookup 阶段 2 整表载入 UB 的 tile 上限
+constexpr int64_t MAX_INDEX_WIDTH = 1024 * 1024;
 
 bool IsPlainStorageFormat(ge::Format storage_format)
 {
@@ -89,7 +89,8 @@ static ge::graphStatus CheckContracts(gert::TilingContext* context,
                                       int64_t slot_count,
                                       int64_t free_slot_count,
                                       int64_t free_head_stride,
-                                      uint32_t& pool_capacity)
+                                      uint32_t& pool_capacity,
+                                      uint32_t& index_width, bool compact)
 {
     const gert::StorageShape* token_position_to_resident_slot_shape = nullptr;
     const gert::StorageShape* resident_slot_to_token_position_shape = nullptr;
@@ -212,10 +213,13 @@ static ge::graphStatus CheckContracts(gert::TilingContext* context,
         OPS_LOG_E(context->GetNodeName(),
                   "pool_capacity must be in [1, UINT32_MAX]."),
         return ge::GRAPH_FAILED);
-    OPS_ERR_IF(token_position_to_resident_slot.GetDim(1) != INDEX_WIDTH,
+    const int64_t width = token_position_to_resident_slot.GetDim(1);
+    OPS_ERR_IF(width < INDEX_TILE_LEN || width > MAX_INDEX_WIDTH ||
+                   width % INDEX_TILE_LEN != 0,
                OPS_LOG_E(context->GetNodeName(),
                          "token_position_to_resident_slot must be "
-                         "[pool_capacity, 128K]."),
+                         "[pool_capacity, index_width], where index_width is "
+                         "16K-aligned and no greater than 1M."),
                return ge::GRAPH_FAILED);
     OPS_ERR_IF(resident_slot_to_token_position.GetDim(0) != capacity ||
                    resident_slot_to_token_position.GetDim(1) != slot_count,
@@ -249,15 +253,16 @@ static ge::graphStatus CheckContracts(gert::TilingContext* context,
                return ge::GRAPH_FAILED);
     OPS_ERR_IF(resident_slots.GetDim(0) != num_requests ||
                    resident_slots.GetDim(1) != QUERY_WIDTH ||
-                   miss_mask.GetDim(0) != num_requests ||
+                   miss_mask.GetDim(0) != (compact ? 0 : num_requests) ||
                    miss_mask.GetDim(1) != QUERY_WIDTH ||
-                   attention_slots.GetDim(0) != num_requests ||
+                   attention_slots.GetDim(0) != (compact ? 0 : num_requests) ||
                    attention_slots.GetDim(1) != QUERY_WIDTH,
                OPS_LOG_E(context->GetNodeName(),
                          "outputs must be [num_requests, 2K]."),
                return ge::GRAPH_FAILED);
 
     pool_capacity = static_cast<uint32_t>(capacity);
+    index_width = static_cast<uint32_t>(width);
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace
@@ -287,6 +292,13 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
                          "整表载入 16K UB tile，slot 总量 8192+Q*2048 须 <= 16384)."),
                return ge::GRAPH_FAILED);
 
+    const auto* prepare_mode = attrs->GetAttrPointer<int64_t>(4U);
+    OPS_LOG_E_IF_NULL(context, prepare_mode, return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*prepare_mode != 0 && *prepare_mode != 1 && *prepare_mode != 2 &&
+                   *prepare_mode != 5 && *prepare_mode != 6,
+               OPS_LOG_E(context->GetNodeName(), "Invalid preparation mode."), return ge::GRAPH_FAILED);
+    const bool compact = (*prepare_mode & 4) != 0;
+
     // Q = mtp + 1；free 总量 = Q × 2048；槽总量 = 8192 + free 总量。
     const int64_t rows_per_request = *mtp_attr + 1;
     OPS_ERR_IF(*req_num_attr % rows_per_request != 0,
@@ -298,8 +310,9 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     const int64_t free_head_stride = rows_per_request * 2 * FREE_HEAD_SEG_STRIDE;
 
     uint32_t pool_capacity = 0U;
+    uint32_t index_width = 0U;
     OPS_ERR_IF(CheckContracts(context, *req_num_attr, slot_count, free_slot_count,
-                              free_head_stride, pool_capacity) !=
+                              free_head_stride, pool_capacity, index_width, compact) !=
                    ge::GRAPH_SUCCESS,
                OPS_LOG_E(context->GetNodeName(),
                          "Public tensor contract validation failed."),
@@ -326,7 +339,7 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
                    plan_rows->GetStorageShape().GetDim(0) != *req_num_attr,
                OPS_LOG_E(context->GetNodeName(), "plan_rows must have num_requests entries."),
                return ge::GRAPH_FAILED);
-    const int64_t widths[] = {16400, 2048, *cache_stride / 128, 1, 2064};
+    const int64_t widths[] = {compact ? 2096 : 16400, 2048, *cache_stride / 128, 1, 2064};
     for (uint32_t i = 0; i < 5; ++i) {
         const auto* shape = context->GetOutputShape(7U + i);
         const auto* desc = context->GetOutputDesc(7U + i);
@@ -334,16 +347,12 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
                    OPS_LOG_E(context->GetNodeName(), "Missing external plan output."), return ge::GRAPH_FAILED);
         const auto& dims = shape->GetStorageShape();
         OPS_ERR_IF(desc->GetDataType() != (i == 0 ? ge::DT_INT16 : ge::DT_INT32) ||
-                       dims.GetDimNum() != (i == 3 ? 1U : 2U) || dims.GetDim(0) != *plan_tokens ||
+                       dims.GetDimNum() != (i == 3 ? 1U : 2U) || dims.GetDim(0) != (compact && i != 0 ? 0 : *plan_tokens) ||
                        (i != 3 && dims.GetDim(1) != widths[i]),
                    OPS_LOG_E(context->GetNodeName(), "Invalid external plan output shape or dtype."),
                    return ge::GRAPH_FAILED);
     }
     DsaLookupTilingData tiling;
-    const auto* prepare_mode = attrs->GetAttrPointer<int64_t>(4U);
-    OPS_LOG_E_IF_NULL(context, prepare_mode, return ge::GRAPH_FAILED);
-    OPS_ERR_IF(*prepare_mode < 0 || *prepare_mode > 2,
-               OPS_LOG_E(context->GetNodeName(), "Invalid preparation mode."), return ge::GRAPH_FAILED);
     uint32_t columns = 0, idWordStride = 1;
     if (*prepare_mode != 0) {
         const int64_t requests = *req_num_attr / rows_per_request;
@@ -382,34 +391,21 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     uint32_t num_requests = static_cast<uint32_t>(*req_num_attr);
     tiling.set_numRequests(num_requests);
     tiling.set_poolCapacity(pool_capacity);
+    tiling.set_indexWidth(index_width);
     tiling.set_rowsPerRequest(static_cast<uint32_t>(rows_per_request));
     tiling.set_slotCount(static_cast<uint32_t>(slot_count));
     tiling.set_freeSlotCount(static_cast<uint32_t>(free_slot_count));
     tiling.set_freeHeadStride(static_cast<uint32_t>(free_head_stride));
-    // A pair of AIV blocks owns the two free-list halves of a row group.
-    // Pick the largest divisor of Q that does not increase the busiest pair's
-    // row count; this balances index reuse against tail-wave underutilization.
-    const uint32_t core_pairs = aiv_num / 2U;
-    OPS_ERR_IF(core_pairs == 0U,
-               OPS_LOG_E(context->GetNodeName(), "DsaLookup requires two AIV cores."),
-               return ge::GRAPH_FAILED);
-    uint32_t rows_per_group = 1U;
+    uint32_t rows_per_group = static_cast<uint32_t>(rows_per_request);
     const uint64_t rows = num_requests;
-    uint64_t busiest_pair_rows = (rows + core_pairs - 1U) / core_pairs;
-    for (uint32_t candidate = 2U; candidate <= static_cast<uint32_t>(rows_per_request); ++candidate) {
-        if (rows_per_request % candidate != 0U) { continue; }
-        const uint64_t groups = rows / candidate;
-        const uint64_t candidate_rows = ((groups + core_pairs - 1U) / core_pairs) * candidate;
-        if (candidate_rows <= busiest_pair_rows) {
-            busiest_pair_rows = candidate_rows;
-            rows_per_group = candidate;
-        }
-    }
     tiling.set_rowsPerGroup(rows_per_group);
-    const uint32_t used_pairs = static_cast<uint32_t>(
-        std::min(rows / rows_per_group, static_cast<uint64_t>(core_pairs)));
-    // Only suffix invalidation needs cores beyond the query-row groups.
-    context->SetBlockDim(*prepare_mode == 2 ? core_pairs * 2U : used_pairs * 2U);
+    const uint64_t group_count = rows / rows_per_group;
+    const bool is_ascend950 = ascendc_platform.GetSocVersion() ==
+        platform_ascendc::SocVersion::ASCEND950;
+    // A5 uses the historical flattened (row, half) geometry. A3 shares the
+    // index read across Q rows within each half using vector Gather.
+    const uint64_t jobs = is_ascend950 ? rows * 2U : group_count * 2U;
+    context->SetBlockDim(static_cast<uint32_t>(std::min(jobs, static_cast<uint64_t>(aiv_num))));
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());

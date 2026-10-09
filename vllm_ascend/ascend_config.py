@@ -1473,7 +1473,8 @@ class SparseKVOffloadConfig:
     """
 
     _NPU_LOOKUP_TOPK: ClassVar[int] = 2048
-    _NPU_LOOKUP_INDEX_WIDTH: ClassVar[int] = 128 * 1024
+    _NPU_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 1024 * 1024
+    _NPU_FUSED_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 128 * 1024
 
     enabled: bool = False
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
@@ -1559,10 +1560,15 @@ class SparseKVOffloadConfig:
                     f"sparse_kv_offload_config.lookup_backend='{self.lookup_backend}' requires "
                     f"model index_topk={self._NPU_LOOKUP_TOPK}, got {self.topk}"
                 )
-            if vllm_config.model_config.max_model_len > self._NPU_LOOKUP_INDEX_WIDTH:
+            max_model_len = (
+                self._NPU_FUSED_LOOKUP_MAX_MODEL_LEN
+                if self.lookup_backend == "fused_lookup_update"
+                else self._NPU_LOOKUP_MAX_MODEL_LEN
+            )
+            if vllm_config.model_config.max_model_len > max_model_len:
                 raise ValueError(
                     f"sparse_kv_offload_config.lookup_backend='{self.lookup_backend}' requires "
-                    f"max_model_len <= {self._NPU_LOOKUP_INDEX_WIDTH}, "
+                    f"max_model_len <= {max_model_len}, "
                     f"got {vllm_config.model_config.max_model_len}"
                 )
         if self.topk_buffer_size < self.topk:

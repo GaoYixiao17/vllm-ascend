@@ -323,6 +323,11 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAC8MatmulService<TEMPLATE_ARGS
         mmL0ABuffers, mmL0BBuffers,
         mm2ResL0C.GetTensor<T>(), qsfaParam);
 
+    // Finish all BMM2 N tiles before the next tile loads shared L0 buffers.
+    const auto bmm2ToMte1Id = GetTPipePtr()->FetchEventID(HardEvent::M_MTE1);
+    SetFlag<HardEvent::M_MTE1>(bmm2ToMte1Id);
+    WaitFlag<HardEvent::M_MTE1>(bmm2ToMte1Id);
+
     inputRightBuf.SetCrossCore();   // bmm2才释放KV，在这里释放
     mm2ResL0C.Set<HardEvent::M_FIX>();  // 通知
     mm2ResL0C.Wait<HardEvent::M_FIX>(); // 等待

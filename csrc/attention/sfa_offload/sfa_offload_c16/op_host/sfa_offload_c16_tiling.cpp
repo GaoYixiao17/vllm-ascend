@@ -35,6 +35,7 @@ namespace optiling {
 constexpr uint32_t PRE_LOAD_NUM = 2;
 constexpr uint32_t BLOCK_TABLE_ELEM_BYTE = 4;
 constexpr uint32_t SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT = 16400;
+constexpr uint32_t COMPACT_PLAN_STORAGE_INT16_COUNT = 2096;
 
 static const std::string QUERY_NAME = "query";
 static const std::string KEY_NAME = "key";
@@ -324,7 +325,7 @@ void SfaOffloadC16MlaTiling::FillTilingBaseParamsMla()
         selectionMembershipShape->GetStorageShape().GetDimNum() > 0) {
         int64_t membershipLastDim = selectionMembershipShape->GetStorageShape().GetDim(
             selectionMembershipShape->GetStorageShape().GetDimNum() - 1);
-        if (membershipLastDim >= static_cast<int64_t>(selectionMembershipStride)) {
+        if (membershipLastDim == COMPACT_PLAN_STORAGE_INT16_COUNT || membershipLastDim >= static_cast<int64_t>(selectionMembershipStride)) {
             selectionMembershipStride = static_cast<uint32_t>(membershipLastDim);
         }
     }

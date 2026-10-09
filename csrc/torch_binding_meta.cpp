@@ -522,8 +522,10 @@ at::Tensor sfa_offload_meta(
     int64_t membership_control_offset,
     int64_t output_tokens)
 {
-    TORCH_CHECK(membership_control_offset == 16384,
-                "sfa_offload requires the shared Lookup control offset 16384");
+    const bool compact = membership_control_offset == 2080;
+    TORCH_CHECK((compact || membership_control_offset == 16384) &&
+                membership.sym_size(-1) == membership_control_offset + 16,
+                "sfa_offload requires a complete shared Lookup plan");
     TORCH_CHECK(query.dim() == 3 && kv_cache.dim() == 3 && host_kv_cache.dim() == 3,
                 "sfa_offload expects TND query and paged KV");
     TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= query.sym_size(0)),
@@ -534,7 +536,7 @@ at::Tensor sfa_offload_meta(
     TORCH_CHECK((query.scalar_type() == at::kHalf || query.scalar_type() == at::kBFloat16) &&
                 host_kv_cache.scalar_type() == kv_cache.scalar_type(),
                 "sfa_offload requires FP16/BF16 query and matching Host KV dtype");
-    TORCH_CHECK(packed ? (!query_rope && resident_indices && resident_seq_lengths)
+    TORCH_CHECK(packed ? (!query_rope && (compact || resident_indices) && resident_seq_lengths)
                        : (query_rope && kv_cache_rope && host_kv_cache_rope),
                 "sfa_offload requires KV specialization metadata");
     TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.sym_size(0) == query.sym_size(0) &&
@@ -709,7 +711,7 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host, bool compact)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
     TORCH_CHECK(topk.dim() == 2 && topk.sym_size(1) == 2048, "raw TopK must be [tokens, 2048]");
@@ -733,6 +735,11 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     TORCH_CHECK(cache_stride >= 8192 + (mtp + 1) * 2049 && cache_stride < 32768 &&
                 cache_stride % 128 == 0, "invalid plan cache stride");
     const auto prepared_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.sym_size(1));
+    if (compact) {
+        return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
+                at::empty_symint(c10::SymDimVector{tokens, 2096}, options.dtype(at::kShort)),
+                at::empty_symint(c10::SymDimVector{prepared_size}, options)};
+    }
     return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
             at::empty_symint(c10::SymDimVector{rows, 2048}, options),
             at::empty_symint(c10::SymDimVector{rows, 2048}, options),

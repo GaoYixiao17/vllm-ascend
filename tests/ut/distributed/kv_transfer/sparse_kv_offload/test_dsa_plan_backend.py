@@ -11,12 +11,14 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_plan_backe
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     DsaPlanBackend,
     _npu_cache_geometry,
+    _npu_index_capacity,
 )
 
 
 def make_backend(name="fused_lookup_update"):
     model = SimpleNamespace(
-        hf_text_config=SimpleNamespace(num_hidden_layers=4, index_topk_freq=4, index_skip_topk_offset=1)
+        hf_text_config=SimpleNamespace(num_hidden_layers=4, index_topk_freq=4, index_skip_topk_offset=1),
+        max_model_len=131072,
     )
     config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
     geometry = _npu_cache_geometry(config, 128, name)
@@ -36,6 +38,18 @@ def make_backend(name="fused_lookup_update"):
         async_maintain=False,
         device=torch.device("cpu"),
     )
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "capacity"),
+    [(131072, 131072), (135000, 147456), (1024000, 1032192)],
+)
+def test_npu_index_capacity_uses_lookup_tile_alignment(max_model_len, capacity):
+    assert _npu_index_capacity(max_model_len) == capacity
+
+
+def test_fused_lookup_keeps_fixed_index_capacity():
+    assert _npu_index_capacity(1024000, "fused_lookup_update") == 131072
 
 
 @pytest.mark.parametrize("name", ["turbo_lookup", "fused_lookup_update"])
@@ -200,3 +214,41 @@ def test_fused_lookup_joins_payload_before_mutating_metadata(capturing):
             torch.empty(8),
             torch.empty(2, 32),
         )
+
+
+@pytest.mark.parametrize("enable_c8", [False, True])
+def test_turbo_lookup_uses_compact_plan_for_both_cache_dtypes(enable_c8):
+    backend = make_backend("turbo_lookup")
+    if not enable_c8:
+        backend.topk_buffers_k = [cache.to(torch.bfloat16) for cache in backend.topk_buffers_k]
+    rows, tokens, columns = 8, 8, 32
+    history = torch.zeros((rows, 2048), dtype=torch.int32)
+    membership = torch.zeros((tokens, 2096), dtype=torch.int16)
+    packed = torch.zeros(rows * (2048 + 6) + tokens * (2048 + 7 + columns), dtype=torch.int32)
+    context = SimpleNamespace(capturing=False)
+    with (
+        patch.object(plan_module, "get_forward_context", return_value=context),
+        patch.object(
+            plan_module.torch.ops._C_ascend,
+            "dsa_lookup_prepare_plan",
+            return_value=(history, membership, packed),
+            create=True,
+        ) as lookup,
+    ):
+        plan = backend.prepare_npu_fused_plan(
+            "model.layers.0.self_attn",
+            torch.empty(tokens, 2048, dtype=torch.int32),
+            torch.tensor([4, 8]),
+            torch.tensor([1, 2]),
+            torch.tensor([4096, 4096]),
+            torch.empty(2, columns, dtype=torch.int32),
+        )
+    assert lookup.call_args.args[-1] is True
+    assert plan.control_offset == 2080
+    assert plan.resident_slots is history
+    assert plan.membership.shape == (tokens, 1, 2096)
+    assert plan.block_status.data_ptr() == backend.npu_fused_block_status.data_ptr()
+    assert (plan.resident_layout is not None) == enable_c8
+    if enable_c8:
+        assert plan.resident_layout[0] is None
+        assert plan.resident_layout[2].data_ptr() == backend.npu_qsfa_cache_lengths.data_ptr()

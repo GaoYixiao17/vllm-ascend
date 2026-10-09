@@ -251,6 +251,8 @@ private:
     static constexpr int16_t SELECTION_SPARSE_PLAN_READY_MARKER = 0x5A53;
     static constexpr int16_t SELECTION_EXTERNAL_PLAN_READY_MARKER = 0x5A45;
     static constexpr int16_t SELECTION_DIRECT_LAYOUT_MARKER = 0x5A44;
+    static constexpr int32_t COMPACT_PLAN_CONTROL_OFFSET = 2080;
+    static constexpr int32_t COMPACT_PLAN_STORAGE_COUNT = COMPACT_PLAN_CONTROL_OFFSET + 16;
     static constexpr int16_t SELECTION_PAIRED_COPY_MARKER = 0x5A56;
     static constexpr int32_t SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT = 8;
     static constexpr int32_t SELECTION_MEMBERSHIP_ALIGNMENT_INT16_COUNT =
@@ -460,6 +462,7 @@ __aicore__ inline void SfaOffloadC16VectorService<SfaOffloadC16Traits>::InitSele
     this->selectionStatusStride_ = selectionStatusStride >= minimumStatusStride ?
         selectionStatusStride : minimumStatusStride;
     this->selectionMembershipStride_ =
+        selectionMembershipStride == COMPACT_PLAN_STORAGE_COUNT ||
         selectionMembershipStride >= SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT ?
         selectionMembershipStride : SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT;
     this->enableSelectionUpdate_ = enableSelectionUpdate;
@@ -1306,7 +1309,7 @@ SfaOffloadC16VectorService<SfaOffloadC16Traits>::UseSetResidentSelection() const
         selectionTopkBlockSize_ == 1 && constInfo.sparseBlockSize == 1 &&
         constInfo.sparseBlockCount > 0 && constInfo.sparseBlockCount <= SELECTION_MAX_TOPK &&
         selectionStatusStride_ >= static_cast<int64_t>(constInfo.sparseBlockCount) + 1 &&
-        selectionMembershipStride_ >= SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT;
+        selectionMembershipStride_ >= COMPACT_PLAN_STORAGE_COUNT;
 }
 
 template <typename SfaOffloadC16Traits>
@@ -1699,7 +1702,7 @@ __aicore__ inline bool
 SfaOffloadC16VectorService<SfaOffloadC16Traits>::IsSelectionMembershipMapReady(
     int64_t membershipBase, LocalTensor<int16_t> controlLocal)
 {
-    if (selectionMembershipStride_ < SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT) {
+    if (selectionMembershipStride_ < COMPACT_PLAN_STORAGE_COUNT) {
         return false;
     }
 
@@ -1711,7 +1714,7 @@ SfaOffloadC16VectorService<SfaOffloadC16Traits>::IsSelectionMembershipMapReady(
     DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
     DataCopyPad(controlLocal,
         selectionMembershipMapGm_[membershipBase +
-            SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_COUNT],
+            (selectionMembershipStride_ == COMPACT_PLAN_STORAGE_COUNT ? COMPACT_PLAN_CONTROL_OFFSET : SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_COUNT)],
         controlParams, controlPadParams);
     SetFlag<AscendC::HardEvent::MTE2_S>(0);
     WaitFlag<AscendC::HardEvent::MTE2_S>(0);

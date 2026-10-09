@@ -62,14 +62,18 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
                 (cache_stride >= 8192 + (mtp + 1) * 2049 &&
                  cache_stride < 32768 && cache_stride % 128 == 0)), "invalid plan cache stride");
     const auto options = topk_token_positions.options();
-    auto membership = at::empty({plan_tokens, 16400}, options.dtype(at::kShort));
-    auto indices = at::empty({plan_tokens, 2048}, options);
-    auto table = at::empty({plan_tokens, cache_stride / 128}, options);
-    auto lengths = at::empty({plan_tokens}, options);
-    auto status = at::empty({plan_tokens, 2064}, options);
+    // Compact SFA keeps two half descriptors, signed slots and 16 controls.
+    // Bit 2 selects this layout; low bits retain prepare/invalidate semantics.
+    const bool compact = (prepare_mode & 4) != 0;
+    const int64_t legacy_tokens = compact ? 0 : plan_tokens;
+    auto membership = at::empty({plan_tokens, compact ? 2096 : 16400}, options.dtype(at::kShort));
+    auto indices = at::empty({legacy_tokens, 2048}, options);
+    auto table = at::empty({legacy_tokens, cache_stride / 128}, options);
+    auto lengths = at::empty({legacy_tokens}, options);
+    auto status = at::empty({legacy_tokens, 2064}, options);
     at::Tensor resident_slots = at::empty_like(topk_token_positions);
-    at::Tensor miss_mask = at::empty_like(topk_token_positions);
-    at::Tensor attention_slots = at::empty_like(topk_token_positions);
+    at::Tensor miss_mask = at::empty({compact ? 0 : num_requests, 2048}, options);
+    at::Tensor attention_slots = at::empty({compact ? 0 : num_requests, 2048}, options);
     EXEC_NPU_CMD(aclnnDsaLookup,
                  token_position_to_resident_slot,
                  resident_slot_to_token_position,
@@ -117,11 +121,16 @@ DsaLookupPlanResult dsa_lookup_plan(
         num_requests, mtp, plan_rows, plan_tokens, cache_stride, raw, 0, prepared);
 }
 
+// compact=true returns (history_slots, signed_slot_plan, prepared_metadata).
+// The plan has 32 half-descriptor words, 2048 signed(slot+1) words and 16
+// controls. Positive routes are hits/tail; negative routes require Host fill;
+// zero routes use the range-checked logical TopK to distinguish padding/fallback.
+// Maintain consumes history_slots; it never mutates this payload route.
 std::vector<at::Tensor> dsa_lookup_prepare_plan(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host, bool compact)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
     TORCH_CHECK(topk.dim() == 2 && topk.size(1) == 2048, "raw TopK must be [tokens, 2048]");
@@ -145,7 +154,10 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan(
     auto prepared = at::empty({rows * (2048 + 6) + tokens * (2048 + 7 + table.size(1))}, options);
     auto result = dsa_lookup_plan_impl(index, reverse, free_slots, free_head,
         metadata, expanded, metadata, metadata, metadata, rows, mtp,
-        metadata, tokens, cache_stride, raw, invalidate ? 2 : 1, prepared, write_host);
+        metadata, tokens, cache_stride, raw, (invalidate ? 2 : 1) | (compact ? 4 : 0), prepared, write_host);
+    if (compact) {
+        return {std::get<0>(result), std::get<3>(result), prepared};
+    }
     return {std::get<0>(result), std::get<1>(result), std::get<2>(result), std::get<3>(result),
         std::get<4>(result), std::get<5>(result), std::get<6>(result), std::get<7>(result), prepared};
 }

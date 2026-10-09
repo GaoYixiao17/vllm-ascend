@@ -29,9 +29,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend impo
     DsaPlanBackend,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
-    DSA_INDEX_CAPACITY as DSA_INDEX_CAPACITY,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     DSA_RESIDENT_SLOTS as DSA_RESIDENT_SLOTS,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
@@ -42,6 +39,9 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend impo
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     _npu_cache_geometry as _npu_cache_geometry,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    _npu_index_capacity as _npu_index_capacity,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     _npu_layer_groups as _npu_layer_groups,
@@ -192,7 +192,7 @@ def allocate_kv_offload_topk_profile_buffers(
             len(groups)
             * pools
             * (
-                DSA_INDEX_CAPACITY
+                _npu_index_capacity(vllm_config.model_config.max_model_len, sparse_kv_offload_config.lookup_backend)
                 + slots
                 + (DSA_TOPK if fused else width * DSA_TOPK)
                 + (DSA_FREE_HEAD_SEGMENT_STRIDE if fused else width * 2 * DSA_FREE_HEAD_SEGMENT_STRIDE)

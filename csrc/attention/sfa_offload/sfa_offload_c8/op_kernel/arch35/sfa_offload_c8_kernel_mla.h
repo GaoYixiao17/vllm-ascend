@@ -65,6 +65,7 @@ public:
 
 private:
     __aicore__ inline void ProcessMainLoop();
+    __aicore__ inline bool ClipOffloadTopkPadding(RunParamStr &runParam);
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
     __gm__ uint8_t *sparseIndices, __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
     __gm__ uint8_t *workspace, const SfaOffloadC8TilingDataMla *__restrict tiling, TPipe *tPipe);
@@ -101,6 +102,9 @@ private:
     __gm__ int32_t *actualSeqQlenAddr = nullptr;
 
     GlobalTensor<int32_t> actualSeqLengthsQGm;
+    GlobalTensor<int32_t> offloadTopkGm;
+    GlobalTensor<OUTPUT_T> offloadAttentionGm;
+    bool hasOffloadPlan = false;
     uint32_t usedCoreNum = 0U;
 
     /* workspace 空间 */
@@ -147,6 +151,7 @@ __aicore__ inline void SfaOffloadC8Mla<CubeBlockType, VecBlockType>::Init(
     constInfo.s2BaseSize = 128;
 
     this->pipe = tPipe;
+    offloadAttentionGm.SetGlobalBuffer(reinterpret_cast<__gm__ OUTPUT_T *>(attentionOut));
     vecBlock.InitVecBlock(tPipe, this->tilingData, this->sharedParams, this->aicIdx, constInfo.subBlockIdx, actualSeqLengthsQ, actualSeqLengths);
     if ASCEND_IS_AIV {
         constInfo.bSize = this->sharedParams.bSize;
@@ -181,6 +186,10 @@ __aicore__ inline void SfaOffloadC8Mla<CubeBlockType, VecBlockType>::InitOffload
     __gm__ uint8_t *offloadQuery, __gm__ uint8_t *offloadMembership,
     __gm__ uint8_t *hostBlockTable, __gm__ uint8_t *stablePrefixLens)
 {
+    hasOffloadPlan = offloadQuery != nullptr && offloadMembership != nullptr;
+    if (hasOffloadPlan) {
+        offloadTopkGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(offloadQuery));
+    }
     if ASCEND_IS_AIV {
         vecBlock.InitOffload(offloadQuery, offloadMembership, hostBlockTable, stablePrefixLens);
     }
@@ -489,6 +498,37 @@ __aicore__ inline void SfaOffloadC8Mla<CubeBlockType, VecBlockType>::Process()
 }
 
 template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline bool
+SfaOffloadC8Mla<CubeBlockType, VecBlockType>::ClipOffloadTopkPadding(RunParamStr &runParam)
+{
+    if (!hasOffloadPlan) { return false; }
+    const int64_t rowStart = LAYOUT_T == SFAC8_LAYOUT::TND ?
+        (runParam.boIdx == 0 ? 0 : actualSeqQlenAddr[runParam.boIdx - 1]) :
+        runParam.boIdx * constInfo.s1Size;
+    const int64_t base = (rowStart + runParam.cubeSOuterOffset) * constInfo.sparseBlockCount;
+    uint32_t end = runParam.s2LineEndIdx;
+    // TopK pads its valid prefix with -1. Full rows need only the last-entry
+    // check; padded rows must not read unwritten KV workspace in later tiles.
+    if (end != 0 && offloadTopkGm.GetValue(base + end - 1) < 0) {
+        uint32_t begin = 0;
+        while (begin < end) {
+            const uint32_t middle = begin + (end - begin) / 2;
+            if (offloadTopkGm.GetValue(base + middle) >= 0) { begin = middle + 1; }
+            else { end = middle; }
+        }
+        runParam.s2LineEndIdx = end;
+        runParam.kvLoopEndIdx = CeilDiv(end, constInfo.s2BaseSize);
+        runParam.s2LoopEndIdx = runParam.kvLoopEndIdx;
+    }
+    if (end != 0) { return false; }
+    if ASCEND_IS_AIV {
+        matmul::InitOutput<OUTPUT_T>(offloadAttentionGm[runParam.attentionOutOffset],
+            runParam.halfMRealSize * constInfo.dSizeV, 0);
+    }
+    return true;
+}
+
+template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SfaOffloadC8Mla<CubeBlockType, VecBlockType>::ProcessMainLoop()
 {
     bool hasLoad = aicIdx < usedCoreNum;
@@ -567,6 +607,9 @@ __aicore__ inline void SfaOffloadC8Mla<CubeBlockType, VecBlockType>::ProcessMain
                     runParam, this->constInfo, gS1Index, this->actualSeqQlenAddr);
                 bool s2NoNeedCalc =
                     ComputeS2LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo);
+                if (!s1NoNeedCalc && !s2NoNeedCalc) {
+                    s2NoNeedCalc = ClipOffloadTopkPadding(runParam);
+                }
                 // s1和s2有任意一个不需要算, 则continue, 如果是当前核最后一次循环，则补充计算taskIdx+2的部分
                 if (s1NoNeedCalc || s2NoNeedCalc) {
                     continue;

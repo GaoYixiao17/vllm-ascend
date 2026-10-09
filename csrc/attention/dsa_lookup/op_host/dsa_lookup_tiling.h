@@ -7,6 +7,7 @@ namespace optiling {
 BEGIN_TILING_DATA_DEF(DsaLookupTilingData)
 TILING_DATA_FIELD_DEF(uint32_t, numRequests);
 TILING_DATA_FIELD_DEF(uint32_t, poolCapacity);
+TILING_DATA_FIELD_DEF(uint32_t, indexWidth);
 TILING_DATA_FIELD_DEF(uint32_t, rowsPerRequest);
 TILING_DATA_FIELD_DEF(uint32_t, rowsPerGroup);
 TILING_DATA_FIELD_DEF(uint32_t, slotCount);

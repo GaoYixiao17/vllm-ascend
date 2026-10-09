@@ -211,6 +211,8 @@ private:
 
     static constexpr int16_t SELECTION_EXTERNAL_PLAN_READY_MARKER = 0x5A45;
     static constexpr int16_t SELECTION_DIRECT_LAYOUT_MARKER = 0x5A44;
+    static constexpr int32_t COMPACT_PLAN_CONTROL_OFFSET = 2080;
+    static constexpr int32_t COMPACT_PLAN_STORAGE_COUNT = COMPACT_PLAN_CONTROL_OFFSET + 16;
     static constexpr int32_t SELECTION_MEMBERSHIP_CONTROL_OFFSET = 16384;
     static constexpr int32_t SELECTION_MEMBERSHIP_STORAGE_COUNT = 16400;
     static constexpr int32_t SELECTION_PLAN_LOCAL_OFFSET = 16;
@@ -418,7 +420,10 @@ SfaOffloadC16VectorService<TEMPLATE_ARGS>::PrepareExternalSelectionPlan(
     selectionDirectRowStride = 0;
     selectionPlanOffset = 0;
     logicalSelectionRow = GetSelectionRow(runInfo, constInfo);
-    if (selectionMembershipStride < SELECTION_MEMBERSHIP_STORAGE_COUNT ||
+    const int64_t controlOffset = selectionMembershipStride == COMPACT_PLAN_STORAGE_COUNT ?
+        COMPACT_PLAN_CONTROL_OFFSET : SELECTION_MEMBERSHIP_CONTROL_OFFSET;
+    if ((selectionMembershipStride != COMPACT_PLAN_STORAGE_COUNT &&
+         selectionMembershipStride < SELECTION_MEMBERSHIP_STORAGE_COUNT) ||
         logicalSelectionRow < 0) {
         return false;
     }
@@ -432,7 +437,7 @@ SfaOffloadC16VectorService<TEMPLATE_ARGS>::PrepareExternalSelectionPlan(
     DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
     int64_t membershipBase = logicalSelectionRow * selectionMembershipStride;
     DataCopyPad(controlLocal,
-        selectionMembershipMapGm[membershipBase + SELECTION_MEMBERSHIP_CONTROL_OFFSET],
+        selectionMembershipMapGm[membershipBase + controlOffset],
         controlParams, controlPadParams);
     SetFlag<HardEvent::MTE2_S>(mte2ToSPlan);
     WaitFlag<HardEvent::MTE2_S>(mte2ToSPlan);
@@ -448,7 +453,7 @@ SfaOffloadC16VectorService<TEMPLATE_ARGS>::PrepareExternalSelectionPlan(
     int64_t planOffset = static_cast<int64_t>(controlLocal.GetValue(3));
     if (controlLocal.GetValue(1) != SELECTION_EXTERNAL_PLAN_READY_MARKER ||
         planCount < chunkPlanStart + runInfo.s2RealSize || planOffset < 0 ||
-        planOffset + planCount > SELECTION_MEMBERSHIP_CONTROL_OFFSET) {
+        planOffset + planCount > controlOffset) {
         return false;
     }
 

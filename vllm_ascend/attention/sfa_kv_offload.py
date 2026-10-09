@@ -1024,61 +1024,37 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if attn_metadata.num_prefills:
             manager.inject_npu_current_kv(layer_name, plan, num_tokens)
         host_k, host_v = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        offload_inputs = {}
         if self.enable_sparse_sfa_c8:
             assert plan.resident_layout is not None
             indices, block_table, lengths = plan.resident_layout
-            attn_output = self._require_custom_op("npu_kv_quant_sparse_flash_attention_offload")(
-                query=torch.cat((ql_nope_decode, q_pe_decode), dim=-1),
-                key=selection_k.unsqueeze(2),
-                value=selection_k.unsqueeze(2),
-                sparse_indices=indices,
-                scale_value=self.scale,
-                key_quant_mode=2,
-                value_quant_mode=2,
-                block_table=block_table,
-                actual_seq_lengths_query=common.full_q_actual_seq,
-                actual_seq_lengths_kv=lengths,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=3,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=self.sfa_qsfa_tile_size,
-                rope_head_dim=self.qk_rope_head_dim,
-                offload_query=plan.topk,
-                offload_membership=plan.membership,
-                host_block_table=common.full_kv_block_table,
-                stable_prefix_lens=common.stable_prefix_lens,
-                host_kv_address=host_k.data_ptr(),
-                host_block_count=host_k.shape[0],
-                membership_control_offset=FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
-                output_tokens=output_tokens,
-            )[0]
+            query = torch.cat((ql_nope_decode, q_pe_decode), dim=-1)
+            offload_inputs.update(resident_indices=indices, resident_seq_lengths=lengths)
         else:
-            selection_v = selection_v.view(-1, self.block_size, selection_v.shape[-1])
-            fused_op = self._require_custom_op("npu_fused_sparse_attention_overlap")
-            attn_output = fused_op(
-                query=ql_nope_decode,
+            query = ql_nope_decode
+            block_table = plan.block_table
+            offload_inputs.update(
                 query_rope=q_pe_decode,
-                output_tokens=output_tokens,
-                selection_k_rope=selection_v,
-                selection_kv_cache=selection_k,
-                selection_kv_block_table=plan.block_table,
-                selection_kv_block_status=plan.block_status,
-                selection_membership_map=plan.membership,
-                selection_topk_indices=plan.topk.unsqueeze(1),
-                full_k_rope=self._flatten_pa_cache(host_v).contiguous(),
-                full_kv_cache=self._flatten_pa_cache(host_k).contiguous(),
-                full_kv_block_table=common.full_kv_block_table,
-                full_kv_actual_seq=common.full_kv_actual_seq,
-                full_q_actual_seq=common.full_q_actual_seq,
-                scale_value=self.scale,
-                sparse_block_size=1,
-                selection_topk_block_size=1,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=3,
+                kv_cache_rope=selection_v.view(-1, self.block_size, selection_v.shape[-1]),
+                host_kv_cache_rope=self._flatten_pa_cache(host_v),
             )
+        attn_output = self._require_custom_op("sfa_offload")(
+            query=query,
+            kv_cache=selection_k,
+            host_kv_cache=self._flatten_pa_cache(host_k),
+            topk_indices=plan.topk,
+            membership=plan.membership,
+            block_table=block_table,
+            block_status=plan.block_status,
+            host_block_table=common.full_kv_block_table,
+            actual_seq_lengths_query=common.full_q_actual_seq,
+            actual_seq_lengths_kv=common.full_kv_actual_seq,
+            stable_prefix_lens=common.stable_prefix_lens,
+            scale_value=self.scale,
+            membership_control_offset=plan.control_offset,
+            output_tokens=output_tokens,
+            **offload_inputs,
+        )
         manager.finish_npu_fused_layer(layer_name, plan)
         return self._pad_to_input_tokens(attn_output, output_tokens)
 

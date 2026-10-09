@@ -321,6 +321,11 @@ __aicore__ inline void SfaOffloadC16MatmulService<TEMPLATE_ARGS>::IterateBmm2SFA
         mm2ResL0C.GetTensor<T>(),
         param);
 
+    // Finish all BMM2 N tiles before the next tile loads shared L0 buffers.
+    const auto bmm2ToMte1Id = GetTPipePtr()->FetchEventID(HardEvent::M_MTE1);
+    SetFlag<HardEvent::M_MTE1>(bmm2ToMte1Id);
+    WaitFlag<HardEvent::M_MTE1>(bmm2ToMte1Id);
+
     inputRightBuf.SetCrossCore();   // Release KV here because it remains in use until BMM2
 
     mm2ResL0C.Set<HardEvent::M_FIX>();  // Notify

@@ -92,6 +92,62 @@ comparisons at each batch size. Full HBM and both offload routes also match at
 BS2 and BS3. These checks establish repeatability for this input; they are not
 a general model accuracy certification.
 
+## 128K Offload Scaling
+
+A separate 128K run measures offload capacity and TPOT at BS1, BS2, BS3,
+BS4, BS8, and BS12 per card. It uses the same model, 16 A3 devices,
+TP1/DP16/EP16, packed C8 KV, MTP3, and `turbo_lookup` path as the 64K run.
+The 128K-specific service options are:
+
+```text
+--max-model-len 135000
+--max-num-seqs 12
+--max-num-batched-tokens 48
+--gpu-memory-utilization 0.96
+--kv-cache-dtype int8
+--attention-config '{"indexer_kv_dtype": "int8"}'
+--additional-config '{"enable_fused_mc2": 0,
+  "sparse_kv_offload_config": {"enabled": true,
+  "lookup_backend": "turbo_lookup", "async_maintain": true,
+  "keep_device_kv_cache": false, "dram_size_per_dp_GB": 16,
+  "topk_buffer_size": 4096}}'
+--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY",
+  "cudagraph_capture_sizes": [1, 2, 3, 4, 8, 12, 16, 32, 48]}'
+```
+
+Each request has 131,072 prompt tokens and generates 512 tokens with EOS
+ignored. The restore sequence first loads the shared variant-0 prefix on all
+16 DP ranks, then loads each request's variant tail. Every batch size uses the
+same fixed request distribution: variants 8 and 9 are each 12.5%, and variants
+10 and 11 are each 37.5%. This keeps the MTP acceptance workload close to 80%
+without selecting a different prompt mix for each batch size.
+
+The 128K TPOT is the vLLM server-side
+`request_time_per_output_token_seconds` metric. This avoids a client-side
+measurement artifact at BS12, where the HTTP frontend can deliver many output
+token IDs in one SSE event. The server TPOT differs from decode time divided by
+generated tokens by less than 0.1 ms/token in every measured round. Aggregate
+TPS is the total completion throughput across all 16 DP ranks. Per-card TPS is
+aggregate TPS divided by 16.
+
+One warmup round is excluded at each batch size. The following values are the
+three measured rounds and their mean:
+
+| BS/card | TPOT rounds (ms/token) | Mean TPOT (ms/token) | Aggregate TPS | Per-card TPS | MTP acceptance |
+|---:|---|---:|---:|---:|---:|
+| 1 | 21.581 / 21.409 / 21.330 | 21.440 | 581.3 | 36.3 | 81.859% |
+| 2 | 23.198 / 22.796 / 23.352 | 23.115 | 1033.3 | 64.6 | 79.902% |
+| 3 | 24.844 / 24.299 / 24.652 | 24.598 | 1406.3 | 87.9 | 79.992% |
+| 4 | 25.155 / 25.607 / 26.062 | 25.608 | 1658.0 | 103.6 | 78.937% |
+| 8 | 33.396 / 34.294 / 34.321 | 34.003 | 2483.2 | 155.2 | 79.025% |
+| 12 | 40.545 / 39.910 / 40.130 | 40.195 | 3035.4 | 189.7 | 82.778% |
+
+All 18 measured rounds complete 512 output tokens per request, and all 16 DP
+ranks reach the requested local batch size. Mean MTP acceptance across the six
+batch sizes is 80.58%. The largest within-batch TPOT range is 0.925 ms/token.
+Full HBM is not measured at 128K because this configuration is intended to
+validate the offload capacity curve.
+
 ## Operator Breakdown
 
 The HBM profile is BS3 with Graph12. Both offload profiles are BS12 with
@@ -202,6 +258,8 @@ not retained.
 - Reduced-model profiles: `/tmp/dsa-r25-reduced-profile`,
   `/tmp/dsa-gather24-reduced-profile`, `/tmp/dsa-gather12-reduced-profile`,
   and `/tmp/dsa-gather8-reduced-profile`.
+- 128K formal summary:
+  `/tmp/dsa-128k-weighted-v8-v11-formal-summary.json`.
 
 ## Selection and Validation Status
 

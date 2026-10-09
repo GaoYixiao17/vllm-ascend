@@ -51,6 +51,13 @@ public:
     }
     __aicore__ inline void CommitOffloadCurrentKv(const RunInfo &runInfo, int64_t row);
     __aicore__ inline void LoadOffloadTileMetadata(const RunInfo &runInfo, int64_t topkBase);
+    __aicore__ inline void PrefetchSharedMisses(uint32_t activeVectorCores);
+    __aicore__ inline bool HasSharedMissPlan() {
+        constexpr int16_t ROW_PRIVATE_PLAN = 0x5A52;
+        const auto &params = tilingData->baseParams;
+        return params.hostKvAddress != 0 &&
+            offloadMembershipGm_.GetValue(params.membershipControlOffset + 7) != ROW_PRIVATE_PLAN;
+    }
 
     __aicore__ inline void ProcessVec1L(const RunInfo &info);
     __aicore__ inline void ProcessVec2L(const RunInfo &info);
@@ -192,7 +199,9 @@ private:
     GlobalTensor<KV_T> keyGm_;
     GlobalTensor<int32_t> topkGm_;
     GlobalTensor<int32_t> kvValidSizeGm_;
+    static constexpr int64_t COMPACT_PLAN_CONTROL_OFFSET = 2080;
     bool hostFallbackEnabled_ = false;
+    int64_t offloadPoolBase_ = 0;
 
     // ================================Local Buffer区====================================
     TBuf<> inputBuff1;  // 32K * 2
@@ -239,6 +248,113 @@ private:
     }
 
 };
+
+// Install payloads shared by several MTP rows before any row starts attention.
+// Lookup emits only one rank per canonical slot, so this phase removes repeated
+// Host reads while unique misses keep the existing overlapped path.
+template <typename SFAC8T>
+__aicore__ inline void SFAC8VectorService<SFAC8T>::PrefetchSharedMisses(uint32_t activeVectorCores)
+{
+    if (tilingData->baseParams.hostKvAddress == 0 || constInfo.sparseBlockCount != 2048U) {
+        return;
+    }
+    constexpr int64_t PLAN_SHARED_PREFETCH_RANKS = 10240;
+    constexpr int64_t MISS_DESCRIPTOR_DELTA = -2080;
+    constexpr int16_t SHARED_PREFETCH_READY = 0x5A51;
+    constexpr uint32_t ROW_BYTES = 656;
+    constexpr uint32_t ROW_BUFFER_BYTES = 672;
+    constexpr uint32_t MAX_PREFETCH_LANES = 4;
+    constexpr uint32_t ROWS_PER_BUFFER = INPUT1_BUFFER_OFFSET / ROW_BUFFER_BYTES;
+    const auto &params = tilingData->baseParams;
+    if (activeVectorCores == 0U) {
+        return;
+    }
+    constexpr uint32_t MIN_PREFETCH_LANES = 2;
+    const uint32_t prefetchLanes =
+        activeVectorCores >= MAX_PREFETCH_LANES && activeVectorCores % MAX_PREFETCH_LANES == 0U ?
+        MAX_PREFETCH_LANES : MIN_PREFETCH_LANES;
+    const uint32_t prefetchGroups = activeVectorCores / prefetchLanes;
+    const uint32_t core = GetBlockIdx();
+    const uint32_t group = core / prefetchLanes;
+    const uint32_t lane = core % prefetchLanes;
+    DataCopyExtParams copy{1, ROW_BYTES, 0, 0, 0};
+    DataCopyPadExtParams<KV_T> hostPad{true, 0, 16, 0};
+    for (uint32_t row = group; row < constInfo.qSeqSize; row += prefetchGroups) {
+        const int64_t rowBase = static_cast<int64_t>(row) * params.membershipRowStride;
+        const int64_t control = rowBase + params.membershipControlOffset;
+        const int32_t prefix = stablePrefixGm_.GetValue(row);
+        for (uint32_t half = 0; half < 2U; ++half) {
+            const int64_t descriptor = control + MISS_DESCRIPTOR_DELTA + half * 16U;
+            if (offloadMembershipGm_.GetValue(descriptor + 4) != SHARED_PREFETCH_READY) {
+                continue;
+            }
+            const uint32_t count = static_cast<uint16_t>(
+                offloadMembershipGm_.GetValue(descriptor + 3));
+            uint32_t nextItem = lane;
+            uint32_t batchIndex = 0;
+            while (nextItem < count) {
+                const uint32_t ping = batchIndex & 1U;
+                if (batchIndex >= 2U) {
+                    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ping);
+                }
+                uint32_t batchRows = 0;
+                uint32_t item = nextItem;
+                for (; item < count && batchRows < ROWS_PER_BUFFER;
+                    item += prefetchLanes, ++batchRows) {
+                    const uint32_t localRank = static_cast<uint16_t>(offloadMembershipGm_.GetValue(
+                        rowBase + PLAN_SHARED_PREFETCH_RANKS + half * 1024U + item));
+                    const uint32_t rank = half * 1024U + localRank;
+                    const int32_t token = offloadQueryGm_.GetValue(
+                        static_cast<uint64_t>(row) * constInfo.sparseBlockCount + rank);
+                    const int32_t encoded = offloadMembershipGm_.GetValue(
+                        control - constInfo.sparseBlockCount + rank);
+                    if (token < 0 || token >= prefix || encoded <= 0) {
+                        AscendC::Trap();
+                        return;
+                    }
+                    const int32_t slot = encoded - 1;
+                    const int64_t hostColumn = token / constInfo.kvCacheBlockSize;
+                    const int64_t hotColumn = slot / constInfo.kvCacheBlockSize;
+                    if (hostColumn >= params.hostTableColumns || hotColumn >= constInfo.maxBlockNumPerBatch) {
+                        AscendC::Trap();
+                        return;
+                    }
+                    const int32_t hostPage = hostBlockTableGm_.GetValue(
+                        static_cast<uint64_t>(row) * params.hostTableColumns + hostColumn);
+                    const int32_t hotPage = blkTableGm_.GetValue(
+                        static_cast<uint64_t>(row) * constInfo.maxBlockNumPerBatch + hotColumn);
+                    if (hostPage < 0 || hostPage >= params.hostBlockCount || hotPage < 0) {
+                        AscendC::Trap();
+                        return;
+                    }
+                    const int64_t hostRow = static_cast<int64_t>(hostPage) * constInfo.kvCacheBlockSize +
+                        token % constInfo.kvCacheBlockSize;
+                    const int32_t hotRow = hotPage * static_cast<int32_t>(constInfo.kvCacheBlockSize) +
+                        slot % static_cast<int32_t>(constInfo.kvCacheBlockSize);
+                    v0ValidSizeUb_.SetValue(ping * ROWS_PER_BUFFER + batchRows, hotRow);
+                    DataCopyPad(kvMergUb_[ping * INPUT1_BUFFER_OFFSET + batchRows * ROW_BUFFER_BYTES],
+                        hostKvGm_[hostRow * ROW_BYTES], copy, hostPad);
+                }
+                SetFlag<AscendC::HardEvent::MTE2_MTE3>(ping);
+                WaitFlag<AscendC::HardEvent::MTE2_MTE3>(ping);
+                for (uint32_t i = 0; i < batchRows; ++i) {
+                    const int32_t hotRow = v0ValidSizeUb_.GetValue(ping * ROWS_PER_BUFFER + i);
+                    DataCopyPad(keyGm_[static_cast<int64_t>(hotRow) * ROW_BYTES],
+                        kvMergUb_[ping * INPUT1_BUFFER_OFFSET + i * ROW_BUFFER_BYTES], copy);
+                }
+                SetFlag<AscendC::HardEvent::MTE3_MTE2>(ping);
+                nextItem = item;
+                ++batchIndex;
+            }
+            if (batchIndex != 0U) {
+                WaitFlag<AscendC::HardEvent::MTE3_MTE2>((batchIndex - 1U) & 1U);
+                if (batchIndex > 1U) {
+                    WaitFlag<AscendC::HardEvent::MTE3_MTE2>((batchIndex - 2U) & 1U);
+                }
+            }
+        }
+    }
+}
 
 template <typename SFAC8T> __aicore__ inline void SFAC8VectorService<SFAC8T>::InitBuffers(TPipe *pipe)
 {
@@ -667,9 +783,19 @@ __aicore__ inline void SFAC8VectorService<SFAC8T>::GetRealS2Idx(int64_t s2GmOffs
         realS2Idx = -1;
         return;
     }
-    const int32_t topk = offloadTileLoaded_ ?
-        v0ValidSizeUb_.GetValue(OFFLOAD_TOPK_OFFSET + s2GmOffset) :
-        topkGm_.GetValue(topkGmBaseOffset + qsfaTopkGmIdx);
+    int32_t topk;
+    if (tilingData->baseParams.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET) {
+        const int32_t encoded = v0ValidSizeUb_.template ReinterpretCast<int16_t>().GetValue(
+            OFFLOAD_MEMBER_OFFSET + s2GmOffset);
+        // Zero routes retain Host fallback eligibility; invalid TopK is
+        // rejected by CopyInSingleKv before any payload is read.
+        topk = encoded == 0 ?
+            (v0ValidSizeUb_.GetValue(OFFLOAD_QUERY_OFFSET + s2GmOffset) < 0 ? -1 : 0) :
+            (encoded < 0 ? -encoded : encoded) - 1;
+    } else {
+        topk = offloadTileLoaded_ ? v0ValidSizeUb_.GetValue(OFFLOAD_TOPK_OFFSET + s2GmOffset) :
+            topkGm_.GetValue(topkGmBaseOffset + qsfaTopkGmIdx);
+    }
     realS2Idx = topk * static_cast<int64_t>(constInfo.sparseBlockSize) +
                 static_cast<int64_t>((s2GmOffset + runInfo.s2Idx * constInfo.s2BaseSize) % constInfo.sparseBlockSize);
 }
@@ -680,6 +806,10 @@ __aicore__ inline int64_t SFAC8VectorService<SFAC8T>::GetKeyBNBOffset(int64_t re
 {
     if (realS2Idx < 0 || realS2Idx >= s2IdLimit) {
         return -1;
+    }
+    const auto &params = tilingData->baseParams;
+    if (params.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET) {
+        return offloadPoolBase_ + realS2Idx;
     }
     int64_t realKeyBNBOffset = 0;
     if constexpr (PAGE_ATTENTION) {
@@ -1033,8 +1163,10 @@ __aicore__ inline void SFAC8VectorService<SFAC8T>::LoadOffloadTileMetadata(
     DataCopyPad(v0ValidSizeUb_.template ReinterpretCast<int16_t>()[OFFLOAD_MEMBER_OFFSET],
         offloadMembershipGm_[memberBase + tileRank],
         DataCopyExtParams{1, tileRows * static_cast<uint32_t>(sizeof(int16_t)), 0, 0, 0}, memberPad);
+    if (params.membershipControlOffset != COMPACT_PLAN_CONTROL_OFFSET) {
     DataCopyPad(v0ValidSizeUb_[OFFLOAD_TOPK_OFFSET], topkGm_[topkBase + tileRank],
         DataCopyExtParams{1, tileRows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0}, indexPad);
+    }
     DataCopyPad(v0ValidSizeUb_[OFFLOAD_QUERY_OFFSET], offloadQueryGm_[topkBase + tileRank],
         DataCopyExtParams{1, tileRows * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0}, indexPad);
     SetFlag<AscendC::HardEvent::MTE2_S>(0);
@@ -1089,6 +1221,8 @@ __aicore__ inline void SFAC8VectorService<SFAC8T>::MergeKv(const RunInfo &runInf
             AscendC::Trap();
             return;
         }
+        offloadPoolBase_ = static_cast<int64_t>(offloadMembershipGm_.GetValue(control + 4)) *
+            offloadMembershipGm_.GetValue(control + 6);
         CommitOffloadCurrentKv(runInfo, row);
         constexpr int64_t MISS_DESCRIPTOR_DELTA = -2080;
         constexpr int16_t MISS_READY = 0x5A4E;
@@ -1100,7 +1234,8 @@ __aicore__ inline void SFAC8VectorService<SFAC8T>::MergeKv(const RunInfo &runInf
     } else {
         hostFallbackEnabled_ = false;
     }
-    if (tilingData->baseParams.hostKvAddress != 0 && hostFallbackEnabled_) {
+    if (tilingData->baseParams.hostKvAddress != 0 &&
+        (hostFallbackEnabled_ || tilingData->baseParams.membershipControlOffset == COMPACT_PLAN_CONTROL_OFFSET)) {
         SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         LoadOffloadTileMetadata(runInfo, topkGmBaseOffset);
