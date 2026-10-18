@@ -1485,6 +1485,8 @@ class SparseKVOffloadConfig:
     topk: int = dataclasses.field(default=0, init=False)
     # Overlap metadata-only Maintain with fused KV reads; join at group end.
     async_maintain: bool = False
+    # Load each IndexShare follower's historical misses before its SFA.
+    prefetch_indexshare_kv: bool = False
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1492,6 +1494,8 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if self.prefetch_indexshare_kv and self.lookup_backend == "cpu":
+            raise ValueError("IndexShare prefetch requires an NPU Lookup backend")
         if self.async_maintain and self.lookup_backend != "turbo_lookup":
             raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='turbo_lookup'")
         return self

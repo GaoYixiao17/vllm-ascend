@@ -1024,6 +1024,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if attn_metadata.num_prefills:
             manager.inject_npu_current_kv(layer_name, plan, num_tokens)
         host_k, host_v = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        prefetch = getattr(manager, "indexshare_prefetch", None)
+        membership = plan.membership if prefetch is None else prefetch.consume(layer_name, plan)
         offload_inputs = {}
         if self.enable_sparse_sfa_c8:
             assert plan.resident_layout is not None
@@ -1043,7 +1045,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             kv_cache=selection_k,
             host_kv_cache=self._flatten_pa_cache(host_k),
             topk_indices=plan.topk,
-            membership=plan.membership,
+            membership=membership,
             block_table=block_table,
             block_status=plan.block_status,
             host_block_table=common.full_kv_block_table,
@@ -1055,6 +1057,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             output_tokens=output_tokens,
             **offload_inputs,
         )
+        if prefetch is not None:
+            prefetch.submit_next(layer_name, plan)
         manager.finish_npu_fused_layer(layer_name, plan)
         return self._pad_to_input_tokens(attn_output, output_tokens)
 

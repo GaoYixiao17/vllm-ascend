@@ -49,6 +49,7 @@
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/sfa_offload/sfa_offload_torch_adpt.h"
+#include "attention/dsa_kv_gather/dsa_kv_gather_torch_adpt.h"
 #include "attention/lightning_indexer_quant/lightning_indexer_quant_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule/recurrent_gated_delta_rule_torch_adpt.h"
@@ -3844,5 +3845,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int output_tokens=0) -> Tensor"
     );
     ops.impl("sfa_offload", torch::kPrivateUse1, &vllm_ascend::sfa_offload);
+    ops.def("dsa_kv_gather(Tensor query, Tensor membership, Tensor prefix, Tensor table, "
+            "Tensor(a!) key, Tensor(b!) value, Tensor host_key, Tensor host_value, Tensor(c!) ready, "
+            "int page_size, int control, int cores=32) -> Tensor(c!)");
+    ops.impl("dsa_kv_gather", torch::kPrivateUse1, &vllm_ascend::dsa_kv_gather);
 }
 #endif

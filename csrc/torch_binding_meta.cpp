@@ -2509,6 +2509,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
     ops.impl("sfa_offload", &vllm_ascend::meta::sfa_offload_meta);
+    ops.impl("dsa_kv_gather", [](
+        const at::Tensor& query, const at::Tensor& membership, const at::Tensor& prefix,
+        const at::Tensor& table, at::Tensor& key, at::Tensor& value,
+        const at::Tensor& host_key, const at::Tensor& host_value, at::Tensor& ready,
+        int64_t page_size, int64_t control, int64_t cores) { return ready; });
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
     // Moe_gating_top_k

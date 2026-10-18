@@ -318,3 +318,102 @@ def test_enqueued_planner_callback_survives_graph_replays(sparse_kv_ops):
     finally:
         graph.reset()
         torch_npu.npu.synchronize()
+
+
+@pytest.fixture(scope="module")
+def indexshare_host_pool():
+    if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "dsa_kv_gather"):
+        pytest.skip("IndexShare Gather custom op is unavailable")
+    offload = pytest.importorskip("memfabric_hybrid").offload
+    torch.npu.set_device(0)
+    config = offload.OffloadConfig()
+    config.device_id = 0
+    config.rank_id = 0
+    config.world_size = 1
+    config.scene = offload.Scene.LOCAL
+    config.reserve_size = config.alloc_size = 128 * 1024 * 1024
+    assert offload.initialize(config) == 0
+    return offload
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("control", [2080, 16384])
+def test_indexshare_prefetch_payload_and_changed_input_graph(dtype, control, indexshare_host_pool):
+    page, rows, topk_width = 128, 3, 2048
+    width, rope_width = (656, 0) if dtype == torch.int8 else (512, 64)
+    host_k = indexshare_host_pool.empty((2, page, width), dtype=dtype)
+    host_v = (
+        indexshare_host_pool.empty((2, page, rope_width), dtype=dtype)
+        if rope_width
+        else torch.empty((2, page, 0), dtype=dtype)
+    )
+    host_k.copy_(torch.arange(host_k.numel()).reshape(host_k.shape).remainder(31).to(dtype))
+    host_v.fill_(7)
+    hot_k = torch.full((2, page, width), -3, dtype=dtype, device="npu")
+    hot_v = torch.full((2, page, rope_width), -3, dtype=dtype, device="npu")
+    topk = torch.full((rows, topk_width), -1, dtype=torch.int32, device="npu")
+    topk[:, :8] = torch.tensor([[4, 4, 7, 99, 101, -1, 0, 2], [5, 6, 9, 79, 85, -1, 0, 2], [-1] * 8]).npu()
+    member = torch.zeros((rows, 1, control + 16), dtype=torch.int16, device="npu")
+    member[:, 0, control - topk_width : control - topk_width + 8] = torch.tensor(
+        [[-1, -1, -3, 4, -4, 0, 5, 0], [-1, -2, -3, 4, -4, 0, 5, 0], [0] * 8], dtype=torch.int16, device="npu"
+    )
+    historical_ranks = [0, 1, 2, 16, 255, 2047]
+    for rank in historical_ranks[3:]:
+        topk[:2, rank] = topk[:2, 2]
+        member[:2, 0, control - topk_width + rank] = -3
+    member[:, 0, control + 4] = torch.tensor([0, 1, 0], device="npu")
+    member[:, 0, control + 6] = page
+    table = torch.tensor([[1], [0], [0]], dtype=torch.int32, device="npu")
+    prefix = torch.tensor([100, 80, 0], dtype=torch.int32, device="npu")
+    original = member.clone()
+    ready = torch.empty_like(member)
+    stream = torch.npu.Stream()
+
+    def run():
+        stream.wait_event(torch.npu.current_stream().record_event())
+        with torch.npu.stream(stream):
+            torch.ops._C_ascend.dsa_kv_gather(
+                topk, member, prefix, table, hot_k, hot_v, host_k, host_v, ready, page, control, 32
+            )
+            event = stream.record_event()
+        torch.npu.current_stream().wait_event(event)
+
+    def check():
+        expected = original.cpu()
+        body = expected[:, 0, control - topk_width : control]
+        body[:2, historical_ranks] *= -1
+        expected[:, 0, control + 7] = 0x5A52
+        torch.testing.assert_close(ready.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(member, original, rtol=0, atol=0)
+        for row, slot, rank in [(0, 0, 0), (0, 2, 2), (1, 0, 0), (1, 1, 1), (1, 2, 2)]:
+            token, physical_page = int(topk.cpu()[row, rank]), int(table.cpu()[row, 0])
+            torch.testing.assert_close(hot_k[row, slot].cpu(), host_k[physical_page, token], rtol=0, atol=0)
+            if rope_width:
+                torch.testing.assert_close(hot_v[row, slot].cpu(), host_v[physical_page, token], rtol=0, atol=0)
+        assert (hot_k[:, 3:] == -3).all()  # hit, tail, fallback and padding have no destination.
+
+    run()
+    check()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    for iteration in range(4):
+        host_k.fill_(iteration)
+        host_v.fill_(iteration + 1)
+        topk[:2, historical_ranks] += 1
+        table[:2] = 1 - table[:2]
+        hot_k.fill_(-3)
+        hot_v.fill_(-3)
+        graph.replay()
+        check()
+    topk[:, historical_ranks] = torch.iinfo(torch.int32).max
+    hot_k.fill_(-3)
+    hot_v.fill_(-3)
+    graph.replay()
+    expected = original.cpu()
+    expected[:, 0, control + 7] = 0x5A52
+    torch.testing.assert_close(ready.cpu(), expected, rtol=0, atol=0)
+    assert (hot_k == -3).all()
+    assert (hot_v == -3).all()
+    graph.reset()
+    torch.npu.synchronize()

@@ -251,6 +251,7 @@ On 950PR&950DT Products nodes, add `"memfabric_transfer_protocol": "device_urma"
 | `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
 | `lookup_backend` | `"cpu"` (default), `"turbo_lookup"` (up to 16K persistent slots per request, separate Maintain), or `"fused_lookup_update"` (10K persistent slots, metadata updates inside Lookup). The NPU backends share offload SFA consumption and select their A3/A5 kernels by SoC. |
 | `async_maintain` | `turbo_lookup` only; defaults to `false`. Overlap metadata maintenance with fused attention, joining at the end of each IndexShare group before slots can be reused. |
+| `prefetch_indexshare_kv` | NPU Lookup only; defaults to `false`. Prefetch each IndexShare follower's historical misses on an auxiliary stream and wait for that layer's payload before attention. Each layer gathers its own KV using the owner's unchanged miss plan. |
 
 Fused KV gathering and sparse attention are enabled automatically for sparse
 Decode offload; no separate overlap option is needed. Both NPU Lookup backends
