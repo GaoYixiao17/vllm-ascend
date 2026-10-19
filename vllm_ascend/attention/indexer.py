@@ -398,17 +398,37 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if not compute_topk:
             return None
 
+        weights = indexer_weights if hidden_states is k_hidden_states else None
+        return self.compute_topk(hidden_states, q_c, indexer_metadata, weights=weights)
+
+    def compute_topk(self, hidden_states, q_c, indexer_metadata, *, weights=None):
+        """Query-only selection; does not generate or write indexer KV."""
+        q_li, q_li_scale, q_li_shape_ori, weights = self.prepare_query(
+            hidden_states, q_c, indexer_metadata, weights=weights
+        )
+        return DeviceOperator.indexer_select_post_process(
+            q_li,
+            q_li_scale,
+            q_li_shape_ori,
+            weights,
+            self.k_cache.kv_cache,
+            INDEXER_K_CACHE_SLOT,
+            INDEXER_SCALE_CACHE_SLOT,
+            indexer_metadata,
+            indexer_metadata.actual_seq_lengths_query,
+            indexer_metadata.actual_seq_lengths_key,
+            self.enable_sparse_li_c8,
+            self.use_torch_npu_lightning_indexer,
+        )
+
+    def prepare_query(self, hidden_states, q_c, indexer_metadata, *, weights=None):
+        """Prepare read-only query operands for exact or predictive selection."""
+        cos, sin = indexer_metadata.cos, indexer_metadata.sin
         assert self.wk_weights_proj is not None
         assert self.wq_b is not None
         assert indexer_metadata.actual_seq_lengths_query is not None
         assert indexer_metadata.actual_seq_lengths_key is not None
-
-        if hidden_states is k_hidden_states:
-            # The k path already ran wk_weights_proj on these hidden states
-            # (SFA hands both stages the same tensor); reuse its weights tail
-            # instead of duplicating the GEMM.
-            weights = indexer_weights
-        else:
+        if weights is None:
             kw, _ = self.wk_weights_proj(hidden_states)
             weights = kw[:, self.head_dim :]
 
@@ -461,20 +481,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li, q_li_scale = torch_npu.npu_dynamic_quant(q_li.view(-1, self.head_dim), dst_type=self.c8_k_cache_dtype)
             q_li_scale = q_li_scale.to(self.c8_k_scale_cache_dtype)  # [b*s,]
 
-        return DeviceOperator.indexer_select_post_process(
-            q_li,
-            q_li_scale,
-            q_li_shape_ori,
-            weights,
-            self.k_cache.kv_cache,
-            INDEXER_K_CACHE_SLOT,
-            INDEXER_SCALE_CACHE_SLOT,
-            indexer_metadata,
-            indexer_metadata.actual_seq_lengths_query,
-            indexer_metadata.actual_seq_lengths_key,
-            self.enable_sparse_li_c8,
-            self.use_torch_npu_lightning_indexer,
-        )
+        return q_li, q_li_scale, q_li_shape_ori, weights
 
 
 class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerMetadata]):

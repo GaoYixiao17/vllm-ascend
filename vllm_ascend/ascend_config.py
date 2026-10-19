@@ -1487,6 +1487,9 @@ class SparseKVOffloadConfig:
     async_maintain: bool = False
     # Load each IndexShare follower's historical misses before its SFA.
     prefetch_indexshare_kv: bool = False
+    # Predict only the next IndexShare leader's stable historical KV.
+    enable_prefetch_with_hidden_states: bool = False
+    prefetch_top_k: int = 2048
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1494,6 +1497,10 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if not 1 <= self.prefetch_top_k <= 2048:
+            raise ValueError("sparse_kv_offload_config.prefetch_top_k must be in [1, 2048]")
+        if self.enable_prefetch_with_hidden_states and self.lookup_backend != "turbo_lookup":
+            raise ValueError("hidden-state prefetch requires lookup_backend='turbo_lookup'")
         if self.prefetch_indexshare_kv and self.lookup_backend == "cpu":
             raise ValueError("IndexShare prefetch requires an NPU Lookup backend")
         if self.async_maintain and self.lookup_backend != "turbo_lookup":
@@ -1515,14 +1522,12 @@ class SparseKVOffloadConfig:
             return
 
         if self.lookup_backend == "fused_lookup_update":
-            if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
-                raise ValueError("fused_lookup_update requires A3 or A5")
             if self.keep_device_kv_cache is False and vllm_config.kv_transfer_config is None:
                 raise ValueError("fused_lookup_update requires PD decode or keep_device_kv_cache=true")
 
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
-            if self.lookup_backend == "turbo_lookup" and get_ascend_device_type() != AscendDeviceType.A3:
-                raise ValueError("sparse_kv_offload_config.lookup_backend='turbo_lookup' is supported on A3 only")
+            if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+                raise ValueError(f"{self.lookup_backend} requires A3 or A5")
             speculative_config = vllm_config.speculative_config
             mtp = 0 if speculative_config is None else speculative_config.num_speculative_tokens
             if not 0 <= mtp <= 3:

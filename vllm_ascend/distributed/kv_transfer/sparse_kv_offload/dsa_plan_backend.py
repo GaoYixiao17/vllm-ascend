@@ -12,7 +12,7 @@ from typing import NamedTuple
 import torch
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 
@@ -25,6 +25,9 @@ DSA_TOPK = 2048
 DSA_FREE_HEAD_SEGMENT_STRIDE = 16
 DSA_METADATA_ONLY_MODE = 3
 DSA_COMPACT_PLAN_CONTROL_OFFSET = DSA_TOPK + 32
+DSA_LOOKUP_NORMAL = 0
+DSA_LOOKUP_PREDICT = 1
+DSA_LOOKUP_RECONCILE = 2
 
 
 def _npu_index_capacity(max_model_len: int, lookup_backend: str = "turbo_lookup") -> int:
@@ -87,6 +90,10 @@ class DsaLookupState:
     free_head: torch.Tensor
     maintain_done: object | None = None
     payload_ready: object | None = None
+    maintain_done_captured: bool = False
+    payload_ready_captured: bool = False
+    maintain_done_capture_generation: object | None = None
+    payload_ready_capture_generation: object | None = None
 
 
 @dataclass
@@ -107,6 +114,7 @@ class DsaPlan:
     common_inputs: DsaAttentionInputs | None = None
     query_count: torch.Tensor | None = None
     control_offset: int = 16384
+    leader_membership: torch.Tensor | None = None
 
 
 class DsaPlanBackend:
@@ -141,6 +149,7 @@ class DsaPlanBackend:
         self.async_maintain = async_maintain
         self.npu_index_capacity = _npu_index_capacity(model_config.max_model_len, lookup_backend)
         self.npu_request_pools: dict[str, int] = {}
+        self.prediction_targets: frozenset[str] = frozenset()
         self._initialize_npu_lookup_states(device)
 
     @staticmethod
@@ -155,12 +164,48 @@ class DsaPlanBackend:
                 raise RuntimeError(f"NPU sparse offload requires custom operator {name}")
 
     @staticmethod
+    def _capture_generation():
+        if not is_forward_context_available():
+            return None
+        context = get_forward_context()
+        if not context.capturing:
+            return None
+        return getattr(context, "_graph_capture_finalizers", None) or context
+
+    @staticmethod
     def _wait_for_state(state: DsaLookupState) -> None:
+        generation = DsaPlanBackend._capture_generation()
+        capturing = generation is not None
         for name in ("maintain_done", "payload_ready"):
             event = getattr(state, name)
             if event is not None:
-                torch_npu.npu.current_stream().wait_event(event)
+                captured = getattr(state, f"{name}_captured", False)
+                event_generation = getattr(state, f"{name}_capture_generation", None)
+                if captured and (not capturing or event_generation is not generation):
+                    # Captured events belong to one graph build. A later build
+                    # may be replayed without that build ever completing.
+                    pass
+                elif capturing and not captured:
+                    # An eager record task is outside the graph being built.
+                    # Resolve it on the host instead of capturing an orphan wait.
+                    event.synchronize()
+                else:
+                    torch_npu.npu.current_stream().wait_event(event)
                 setattr(state, name, None)
+                setattr(state, f"{name}_captured", False)
+                setattr(state, f"{name}_capture_generation", None)
+
+    @staticmethod
+    def _set_state_event(state: DsaLookupState, name: str, event) -> None:
+        setattr(state, name, event)
+        generation = DsaPlanBackend._capture_generation()
+        captured = generation is not None
+        setattr(state, f"{name}_captured", captured)
+        setattr(state, f"{name}_capture_generation", generation)
+
+    def set_npu_payload_ready(self, plan: DsaPlan, event) -> None:
+        """Publish completion of a prediction Gather to the next Lookup."""
+        self._set_state_event(plan.state, "payload_ready", event)
 
     def _initialize_npu_lookup_states(self, device: torch.device) -> None:
         self.npu_prolog_slot_buffers: dict[int | None, torch.Tensor] = {}
@@ -312,6 +357,68 @@ class DsaPlanBackend:
 
         if group[0] in plans:
             raise RuntimeError("NPU IndexShare owner reentered before all followers completed")
+        plan = self._build_npu_lookup_plan(
+            layer_name,
+            topk_token_positions,
+            cum_query_lens,
+            request_ids,
+            sequence_lengths,
+            block_table,
+            DSA_LOOKUP_RECONCILE if layer_name in self.prediction_targets else DSA_LOOKUP_NORMAL,
+        )
+        plans[group[0]] = plan
+        if self.npu_maintain_stream is not None:
+            try:
+                self._submit_npu_maintain(plan)
+            except Exception:
+                if self._capture_generation() is None:
+                    self.npu_maintain_stream.synchronize()
+                else:
+                    self.npu_capture_needs_reset = True
+                plans.pop(group[0], None)
+                raise
+        return plan
+
+    def prepare_npu_prediction_plan(
+        self,
+        layer_name: str,
+        topk_token_positions: torch.Tensor,
+        cum_query_lens: torch.Tensor,
+        request_ids: torch.Tensor,
+        sequence_lengths: torch.Tensor,
+        block_table: torch.Tensor,
+    ) -> DsaPlan:
+        """Reserve final slots for speculative KV without committing resident state."""
+        group = self.npu_layer_groups[layer_name]
+        if layer_name != group[0]:
+            raise ValueError("Hidden-state prefetch must target an IndexShare leader")
+        plan = self._build_npu_lookup_plan(
+            layer_name,
+            topk_token_positions,
+            cum_query_lens,
+            request_ids,
+            sequence_lengths,
+            block_table,
+            DSA_LOOKUP_PREDICT,
+        )
+        return plan
+
+    def _build_npu_lookup_plan(
+        self,
+        layer_name: str,
+        topk_token_positions: torch.Tensor,
+        cum_query_lens: torch.Tensor,
+        request_ids: torch.Tensor,
+        sequence_lengths: torch.Tensor,
+        block_table: torch.Tensor,
+        lookup_phase: int = DSA_LOOKUP_NORMAL,
+    ) -> DsaPlan:
+        group = self.npu_layer_groups[layer_name]
+        context = get_forward_context()
+        if context.capturing and not self.npu_request_pools:
+            # Dummy capture rows can reserve prediction slots even when the
+            # graph is later discarded. Reset them before assigning real IDs.
+            self.npu_capture_needs_reset = True
         tokens, topk = topk_token_positions.shape
         if topk != DSA_TOPK or tokens > self.max_num_topk_rows:
             raise ValueError("NPU sparse offload expects bounded decode rows with TopK=2048")
@@ -320,10 +427,10 @@ class DsaPlanBackend:
             raise ValueError("NPU decode request count exceeds pool capacity")
         rows = requests * self.npu_width
         state = self.npu_states[group[0]]
-        # Input preparation also mutates lookup state; join before preparing it.
-        if state.maintain_done is not None:
-            torch_npu.npu.current_stream().wait_event(state.maintain_done)
-            state.maintain_done = None
+        # Lookup consumes the free list and reverse map. A prediction publishes
+        # metadata and payload on separate streams, so both must be visible
+        # before another Lookup can reuse any slot.
+        self._wait_for_state(state)
         result = torch.ops._C_ascend.dsa_lookup_prepare_plan(
             state.index,
             state.reverse,
@@ -339,6 +446,7 @@ class DsaPlanBackend:
             is_mtp_layer(self.model_config.hf_text_config, layer_name),
             self.tp_rank == 0,
             True,  # One signed-slot plan shared by C8 and C16.
+            lookup_phase,
         )
         resident_slots, membership, packed = result
         offset = rows * DSA_TOPK
@@ -356,7 +464,8 @@ class DsaPlanBackend:
         offset += 2 * tokens
         prefixes, visible, token_cumulative = packed[offset : offset + 3 * tokens].view(3, tokens).unbind(0)
         offset += 3 * tokens
-        token_table = packed[offset:].view(tokens, block_table.shape[1])
+        table_end = offset + tokens * block_table.shape[1]
+        token_table = packed[offset:table_end].view(tokens, block_table.shape[1])
         common = DsaAttentionInputs(thresholds, pool_ids, prefixes, token_table, visible, token_cumulative)
         membership = membership.unsqueeze(1)
         block_status = self.npu_fused_block_status[:tokens]
@@ -379,27 +488,32 @@ class DsaPlanBackend:
         plan.control_offset = DSA_COMPACT_PLAN_CONTROL_OFFSET
         plan.resident_layout = resident_layout
         plan.common_inputs = common
-        plans[group[0]] = plan
-        if self.npu_maintain_stream is not None:
-            # The fused kernels only consume the immutable plan and KV payload.
-            # Maintain updates metadata; reclaimed slots cannot be reused until
-            # both this event and all four fused readers have completed.
-            ready = torch_npu.npu.current_stream().record_event()
-            with torch_npu.npu.stream(self.npu_maintain_stream):
-                self.npu_maintain_stream.wait_event(ready)
-                self._maintain_npu_plan(plan)
-                plan.maintain_done = self.npu_maintain_stream.record_event()
-            for tensor in (
-                plan.pools,
-                plan.modes,
-                plan.resident_slots,
-                state.index,
-                state.reverse,
-                state.free_slots,
-                state.free_head,
-            ):
-                tensor.record_stream(self.npu_maintain_stream)
+        if lookup_phase == DSA_LOOKUP_RECONCILE:
+            plan.leader_membership = (
+                packed[cdiv(table_end, 8) * 8 :].view(torch.int16).view(tokens, 1, DSA_COMPACT_PLAN_CONTROL_OFFSET + 16)
+            )
         return plan
+
+    def _submit_npu_maintain(self, plan: DsaPlan) -> None:
+        assert self.npu_maintain_stream is not None
+        # The consumer only reads the immutable plan and KV payload. Maintain
+        # updates metadata in parallel; a later state mutation joins its event.
+        ready = torch_npu.npu.current_stream().record_event()
+        with torch_npu.npu.stream(self.npu_maintain_stream):
+            self.npu_maintain_stream.wait_event(ready)
+            self._maintain_npu_plan(plan)
+            plan.maintain_done = self.npu_maintain_stream.record_event()
+        state = plan.state
+        for tensor in (
+            plan.pools,
+            plan.modes,
+            plan.resident_slots,
+            state.index,
+            state.reverse,
+            state.free_slots,
+            state.free_head,
+        ):
+            tensor.record_stream(self.npu_maintain_stream)
 
     def prepare_fused_lookup_update_plan(
         self,
@@ -566,7 +680,11 @@ class DsaPlanBackend:
                 # captured stream. Do not export a graph event to the next
                 # capture: its wait would lack a record task in that graph.
                 if not get_forward_context().capturing:
-                    plan.state.payload_ready = torch_npu.npu.current_stream().record_event()
+                    self._set_state_event(
+                        plan.state,
+                        "payload_ready",
+                        torch_npu.npu.current_stream().record_event(),
+                    )
                 del get_forward_context()._npu_sparse_offload_plans[plan.group[0]]
                 return
             # Immutable payload readers do not consume Maintain's metadata.
@@ -575,12 +693,16 @@ class DsaPlanBackend:
                 context = get_forward_context()
                 finalizers = getattr(context, "_graph_capture_finalizers", None)
                 if context.capturing and finalizers is not None:
-                    plan.state.maintain_done = plan.maintain_done
-                    finalizers.callback(self._join_npu_maintain, plan.state, plan.maintain_done)
+                    self._set_state_event(plan.state, "maintain_done", plan.maintain_done)
+                    finalizers.callback(
+                        self._join_npu_maintain,
+                        plan.state,
+                        plan.maintain_done,
+                    )
                 elif not context.capturing and is_mtp_layer(self.model_config.hf_text_config, layer_name):
                     # Eager draft projection/MLP/logits do not consume lookup
                     # metadata. Join at next state access or pool reset instead.
-                    plan.state.maintain_done = plan.maintain_done
+                    self._set_state_event(plan.state, "maintain_done", plan.maintain_done)
                 else:
                     torch_npu.npu.current_stream().wait_event(plan.maintain_done)
             else:
@@ -591,8 +713,14 @@ class DsaPlanBackend:
     def _join_npu_maintain(state, event) -> None:
         # A subsequent Lookup may already have consumed this dependency.
         if state.maintain_done is event:
+            # This callback is owned by the ExitStack of the capture that
+            # recorded ``event``. The scope restores its context attribute
+            # before callbacks run, so rechecking the current generation here
+            # would skip the required auxiliary-stream join.
             torch_npu.npu.current_stream().wait_event(event)
             state.maintain_done = None
+            state.maintain_done_captured = False
+            state.maintain_done_capture_generation = None
 
     def _maintain_npu_plan(self, plan: DsaPlan) -> None:
         state = plan.state

@@ -252,6 +252,8 @@ On 950PR&950DT Products nodes, add `"memfabric_transfer_protocol": "device_urma"
 | `lookup_backend` | `"cpu"` (default), `"turbo_lookup"` (up to 16K persistent slots per request, separate Maintain), or `"fused_lookup_update"` (10K persistent slots, metadata updates inside Lookup). The NPU backends share offload SFA consumption and select their A3/A5 kernels by SoC. |
 | `async_maintain` | `turbo_lookup` only; defaults to `false`. Overlap metadata maintenance with fused attention, joining at the end of each IndexShare group before slots can be reused. |
 | `prefetch_indexshare_kv` | NPU Lookup only; defaults to `false`. Prefetch each IndexShare follower's historical misses on an auxiliary stream and wait for that layer's payload before attention. Each layer gathers its own KV using the owner's unchanged miss plan. |
+| `enable_prefetch_with_hidden_states` | `turbo_lookup` only; defaults to `false`. Predict the next IndexShare leader's historical TopK and Gather its KV on auxiliary streams. Currently supports GLM-5.2 W4A8/W8A8 prediction coefficients. When exact follower prefetch is enabled, the predicted leader Gather waits for the previous group’s last follower Gather. |
+| `prefetch_top_k` | Predicted TopK candidate budget per prediction query, from 1 to 2048; defaults to 2048. Lookup determines actual misses within this budget. |
 
 Fused KV gathering and sparse attention are enabled automatically for sparse
 Decode offload; no separate overlap option is needed. Both NPU Lookup backends
@@ -259,8 +261,9 @@ write current KV back to Host inside their offload SFA. C8 copies the complete
 packed row (KV, RoPE, and scales); C16 copies KV and RoPE. Only TP0 writes
 the shared Host pool. The CPU writeback path is unchanged.
 
-### A3 Turbo Lookup Backend
+### NPU Turbo Lookup Backend
 
+A3 and A5 select their vector/SIMT kernels by SoC.
 To select the Lookup backend, add `"lookup_backend": "turbo_lookup"` to
 `sparse_kv_offload_config`. It requires `index_topk=2048`,
 `max_model_len <= 131072`, and zero to three speculative tokens. Existing
@@ -281,6 +284,34 @@ IndexShare layers reuse a routing plan and lookup state within each group,
 while each layer retains its own KV payload. `async_maintain=true` allows
 metadata maintenance to overlap those layer reads. Keep the default synchronous
 mode as a baseline when measuring the effect on your workload.
+
+### Hidden-state prediction
+
+Enable `enable_prefetch_with_hidden_states=true` to predict only the next
+IndexShare group's leader. For MTP it predicts the first query of each request;
+formal Lookup still resolves all query rows. Prediction reserves free slots with Lookup and fills
+that leader's historical KV using `dsa_kv_gather`; it does not run Maintain.
+Formal Lookup waits for those transfers, reuses matching payload and reclaims
+incorrect reservations when needed. Formal Maintain handles the final metadata.
+
+The leader consumes a private ready plan. The shared plan retains miss routes
+for predicted entries because each follower still needs its own layer's KV.
+`prefetch_indexshare_kv=true` queues separate L1–L3 Gathers after the leader SFA,
+with independent ready plans and per-layer completion events. When disabled,
+each follower loads its misses through `sfa_offload`. When both options are enabled,
+prediction computation starts early, but the next leader's Gather waits for the
+previous group's L3 Gather, without waiting for L3 SFA. Both options are opt-in.
+Prediction increases Indexer work and Host traffic; measure end-to-end TPOT before
+enabling it for a deployment.
+
+Rebuild Lookup, Maintain and the Torch binding together. The optional
+`lookup_phase` argument of `dsa_lookup_prepare_plan` defaults to NORMAL (0).
+PREDICT (1) and RECONCILE (2) require compact plans. For MTP, PREDICT accepts
+one TopK row per request while retaining the original cumulative query lengths.
+It reserves only the first MTP row; NORMAL and RECONCILE retain the full input layout. RECONCILE appends a
+`[tokens, 2096]` INT16 leader plan after the prepared metadata, starting at the
+next 32-byte boundary; the normal three returned tensors and shared signed-slot
+plan keep their existing formats. C8 and C16 consume the same plan ABI.
 
 ## 4. Start the P/D Proxy
 
