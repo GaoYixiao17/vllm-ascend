@@ -243,7 +243,8 @@ def test_turbo_lookup_uses_compact_plan_for_both_cache_dtypes(enable_c8):
             torch.tensor([4096, 4096]),
             torch.empty(2, columns, dtype=torch.int32),
         )
-    assert lookup.call_args.args[-1] is True
+    assert lookup.call_args.args[-2] is True
+    assert lookup.call_args.args[-1] == 0
     assert plan.control_offset == 2080
     assert plan.resident_slots is history
     assert plan.membership.shape == (tokens, 1, 2096)
@@ -252,3 +253,48 @@ def test_turbo_lookup_uses_compact_plan_for_both_cache_dtypes(enable_c8):
     if enable_c8:
         assert plan.resident_layout[0] is None
         assert plan.resident_layout[2].data_ptr() == backend.npu_qsfa_cache_lengths.data_ptr()
+
+
+@pytest.mark.parametrize("phase", [0, 1, 2])
+def test_prediction_uses_device_transactions_and_private_leader_plan(phase):
+    backend = make_backend("turbo_lookup")
+    layer = "model.layers.0.self_attn"
+    if phase == 2:
+        backend.prediction_targets = frozenset((layer,))
+    rows, tokens, columns = 8, 8, 33
+    base_size = rows * 2054 + tokens * (2055 + columns)
+    size = (base_size + 7) // 8 * 8 + tokens * 1048 if phase == 2 else base_size
+    packed = torch.arange(size, dtype=torch.int32)
+    membership = torch.zeros((tokens, 2096), dtype=torch.int16)
+    arguments = (
+        layer,
+        torch.zeros(tokens, 2048, dtype=torch.int32),
+        torch.tensor([4, 8]),
+        torch.tensor([1, 2]),
+        torch.tensor([4096, 4096]),
+        torch.zeros(2, columns, dtype=torch.int32),
+    )
+    context = SimpleNamespace(capturing=False)
+    backend.npu_maintain_stream = object()
+    with (
+        patch.object(plan_module, "get_forward_context", return_value=context),
+        patch.object(
+            plan_module.torch.ops._C_ascend,
+            "dsa_lookup_prepare_plan",
+            return_value=(arguments[1], membership, packed),
+            create=True,
+        ) as lookup,
+        patch.object(backend, "_submit_npu_maintain") as maintain,
+        patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected host read")),
+    ):
+        build = backend.prepare_npu_prediction_plan if phase == 1 else backend.prepare_npu_fused_plan
+        plan = build(*arguments)
+    assert lookup.call_args.args[-1] == phase
+    assert maintain.call_count == (phase != 1)
+    assert plan.common_inputs.full_kv_block_table.shape == (tokens, columns)
+    if phase == 2:
+        assert plan.leader_membership.shape == plan.membership.shape
+        assert plan.leader_membership.data_ptr() != plan.membership.data_ptr()
+        assert plan.leader_membership.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+    else:
+        assert plan.leader_membership is None

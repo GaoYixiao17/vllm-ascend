@@ -294,10 +294,20 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
 
     const auto* prepare_mode = attrs->GetAttrPointer<int64_t>(4U);
     OPS_LOG_E_IF_NULL(context, prepare_mode, return ge::GRAPH_FAILED);
-    OPS_ERR_IF(*prepare_mode != 0 && *prepare_mode != 1 && *prepare_mode != 2 &&
-                   *prepare_mode != 5 && *prepare_mode != 6,
+    const int64_t preparation = *prepare_mode & 7;
+    const int64_t lookup_phase = *prepare_mode >> 3;
+    OPS_ERR_IF((preparation != 0 && preparation != 1 && preparation != 2 &&
+                    preparation != 5 && preparation != 6) ||
+                   lookup_phase < 0 || lookup_phase > 2,
                OPS_LOG_E(context->GetNodeName(), "Invalid preparation mode."), return ge::GRAPH_FAILED);
-    const bool compact = (*prepare_mode & 4) != 0;
+    OPS_ERR_IF(lookup_phase != 0 && preparation == 0,
+               OPS_LOG_E(context->GetNodeName(),
+                         "Prediction lookup requires prepared plan metadata."),
+               return ge::GRAPH_FAILED);
+    const bool compact = (preparation & 4) != 0;
+    OPS_ERR_IF(lookup_phase != 0 && !compact,
+               OPS_LOG_E(context->GetNodeName(), "Prediction lookup requires compact plans."),
+               return ge::GRAPH_FAILED);
 
     // Q = mtp + 1；free 总量 = Q × 2048；槽总量 = 8192 + free 总量。
     const int64_t rows_per_request = *mtp_attr + 1;
@@ -354,7 +364,7 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     }
     DsaLookupTilingData tiling;
     uint32_t columns = 0, idWordStride = 1;
-    if (*prepare_mode != 0) {
+    if (preparation != 0) {
         const int64_t requests = *req_num_attr / rows_per_request;
         const gert::StorageShape* shape = nullptr;
         for (uint32_t i = 10; i < 15; ++i) {
@@ -376,8 +386,9 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
         }
     }
     const gert::StorageShape* prepared = nullptr;
-    const int64_t preparedSize = *prepare_mode == 0 ? 0 :
-        *req_num_attr * (2048 + 6) + *plan_tokens * (2048 + 7 + columns);
+    const int64_t baseSize = *req_num_attr * (2048 + 6) + *plan_tokens * (2048 + 7 + columns);
+    const int64_t preparedSize = preparation == 0 ? 0 :
+        (lookup_phase == 2 ? (baseSize + 7) / 8 * 8 + *plan_tokens * 1048 : baseSize);
     OPS_ERR_IF(CheckTensorContract(context, 12U, "prepared", true, 1U, prepared) != ge::GRAPH_SUCCESS ||
                prepared->GetStorageShape().GetDim(0) != preparedSize,
                OPS_LOG_E(context->GetNodeName(), "Invalid preparation output."), return ge::GRAPH_FAILED);
@@ -398,14 +409,26 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     tiling.set_freeHeadStride(static_cast<uint32_t>(free_head_stride));
     uint32_t rows_per_group = static_cast<uint32_t>(rows_per_request);
     const uint64_t rows = num_requests;
-    tiling.set_rowsPerGroup(rows_per_group);
-    const uint64_t group_count = rows / rows_per_group;
     const bool is_ascend950 = ascendc_platform.GetSocVersion() ==
         platform_ascendc::SocVersion::ASCEND950;
-    // A5 uses the historical flattened (row, half) geometry. A3 shares the
-    // index read across Q rows within each half using vector Gather.
+    if (!is_ascend950 && lookup_phase == 0 && rows * 2U <= aiv_num) {
+        // Small batches need row parallelism before sharing index reads is
+        // useful. Keep groups inside one request and preserve its existing
+        // row/half free-list segments and allocation order. Maintain rebuilds
+        // those segments in ascending, disjoint physical-slot ranges.
+        rows_per_group = 1U;
+    }
+    tiling.set_rowsPerGroup(rows_per_group);
+    const uint64_t group_count = rows / rows_per_group;
+    // Prediction/reconciliation retain a single owner for the complete
+    // request. A5 retains the existing flattened row/half geometry.
     const uint64_t jobs = is_ascend950 ? rows * 2U : group_count * 2U;
     context->SetBlockDim(static_cast<uint32_t>(std::min(jobs, static_cast<uint64_t>(aiv_num))));
+    if (is_ascend950 && lookup_phase == 2) {
+        // Reconciliation publishes request-owned metadata before flattened
+        // readers on other cores. Its SyncAll requires synchronous scheduling.
+        context->SetScheduleMode(1);
+    }
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());

@@ -44,6 +44,7 @@ bool IsSparseRow(int32_t mode)
     return mode == SPARSE_ROW_MODE || mode == METADATA_ONLY_ROW_MODE;
 }
 constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B cache line（16 int32）
+constexpr uint32_t PREDICTION_START_OFFSET = 1U;
 constexpr uint32_t CLOCK_CURSOR_BASE = 6U;      // CLOCK 游标：head[6+half]（maintain 专用，lookup 不写）
 constexpr uint32_t PROTECTED_WORD_BITS = 64U;
 constexpr uint32_t CACHE_LINE_BYTES = 64U;
@@ -52,6 +53,7 @@ constexpr uint32_t INDEX_CACHE_LINE_ELEMENTS =
 constexpr uint32_t INDEX_TILE_ELEMENTS = 16U * 1024U;
 constexpr uint32_t MAX_INDEX_ELEMENTS = 1024U * 1024U;
 constexpr uint32_t REFERENCE_BIT = 1U << 30U;
+constexpr uint32_t PENDING_TAG = 1U << 31U;
 constexpr uint32_t TOKEN_ID_MASK = REFERENCE_BIT - 1U;
 constexpr int32_t NOT_FOUND = -1;
 
@@ -150,6 +152,16 @@ bool IsReferenced(int32_t slot_state)
     return (static_cast<uint32_t>(slot_state) & REFERENCE_BIT) != 0U;
 }
 
+bool IsPending(int32_t value)
+{
+    return (static_cast<uint32_t>(value) & (PENDING_TAG | REFERENCE_BIT)) == PENDING_TAG;
+}
+
+int32_t PendingValue(int32_t value)
+{
+    return static_cast<int32_t>(static_cast<uint32_t>(value) & ~PENDING_TAG);
+}
+
 int32_t SetReferenced(int32_t slot_state)
 {
     return static_cast<int32_t>(
@@ -246,7 +258,8 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
                              uint64_t* protected_slots,
                              uint32_t pool_entry,
                              uint32_t req_id,
-                             const MaintainGeometry& geo)
+                             const MaintainGeometry& geo,
+                             bool pending_predictions)
 {
     int32_t* req_token_position_to_resident_slot =
         token_position_to_resident_slot + static_cast<uint64_t>(pool_entry) * geo.index_width;
@@ -280,7 +293,11 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
             return VICTIM_TOKEN_OUT_OF_RANGE;
         }
         const int32_t cur = req_token_position_to_resident_slot[static_cast<uint32_t>(token_id)];
-        if (cur == NOT_FOUND) {
+        const bool replace_unused_prediction = pending_predictions && IsPending(cur) &&
+            PendingValue(cur) >= 0 && static_cast<uint32_t>(PendingValue(cur)) < geo.slot_count &&
+            IsPending(req_slot_to_index[static_cast<uint32_t>(PendingValue(cur))]);
+        if (cur == NOT_FOUND || (pending_predictions && IsPending(cur) && PendingValue(cur) == slot_value) ||
+            replace_unused_prediction) {
             req_token_position_to_resident_slot[static_cast<uint32_t>(token_id)] = static_cast<int32_t>(slot);
             MarkModifiedIndexLine(modified_index_lines,
                                   static_cast<uint32_t>(token_id));
@@ -304,7 +321,8 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
                         uint32_t pool_entry,
                         uint32_t half,
                         uint32_t req_id,
-                        const MaintainGeometry& geo)
+                        const MaintainGeometry& geo,
+                        bool pending_predictions)
 {
     const uint32_t slot_range_start = half == 0U ? 0U : geo.slot_half1_start;
     const uint32_t slot_range_size = half == 0U ? geo.slot_half0_end : geo.slot_half1_size;
@@ -314,6 +332,20 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
 
     uint32_t resident_count = 0U;
     for (uint32_t slot = slot_range_start; slot < slot_range_end; ++slot) {
+        const int32_t state = resident_slot_to_token_position[slot];
+        if (pending_predictions && IsPending(state)) {
+            // Exact pending hits have been committed and marked referenced.
+            // Everything still pending belongs to an unused prediction.
+            const uint32_t token = static_cast<uint32_t>(PendingValue(state));
+            if (token >= geo.index_width) { return VICTIM_TOKEN_OUT_OF_RANGE; }
+            const int32_t forward = token_position_to_resident_slot[token];
+            if (IsPending(forward) && PendingValue(forward) == static_cast<int32_t>(slot)) {
+                token_position_to_resident_slot[token] = NOT_FOUND;
+                MarkModifiedIndexLine(modified_index_lines, token);
+            }
+            resident_slot_to_token_position[slot] = NOT_FOUND;
+            continue;
+        }
         if (resident_slot_to_token_position[slot] != NOT_FOUND) {
             ++resident_count;
         }
@@ -431,7 +463,10 @@ uint32_t RebuildFreeListHalf(int32_t* resident_slot_to_token_position,
         return INSUFFICIENT_EMPTY_SLOT;
     }
     for (uint32_t row = 0U; row < geo.rows_per_request; ++row) {
-        free_list_state[(row * 2U + half) * FREE_HEAD_SEG_STRIDE] = 0;
+        const uint32_t head = (row * 2U + half) * FREE_HEAD_SEG_STRIDE;
+        free_list_state[head] = 0;
+        free_list_state[head + 1U] = 0;
+        free_list_state[head + 2U] = 0;
     }
     return MAINTAIN_OK;
 }
@@ -480,6 +515,10 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
         std::vector<uint64_t> modified_index_lines(geo.index_cache_word_count);
         std::vector<uint64_t> protected_slots(geo.protected_word_count);
         bool has_metadata_only_rows = false;
+        bool pending_predictions = false;
+        for (uint32_t segment = 0U; segment < geo.rows_per_request * 2U; ++segment) {
+            pending_predictions |= req_free_head[segment * FREE_HEAD_SEG_STRIDE + PREDICTION_START_OFFSET] < 0;
+        }
         ClearModifiedIndexLines(modified_index_lines.data(), geo.index_cache_word_count);
         ClearProtectedSlots(protected_slots.data(), geo.protected_word_count);
 
@@ -505,7 +544,8 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 protected_slots.data(),
                 pool_entry,
                 r,
-                geo);
+                geo,
+                pending_predictions);
             if (status != MAINTAIN_OK) {
                 return status;
             }
@@ -523,7 +563,8 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 pool_entry,
                 half,
                 req_id,
-                geo);
+                geo,
+                pending_predictions);
             if (status != MAINTAIN_OK) {
                 return status;
             }

@@ -30,7 +30,8 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
     int64_t num_requests,
     int64_t mtp,
     const at::Tensor& plan_rows, int64_t plan_tokens, int64_t cache_stride,
-    const std::vector<at::Tensor>& raw, int64_t prepare_mode, at::Tensor& prepared, bool write_host = false)
+    const std::vector<at::Tensor>& raw, int64_t prepare_mode, at::Tensor& prepared,
+    bool write_host = false, int64_t lookup_phase = 0)
 {
     TORCH_CHECK(token_position_to_resident_slot.scalar_type() == at::kInt,
                 "token_position_to_resident_slot must be int32");
@@ -54,6 +55,8 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
     TORCH_CHECK(mtp >= 0, "mtp must be non-negative");
 
     TORCH_CHECK(mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(lookup_phase >= 0 && lookup_phase <= 2,
+                "lookup_phase must be NORMAL(0), PREDICT(1), or RECONCILE(2)");
     TORCH_CHECK(plan_tokens >= 0 && plan_tokens <= num_requests, "invalid plan token count");
     TORCH_CHECK(plan_rows.scalar_type() == at::kInt && plan_rows.dim() == 1 &&
                 plan_rows.numel() == num_requests && plan_rows.is_contiguous() &&
@@ -74,6 +77,7 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
     at::Tensor resident_slots = at::empty_like(topk_token_positions);
     at::Tensor miss_mask = at::empty({compact ? 0 : num_requests, 2048}, options);
     at::Tensor attention_slots = at::empty({compact ? 0 : num_requests, 2048}, options);
+    const int64_t packed_prepare_mode = prepare_mode | (lookup_phase << 3);
     EXEC_NPU_CMD(aclnnDsaLookup,
                  token_position_to_resident_slot,
                  resident_slot_to_token_position,
@@ -90,7 +94,7 @@ DsaLookupPlanResult dsa_lookup_plan_impl(
                  mtp,
                  plan_tokens,
                  cache_stride,
-                 prepare_mode,
+                 packed_prepare_mode,
                  write_host,
                  resident_slots,
                  miss_mask,
@@ -130,9 +134,12 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host, bool compact)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host,
+    bool compact, int64_t lookup_phase)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(lookup_phase >= 0 && lookup_phase <= 2,
+                "lookup_phase must be NORMAL(0), PREDICT(1), or RECONCILE(2)");
     TORCH_CHECK(topk.dim() == 2 && topk.size(1) == 2048, "raw TopK must be [tokens, 2048]");
     TORCH_CHECK(cumulative.dim() == 1 && cumulative.numel() > 0, "invalid cumulative lengths");
     const int64_t requests = cumulative.numel(), rows = requests * (mtp + 1), tokens = topk.size(0);
@@ -151,10 +158,13 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan(
     const auto options = topk.options();
     auto expanded = at::empty({rows, 2048}, options);
     auto metadata = at::empty({rows}, options);
-    auto prepared = at::empty({rows * (2048 + 6) + tokens * (2048 + 7 + table.size(1))}, options);
+    TORCH_CHECK(lookup_phase == 0 || compact, "Prediction phases require a compact plan");
+    const int64_t base_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.size(1));
+    auto prepared = at::empty({lookup_phase == 2 ? (base_size + 7) / 8 * 8 + tokens * 1048 : base_size}, options);
     auto result = dsa_lookup_plan_impl(index, reverse, free_slots, free_head,
         metadata, expanded, metadata, metadata, metadata, rows, mtp,
-        metadata, tokens, cache_stride, raw, (invalidate ? 2 : 1) | (compact ? 4 : 0), prepared, write_host);
+        metadata, tokens, cache_stride, raw, (invalidate ? 2 : 1) | (compact ? 4 : 0),
+        prepared, write_host, lookup_phase);
     if (compact) {
         return {std::get<0>(result), std::get<3>(result), prepared};
     }

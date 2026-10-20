@@ -3198,7 +3198,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("dsa_lookup_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_plan);
     ops.def("dsa_lookup_prepare_plan(Tensor(a!) index, Tensor(b!) reverse, Tensor(c!) free_slots, "
             "Tensor(d!) free_head, Tensor topk, Tensor ids, Tensor lengths, Tensor cumulative, "
-            "Tensor table, int mtp, int cache_stride, bool invalidate, bool write_host=False, bool compact=False) -> Tensor[]");
+            "Tensor table, int mtp, int cache_stride, bool invalidate, bool write_host=False, bool compact=False, int lookup_phase=0) -> Tensor[]");
     ops.impl("dsa_lookup_prepare_plan", torch::kPrivateUse1, &vllm_ascend::dsa_lookup_prepare_plan);
 
     ops.def(

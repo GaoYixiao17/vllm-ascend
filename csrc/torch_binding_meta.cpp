@@ -711,9 +711,12 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     at::Tensor& index, at::Tensor& reverse, at::Tensor& free_slots, at::Tensor& free_head,
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
-    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host, bool compact)
+    int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host,
+    bool compact, int64_t lookup_phase)
 {
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
+    TORCH_CHECK(lookup_phase >= 0 && lookup_phase <= 2,
+                "lookup_phase must be NORMAL(0), PREDICT(1), or RECONCILE(2)");
     TORCH_CHECK(topk.dim() == 2 && topk.sym_size(1) == 2048, "raw TopK must be [tokens, 2048]");
     TORCH_CHECK(cumulative.dim() == 1 && cumulative.sym_size(0) > 0, "invalid cumulative lengths");
     const auto requests = cumulative.sym_size(0);
@@ -734,7 +737,9 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     const auto options = topk.options();
     TORCH_CHECK(cache_stride >= 8192 + (mtp + 1) * 2049 && cache_stride < 32768 &&
                 cache_stride % 128 == 0, "invalid plan cache stride");
-    const auto prepared_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.sym_size(1));
+    TORCH_CHECK(lookup_phase == 0 || compact, "Prediction phases require a compact plan");
+    const auto base_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.sym_size(1));
+    const auto prepared_size = lookup_phase == 2 ? (base_size + 7) / 8 * 8 + tokens * 1048 : base_size;
     if (compact) {
         return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
                 at::empty_symint(c10::SymDimVector{tokens, 2096}, options.dtype(at::kShort)),

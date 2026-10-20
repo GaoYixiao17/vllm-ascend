@@ -219,8 +219,25 @@ def allocate_kv_offload_topk_profile_buffers(
         if sparse_kv_offload_config.prefetch_indexshare_kv:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import indexshare_plan_width
 
-            workspace = rows * indexshare_plan_width(sparse_kv_offload_config.lookup_backend) * torch.int16.itemsize
+            followers = max(len(group) - 1 for group in groups)
+            workspace = (
+                followers * rows * indexshare_plan_width(sparse_kv_offload_config.lookup_backend) * torch.int16.itemsize
+            )
             buffers.append((torch.empty(workspace, dtype=torch.int8, device="npu"), torch.empty(0, device="npu")))
+        if sparse_kv_offload_config.enable_prefetch_with_hidden_states:
+            # Prediction and exact plans coexist until the target leader joins.
+            prediction_bytes = (
+                len(groups)
+                * rows
+                * (
+                    (DSA_TOPK + 48) * torch.int16.itemsize * 2
+                    + DSA_TOPK * torch.int32.itemsize
+                    + vllm_config.model_config.hf_text_config.hidden_size * torch.bfloat16.itemsize * 8
+                )
+            )
+            buffers.append(
+                (torch.empty(prediction_bytes, dtype=torch.int8, device="npu"), torch.empty(0, device="npu"))
+            )
     buffer_bytes = sum(tensor.numel() * tensor.element_size() for buffer_pair in buffers for tensor in buffer_pair)
     logger.info_once(
         "Sparse KV offload reserved %.2f GiB of KV offload topk buffers across %d layers for profile run.",
@@ -578,6 +595,7 @@ class SparseKVOffloadManager:
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
         self.indexshare_prefetch = None
+        self.hidden_state_prefetch = None
         self.npu_width, self.npu_slot_count, self.npu_cache_stride = _npu_cache_geometry(
             vllm_config, self.block_size, self.lookup_backend
         )
@@ -968,6 +986,11 @@ class SparseKVOffloadManager:
                 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
 
                 self.indexshare_prefetch = DsaIndexSharePrefetch(self)
+            if self.sparse_kv_offload_config.enable_prefetch_with_hidden_states:
+                from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaHiddenStatePrefetch
+
+                self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
+                self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
             if self.lookup_backend == "turbo_lookup":
                 self._validate_npu_maintain_capability(device)
             return
@@ -1209,6 +1232,9 @@ class SparseKVOffloadManager:
         if self.indexshare_prefetch is not None and self.indexshare_prefetch.pending:
             # An interrupted forward can leave a follower payload incomplete.
             self.indexshare_prefetch.drain()
+            self.plan_backend.npu_capture_needs_reset = True
+        if self.hidden_state_prefetch is not None and self.hidden_state_prefetch.pending:
+            self.hidden_state_prefetch.drain()
             self.plan_backend.npu_capture_needs_reset = True
         return self.plan_backend.assign_npu_request_pools(request_ids)
 

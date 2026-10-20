@@ -1,8 +1,14 @@
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 
 torch = pytest.importorskip("torch")
 torch_npu = pytest.importorskip("torch_npu")
 
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaAttentionInputs  # noqa: E402
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch  # noqa: E402
 from vllm_ascend.utils import enable_custom_op  # noqa: E402
 
 ROWS = 4
@@ -417,3 +423,817 @@ def test_indexshare_prefetch_payload_and_changed_input_graph(dtype, control, ind
     assert (hot_v == -3).all()
     graph.reset()
     torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("query_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("resident_per_half", [0, 256, 920, 1024])
+@pytest.mark.parametrize("invalid_history", [False, True])
+def test_prediction_pending_slots_reconcile_across_graph_replays(query_rows, resident_per_half, invalid_history):
+    """Cover capacity reclaim and deferred pending cleanup across Graph replays."""
+    if not enable_custom_op() or not all(
+        hasattr(torch.ops._C_ascend, name) for name in ("dsa_lookup_prepare_plan", "dsa_maintain")
+    ):
+        pytest.skip("NPU DSA Lookup/Maintain operators are unavailable")
+
+    torch.npu.set_device(0)
+    topk_width = 2048
+    index_width = 128 * 1024
+    resident_capacity = 8 * 1024
+    slot_count = resident_capacity + query_rows * topk_width
+    free_head_segment = 16
+    free_head_stride = query_rows * 2 * free_head_segment
+    half_width = topk_width // 2
+    token_mask = (1 << 30) - 1
+    device = torch.device("npu:0")
+
+    index = torch.full((1, index_width), -1, dtype=torch.int32, device=device)
+    reverse = torch.full((1, slot_count), -1, dtype=torch.int32, device=device)
+    free_slots = (
+        (
+            torch.arange(query_rows, dtype=torch.int32, device=device)[:, None, None] * half_width
+            + torch.arange(2, dtype=torch.int32, device=device)[None, :, None] * (slot_count // 2)
+            + torch.arange(half_width, dtype=torch.int32, device=device)[None, None, :]
+            + resident_capacity // 2
+        )
+        .flatten()
+        .unsqueeze(0)
+    )
+    initial_free_slots = free_slots.clone()
+    free_head = torch.zeros((1, free_head_stride), dtype=torch.int32, device=device)
+    predicted = torch.arange(query_rows * topk_width, dtype=torch.int32, device=device).view(query_rows, topk_width)
+
+    def make_prediction():
+        candidates = torch.arange(query_rows * topk_width, dtype=torch.int32, device=device).view_as(predicted) + 20000
+        for half in range(2):
+            begin = half * half_width
+            candidates[:, begin : begin + resident_per_half] = torch.arange(
+                resident_per_half, dtype=torch.int32, device=device
+            ) + half * (resident_capacity // 2)
+        return candidates
+
+    resident_tokens = torch.arange(resident_capacity, dtype=torch.int32, device=device)
+    resident_slots = torch.cat(
+        (resident_tokens[: resident_capacity // 2], resident_tokens[resident_capacity // 2 :] + query_rows * half_width)
+    )
+    index[:, :resident_capacity] = resident_slots
+    reverse[:, resident_slots.long()] = resident_tokens
+    predicted.copy_(make_prediction())
+    exact = predicted.clone()
+    request_ids = torch.ones(1, dtype=torch.int64, device=device)
+    sequence_lengths = torch.full((1,), 65536, dtype=torch.int32, device=device)
+    cumulative = torch.full((1,), query_rows, dtype=torch.int32, device=device)
+    block_table = torch.zeros((1, 8), dtype=torch.int32, device=device)
+
+    def lookup(topk, phase):
+        return torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            index,
+            reverse,
+            free_slots,
+            free_head,
+            topk,
+            request_ids,
+            sequence_lengths,
+            cumulative,
+            block_table,
+            query_rows - 1,
+            slot_count + 128,
+            False,
+            False,
+            True,
+            phase,
+        )
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        lookup(predicted, 1)
+        formal = lookup(exact, 2)
+        metadata_offset = query_rows * topk_width
+        pools = formal[2][metadata_offset : metadata_offset + query_rows]
+        mode_offset = metadata_offset + query_rows * 5
+        modes = formal[2][mode_offset : mode_offset + query_rows]
+        torch.ops._C_ascend.dsa_maintain(
+            index, reverse, free_slots, free_head, pools, formal[0], modes, query_rows, 0, query_rows - 1
+        )
+    torch.npu.synchronize()
+
+    for offset, swap_halves in ((5000, False), (20000, True), (0, False)):
+        predicted.copy_(make_prediction())
+        exact.copy_(predicted)
+        for half in range(2):
+            begin = half * half_width + resident_per_half
+            end = (half + 1) * half_width
+            exact[:, begin:end].add_(offset)
+        if swap_halves:
+            exact.copy_(exact.reshape(query_rows, 2, half_width).flip(1).reshape_as(exact))
+        if invalid_history:
+            exact[:, -4:] = torch.tensor([-1, -2, index_width, 65536], dtype=torch.int32, device=device)
+        graph.replay()
+        torch.npu.synchronize()
+        resident_slots = formal[0]
+        history = (exact >= 0) & (exact < 65536)
+        assert bool(((resident_slots[history] >= 0) & (resident_slots[history] < slot_count)).all())
+        assert not bool((index < -1).any())
+        assert not bool((reverse < -1).any())
+        reverse_tokens = reverse[0, resident_slots[history]] & token_mask
+        torch.testing.assert_close(reverse_tokens, exact[history], rtol=0, atol=0)
+        torch.testing.assert_close(index[0, exact[history]], resident_slots[history], rtol=0, atol=0)
+    # Padded requests must never borrow pool zero or mutate its transactions.
+    preserved = [value.clone() for value in (index, reverse, free_slots, free_head)]
+    request_ids.zero_()
+    graph.replay()
+    torch.npu.synchronize()
+    for value, expected in zip((index, reverse, free_slots, free_head), preserved):
+        torch.testing.assert_close(value, expected, rtol=0, atol=0)
+    assert not bool(formal[1][:, 32 : 32 + topk_width].any())
+
+    # Reentry starts from fresh state while reusing the captured graph/buffers.
+    index.fill_(-1)
+    reverse.fill_(-1)
+    free_slots.copy_(initial_free_slots)
+    free_head.zero_()
+    request_ids.fill_(1)
+    predicted.add_(3000)
+    exact.copy_(predicted)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(index[0, exact.flatten()], formal[0].flatten(), rtol=0, atol=0)
+    assert not bool((index < -1).any())
+    assert not bool((reverse < -1).any())
+    graph.reset()
+    torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("query_rows", [1, 4])
+def test_prediction_reservations_invalidated_before_reconcile(query_rows):
+    """An invalidated pending slot is empty capacity, not a lost reservation."""
+    if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "dsa_lookup_prepare_plan"):
+        pytest.skip("NPU DSA operators are unavailable")
+    torch.npu.set_device(0)
+    device = torch.device("npu:0")
+    topk_width, half_width, resident_capacity = 2048, 1024, 8192
+    slot_count = resident_capacity + query_rows * topk_width
+    index = torch.full((1, 128 * 1024), -1, dtype=torch.int32, device=device)
+    reverse = torch.full((1, slot_count), -1, dtype=torch.int32, device=device)
+    free_slots = (
+        (
+            torch.arange(query_rows, dtype=torch.int32, device=device)[:, None, None] * half_width
+            + torch.arange(2, dtype=torch.int32, device=device)[None, :, None] * (slot_count // 2)
+            + torch.arange(half_width, dtype=torch.int32, device=device)[None, None, :]
+            + resident_capacity // 2
+        )
+        .flatten()
+        .unsqueeze(0)
+    )
+    heads = torch.zeros((1, query_rows * 32), dtype=torch.int32, device=device)
+    predicted = (
+        torch.arange(query_rows * topk_width, dtype=torch.int32, device=device).view(query_rows, topk_width) + 20000
+    )
+    exact = predicted.remainder(4000)
+    ids = torch.ones(1, dtype=torch.int64, device=device)
+    prediction_lengths = torch.full((1,), 65536, dtype=torch.int32, device=device)
+    exact_lengths = torch.full((1,), 4000 + query_rows, dtype=torch.int32, device=device)
+    cumulative = torch.full((1,), query_rows, dtype=torch.int32, device=device)
+    table = torch.zeros((1, 8), dtype=torch.int32, device=device)
+
+    def lookup(topk, lengths, invalidate, phase):
+        return torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            index,
+            reverse,
+            free_slots,
+            heads,
+            topk,
+            ids,
+            lengths,
+            cumulative,
+            table,
+            query_rows - 1,
+            slot_count + 128,
+            invalidate,
+            False,
+            True,
+            phase,
+        )
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        lookup(predicted, prediction_lengths, False, 1)
+        formal = lookup(exact, exact_lengths, True, 2)
+        reverse_before_maintain = reverse.clone()
+        offset = query_rows * topk_width
+        pools = formal[2][offset : offset + query_rows]
+        offset += query_rows * 5
+        modes = formal[2][offset : offset + query_rows]
+        torch.ops._C_ascend.dsa_maintain(
+            index, reverse, free_slots, heads, pools, formal[0], modes, query_rows, 0, query_rows - 1
+        )
+    for _ in range(3):
+        graph.replay()
+        torch.npu.synchronize()
+        slots = formal[0]
+        assert bool(((slots >= 0) & (slots < slot_count)).all())
+        assert not bool((formal[1][:, 32 : 32 + topk_width] == 0).any())
+        tokens = reverse_before_maintain[0, slots.flatten()] & ((1 << 30) - 1)
+        torch.testing.assert_close(tokens, exact.flatten(), rtol=0, atol=0)
+        assert bool((index[0, exact.flatten()] >= 0).all())
+        assert not bool((index < -1).any())
+        assert not bool((reverse < -1).any())
+    graph.reset()
+    torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_lookup_trailing_graph_padding_clears_previous_consumer_plan(compact):
+    """An effective Q4 -> Q2 replay must not publish stale routes or Host writes."""
+    if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "dsa_lookup_prepare_plan"):
+        pytest.skip("NPU DSA operators are unavailable")
+    torch.npu.set_device(0)
+    device = torch.device("npu:0")
+    query_rows, topk_width, half_width, slot_count = 4, 2048, 1024, 16384
+    index = torch.full((1, 128 * 1024), -1, dtype=torch.int32, device=device)
+    reverse = torch.full((1, slot_count), -1, dtype=torch.int32, device=device)
+    free_slots = (
+        (
+            torch.arange(query_rows, dtype=torch.int32, device=device)[:, None, None] * half_width
+            + torch.arange(2, dtype=torch.int32, device=device)[None, :, None] * (slot_count // 2)
+            + torch.arange(half_width, dtype=torch.int32, device=device)[None, None, :]
+            + 4096
+        )
+        .flatten()
+        .unsqueeze(0)
+    )
+    heads = torch.zeros((1, query_rows * 32), dtype=torch.int32, device=device)
+    topk = torch.arange(query_rows * topk_width, dtype=torch.int32, device=device).view(query_rows, topk_width)
+    ids = torch.ones(1, dtype=torch.int64, device=device)
+    lengths = torch.full((1,), 65536, dtype=torch.int32, device=device)
+    cumulative = torch.full((1,), query_rows, dtype=torch.int32, device=device)
+    table = torch.ones((1, 8), dtype=torch.int32, device=device)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        formal = torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            index,
+            reverse,
+            free_slots,
+            heads,
+            topk,
+            ids,
+            lengths,
+            cumulative,
+            table,
+            query_rows - 1,
+            slot_count + 128,
+            False,
+            True,
+            compact,
+            0,
+        )
+        offset = query_rows * topk_width
+        pools = formal[-1][offset : offset + query_rows]
+        offset += query_rows * 5
+        modes = formal[-1][offset : offset + query_rows]
+        torch.ops._C_ascend.dsa_maintain(
+            index, reverse, free_slots, heads, pools, formal[0], modes, query_rows, 0, query_rows - 1
+        )
+    graph.replay()
+    torch.npu.synchronize()
+    cumulative.fill_(2)
+    topk.add_(10000)
+    graph.replay()
+    torch.npu.synchronize()
+    membership = formal[1] if compact else formal[3]
+    begin, control = (32, 2080) if compact else (14336, 16384)
+    assert not bool(membership[2:, begin : begin + topk_width].any())
+    assert not bool(membership[2:, control + 13].any())
+    packed = formal[-1]
+    offset = query_rows * (topk_width + 6)
+    torch.testing.assert_close(
+        packed[offset:].view(-1)[: query_rows * topk_width].view_as(topk)[2:],
+        torch.full_like(topk[2:], -1),
+        rtol=0,
+        atol=0,
+    )
+    offset += query_rows * topk_width
+    expected_sink = torch.tensor(
+        [slot_count + query_rows + 2, slot_count + query_rows + 3], dtype=torch.int32, device=device
+    )
+    torch.testing.assert_close(packed[offset : offset + query_rows][2:], expected_sink, rtol=0, atol=0)
+    offset += query_rows
+    assert not bool(packed[offset : offset + query_rows][2:].any())  # lengths
+    offset += query_rows
+    assert not bool(packed[offset : offset + 2 * query_rows].view(query_rows, 2)[2:].any())  # request IDs
+    offset += query_rows * 2
+    common = packed[offset : offset + 3 * query_rows].view(3, query_rows)
+    assert not bool(common[:2, 2:].any())  # prefix and visibility
+    assert bool((common[2, 2:] == 2).all())  # zero query length in each padded row
+    assert not bool(packed[offset + 3 * query_rows :].view(query_rows, -1)[2:].any())
+    graph.reset()
+    torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("query_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("batch", [1, 12, 32])
+def test_prediction_mtp_rows_probe_before_publishing_each_half(query_rows, batch):
+    """Q3 requests must keep their snapshot even across flattened job iterations."""
+    if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "dsa_lookup_prepare_plan"):
+        pytest.skip("NPU DSA operators are unavailable")
+    torch.npu.set_device(0)
+    device, topk_width, half_width = "npu:0", 2048, 1024
+    slots = 8192 + query_rows * topk_width
+    half_slots = slots // 2
+    rows = query_rows * batch
+    index = torch.empty((batch, 131072), dtype=torch.int32, device=device)
+    reverse = torch.empty((batch, slots), dtype=torch.int32, device=device)
+    initial_free = (
+        (
+            torch.arange(query_rows)[:, None, None] * half_width
+            + torch.arange(2)[None, :, None] * half_slots
+            + torch.arange(half_width)[None, None, :]
+            + 4096
+        )
+        .flatten()
+        .int()
+        .to(device)
+        .expand(batch, -1)
+        .clone()
+    )
+    free = torch.empty_like(initial_free)
+    heads = torch.empty((batch, query_rows * 32), dtype=torch.int32, device=device)
+    topk = torch.full((rows, topk_width), -1, dtype=torch.int32, device=device)
+    ids = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
+    lengths = torch.full((batch,), 65536, dtype=torch.int32, device=device)
+    cumulative = torch.arange(1, batch + 1, dtype=torch.int32, device=device) * query_rows
+    table = torch.zeros((batch, 8), dtype=torch.int32, device=device)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        index.fill_(-1)
+        reverse.fill_(-1)
+        free.copy_(initial_free)
+        heads.zero_()
+        output = torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            index,
+            reverse,
+            free,
+            heads,
+            topk,
+            ids,
+            lengths,
+            cumulative,
+            table,
+            query_rows - 1,
+            slots + 128,
+            False,
+            False,
+            True,
+            1,
+        )
+    for offset in (0, 100):
+        topk[:, :3].copy_(torch.tensor([10, 10, 20], dtype=torch.int32) + offset)
+        topk[:, half_width : half_width + 3].copy_(torch.tensor([10, 30, 30], dtype=torch.int32) + offset)
+        graph.replay()
+        torch.npu.synchronize()
+        actual = output[0].cpu().view(batch, query_rows, topk_width)
+        expected_first = (
+            4096
+            + torch.arange(query_rows, dtype=torch.int32)[:, None] * half_width
+            + torch.arange(3, dtype=torch.int32)
+        )
+        expected_second = expected_first.clone() + half_slots
+        expected_second[:, 0] = 4096
+        expected_second[:, 1:] -= 1
+        torch.testing.assert_close(actual[:, :, :3], expected_first.expand(batch, -1, -1), rtol=0, atol=0)
+        torch.testing.assert_close(
+            actual[:, :, half_width : half_width + 3], expected_second.expand(batch, -1, -1), rtol=0, atol=0
+        )
+        expected_index = (torch.tensor([4096, 4098, half_slots + 4096], dtype=torch.int64) - (1 << 31)).int()
+        torch.testing.assert_close(
+            index[:, [10 + offset, 20 + offset, 30 + offset]].cpu(), expected_index.expand(batch, -1), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            heads.cpu().view(batch, query_rows, 2, 16)[..., 0],
+            torch.tensor([3, 2], dtype=torch.int32).expand(batch, query_rows, -1),
+            rtol=0,
+            atol=0,
+        )
+    graph.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("query_rows", [1, 4])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_prediction_ready_is_private_to_leader(dtype, query_rows, compressed, indexshare_host_pool):
+    """Predicted L0 payload must remain a miss for poisoned follower caches."""
+    torch.npu.set_device(0)
+    slots, stride, page, columns = 8192 + query_rows * 2048, 8192 + query_rows * 2048 + 128, 128, 65
+    width, rope = (656, 0) if dtype == torch.int8 else (512, 64)
+    index = torch.full((1, 131072), -1, dtype=torch.int32, device="npu")
+    reverse = torch.full((1, slots), -1, dtype=torch.int32, device="npu")
+    index[0, 1] = 1
+    reverse[0, 1] = 1
+    free_slots = (
+        (
+            torch.arange(query_rows, dtype=torch.int32, device="npu")[:, None, None] * 1024
+            + torch.arange(2, dtype=torch.int32, device="npu")[None, :, None] * (slots // 2)
+            + torch.arange(1024, dtype=torch.int32, device="npu")[None, None, :]
+            + 4096
+        )
+        .flatten()
+        .unsqueeze(0)
+    )
+    initial = (index.clone(), reverse.clone(), free_slots.clone())
+    heads = torch.zeros((1, query_rows * 32), dtype=torch.int32, device="npu")
+    topk = torch.full((query_rows, 2048), -1, dtype=torch.int32, device="npu")
+    topk[:, :4] = torch.tensor([2, 3, 4, 5], dtype=torch.int32, device="npu")
+    exact = topk.clone()
+    exact[:, :6] = torch.tensor([1, 2, 3, 99, -1, 8192], dtype=torch.int32, device="npu")
+    exact[:, 1024:1026] = torch.tensor([2, 3], dtype=torch.int32, device="npu")
+    ids = torch.ones(1, dtype=torch.int64, device="npu")
+    lengths = torch.tensor([8192 + query_rows], dtype=torch.int32, device="npu")
+    cumulative = torch.tensor([query_rows], dtype=torch.int32, device="npu")
+    table = torch.arange(columns, dtype=torch.int32, device="npu").unsqueeze(0)
+    host_k = indexshare_host_pool.empty((columns, page, width), dtype=dtype)
+    host_v = (
+        indexshare_host_pool.empty((columns, page, rope), dtype=dtype)
+        if rope
+        else torch.empty(columns, page, 0, dtype=dtype)
+    )
+    host_k.copy_(torch.arange(columns * page).remainder(89).to(dtype).view(columns, page, 1).expand_as(host_k))
+    host_v.fill_(7)
+    leader_k = torch.full((1, stride, width), -3, dtype=dtype, device="npu")
+    leader_v = torch.full((1, stride, rope), -3, dtype=dtype, device="npu")
+    follower_k, follower_v = torch.full_like(leader_k, -9), torch.full_like(leader_v, -9)
+    leader_k[0, 1].copy_(host_k[0, 1])
+    follower_k[0, 1].copy_(host_k[0, 1])
+    ready = [torch.empty(query_rows, 1, 2096, dtype=torch.int16, device="npu") for _ in range(3)]
+
+    def lookup(candidates, phase):
+        return torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            index,
+            reverse,
+            free_slots,
+            heads,
+            candidates,
+            ids,
+            lengths,
+            cumulative,
+            table,
+            query_rows - 1,
+            stride,
+            False,
+            False,
+            True,
+            phase,
+        )
+
+    def gather(plan, membership, key, value, output):
+        packed = plan[2]
+        tokens = membership.shape[0]
+        offset = query_rows * 2054
+        query = packed[offset : offset + tokens * 2048].view(tokens, 2048)
+        offset += tokens * 2048 + tokens * 4
+        prefix = packed[offset : offset + tokens]
+        offset += tokens * 3
+        tables = packed[offset : offset + tokens * columns].view(tokens, columns)
+        return torch.ops._C_ascend.dsa_kv_gather(
+            query,
+            membership.unsqueeze(1) if membership.ndim == 2 else membership,
+            prefix,
+            tables,
+            key,
+            value,
+            host_k,
+            host_v,
+            output[:tokens],
+            page,
+            2080,
+            32,
+        )
+
+    def run():
+        predicted = lookup(topk[:1] if compressed else topk, 1)
+        gather(predicted, predicted[1], leader_k, leader_v, ready[0])
+        formal = lookup(exact, 2)
+        base_size = query_rows * 2054 + query_rows * (2055 + columns)
+        leader_plan = formal[2][(base_size + 7) // 8 * 8 :].view(torch.int16).view(query_rows, 1, 2096)
+        gather(formal, leader_plan, leader_k, leader_v, ready[1])
+        gather(formal, formal[1], follower_k, follower_v, ready[2])
+        return formal, leader_plan
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        formal, leader_plan = run()
+    for _ in range(3):
+        index.copy_(initial[0])
+        reverse.copy_(initial[1])
+        free_slots.copy_(initial[2])
+        heads.zero_()
+        follower_k[:, 4096:].fill_(-9)
+        graph.replay()
+        torch.npu.synchronize()
+        shared_body = formal[1][:, 32:2080].cpu()
+        leader_body = leader_plan[:, 0, 32:2080].cpu()
+        assert bool((shared_body[:, 1:3] < 0).all())
+        assert bool((leader_body[:, 1:3] > 0).all())
+        assert bool((shared_body[:, 0] > 0).all())
+        assert bool((leader_body[:, 0] > 0).all())
+        assert bool((shared_body[:, 3] < 0).all())
+        assert bool((leader_body[:, 3] < 0).all())
+        assert bool((shared_body[:, 4] == 0).all())
+        for row in range(query_rows):
+            for rank in (0, 1, 2, 3, 1024, 1025):
+                token = int(exact[row, rank].cpu())
+                leader_slot = abs(int(leader_body[row, rank])) - 1
+                shared_slot = abs(int(shared_body[row, rank])) - 1
+                assert leader_slot == shared_slot
+                expected = host_k[token // page, token % page]
+                torch.testing.assert_close(leader_k[0, leader_slot].cpu(), expected, rtol=0, atol=0)
+                torch.testing.assert_close(follower_k[0, shared_slot].cpu(), expected, rtol=0, atol=0)
+    graph.reset()
+    torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("query_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("phase", [0, 1, 2])
+def test_lookup_prediction_meta_preserves_normal_contract(query_rows, phase):
+    assert enable_custom_op()
+    tokens, columns = query_rows, 65
+    options = {"dtype": torch.int32, "device": "meta"}
+    index = torch.empty(1, 131072, **options)
+    reverse = torch.empty(1, 8192 + query_rows * 2048, **options)
+    free_slots = torch.empty(1, query_rows * 2048, **options)
+    heads = torch.empty(1, query_rows * 32, **options)
+    topk = torch.empty(tokens, 2048, **options)
+    ids = torch.empty(1, dtype=torch.int64, device="meta")
+    lengths, cumulative = torch.empty(1, **options), torch.empty(1, **options)
+    table = torch.empty(1, columns, **options)
+    slots, shared, prepared = torch.ops._C_ascend.dsa_lookup_prepare_plan(
+        index,
+        reverse,
+        free_slots,
+        heads,
+        topk,
+        ids,
+        lengths,
+        cumulative,
+        table,
+        query_rows - 1,
+        reverse.shape[1] + 128,
+        False,
+        False,
+        True,
+        phase,
+    )
+    base_size = query_rows * 2054 + tokens * (2055 + columns)
+    expected_size = (base_size + 7) // 8 * 8 + tokens * 1048 if phase == 2 else base_size
+    assert slots.shape == (query_rows, 2048)
+    assert shared.shape == (tokens, 2096)
+    assert shared.dtype == torch.int16
+    assert prepared.shape == (expected_size,)
+    if phase:
+        with pytest.raises(RuntimeError, match="compact"):
+            torch.ops._C_ascend.dsa_lookup_prepare_plan(
+                index,
+                reverse,
+                free_slots,
+                heads,
+                topk,
+                ids,
+                lengths,
+                cumulative,
+                table,
+                query_rows - 1,
+                reverse.shape[1] + 128,
+                False,
+                False,
+                False,
+                phase,
+            )
+
+
+@pytest.mark.parametrize("query_rows", [2, 3, 4])
+@pytest.mark.parametrize("batch", [1, 3, 24, 25])
+def test_compressed_prediction_matches_expanded_first_query(query_rows, batch):
+    """One prediction per request must preserve the full-Q formal transaction."""
+    if not enable_custom_op() or not all(
+        hasattr(torch.ops._C_ascend, name) for name in ("dsa_lookup_prepare_plan", "dsa_maintain")
+    ):
+        pytest.skip("NPU DSA operators are unavailable")
+    torch.npu.set_device(0)
+    device, width, half = "npu:0", 2048, 1024
+    rows, slots = batch * query_rows, 8192 + query_rows * width
+    initial_free = (
+        (
+            torch.arange(query_rows)[:, None, None] * half
+            + torch.arange(2)[None, :, None] * (slots // 2)
+            + torch.arange(half)[None, None, :]
+            + 4096
+        )
+        .flatten()
+        .int()
+        .to(device)
+        .expand(batch, -1)
+        .clone()
+    )
+    images = (
+        torch.full((batch, 131072), -1, dtype=torch.int32, device=device),
+        torch.full((batch, slots), -1, dtype=torch.int32, device=device),
+        initial_free,
+        torch.zeros((batch, query_rows * 32), dtype=torch.int32, device=device),
+    )
+    states = [[x.clone() for x in images] for _ in range(2)]
+    predictions = [
+        torch.full((batch, width), -1, dtype=torch.int32, device=device),
+        torch.full((rows, width), -1, dtype=torch.int32, device=device),
+    ]
+    exact = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    ids = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
+    lengths = torch.full((batch,), 65536, dtype=torch.int32, device=device)
+    cumulative = torch.arange(1, batch + 1, dtype=torch.int32, device=device) * query_rows
+    table = torch.arange(batch * 8, dtype=torch.int32, device=device).view(batch, 8)
+    graphs, outputs, prediction_outputs = [], [], []
+    for state, predicted in zip(states, predictions):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            for dst, image in zip(state, images):
+                dst.copy_(image)
+            predicted_output = torch.ops._C_ascend.dsa_lookup_prepare_plan(
+                *state,
+                predicted,
+                ids,
+                lengths,
+                cumulative,
+                table,
+                query_rows - 1,
+                slots + 128,
+                False,
+                False,
+                True,
+                1,
+            )
+            formal = torch.ops._C_ascend.dsa_lookup_prepare_plan(
+                *state,
+                exact,
+                ids,
+                lengths,
+                cumulative,
+                table,
+                query_rows - 1,
+                slots + 128,
+                False,
+                False,
+                True,
+                2,
+            )
+            pools = formal[2][rows * width : rows * width + rows]
+            modes = formal[2][rows * width + rows * 5 : rows * width + rows * 6]
+            torch.ops._C_ascend.dsa_maintain(*state, pools, formal[0], modes, rows, 0, query_rows - 1)
+        graphs.append(graph)
+        outputs.append(formal)
+        prediction_outputs.append(predicted_output)
+    selected = list(range(5)) + list(range(16, 21)) + list(range(32, 2096))
+    for wrong, padding in ((False, False), (True, False), (True, True)):
+        counts = [query_rows] * batch
+        raw_ids = list(range(1, batch + 1))
+        if padding and batch > 1:
+            counts[1], raw_ids[1], counts[-1] = 0, -1, 1
+        ends = torch.tensor(counts, dtype=torch.int32).cumsum(0).int()
+        starts = [0] + ends.tolist()[:-1]
+        candidates = torch.arange(width, dtype=torch.int32)[None, :] + 20000 + torch.arange(batch)[:, None] * 5000
+        expanded = torch.full((rows, width), -1, dtype=torch.int32)
+        formal_tokens = expanded.clone()
+        for request, (start, count) in enumerate(zip(starts, counts)):
+            if count:
+                expanded[start] = candidates[request]
+                for q in range(count):
+                    formal_tokens[start + q] = candidates[request] + (10000 + q * width if wrong else 0)
+        predictions[0].copy_(candidates)
+        predictions[1].copy_(expanded)
+        exact.copy_(formal_tokens)
+        cumulative.copy_(ends)
+        ids.copy_(torch.tensor(raw_ids, dtype=torch.int64))
+        for graph in graphs:
+            graph.replay()
+        torch.npu.synchronize()
+        for left, right in zip(states[0], states[1]):
+            torch.testing.assert_close(left.cpu(), right.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(outputs[0][0].cpu(), outputs[1][0].cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(outputs[0][1][:, selected].cpu(), outputs[1][1][:, selected].cpu(), rtol=0, atol=0)
+        leader_offset = (rows * 2054 + rows * 2063 + 7) // 8 * 8
+        for_left = outputs[0][2][leader_offset:].view(torch.int16).reshape(rows, 2096)
+        for_right = outputs[1][2][leader_offset:].view(torch.int16).reshape(rows, 2096)
+        torch.testing.assert_close(for_left[:, selected].cpu(), for_right[:, selected].cpu(), rtol=0, atol=0)
+        for request, (start, count) in enumerate(zip(starts, counts)):
+            if count and raw_ids[request] > 0:
+                torch.testing.assert_close(
+                    prediction_outputs[0][1][request, selected].cpu(),
+                    prediction_outputs[1][1][start, selected].cpu(),
+                    rtol=0,
+                    atol=0,
+                )
+    for graph in graphs:
+        graph.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16])
+@pytest.mark.parametrize("control", [2080, 16384])
+def test_indexshare_group_gathers_and_next_leader_graph(dtype, control, indexshare_host_pool):
+    """Three private follower plans precede the next leader's payload copy."""
+    page, rows, width = 128, 2, 656 if dtype == torch.int8 else 512
+    rope_width = 0 if dtype == torch.int8 else 64
+    group = tuple(f"layer.{i}" for i in range(4))
+    hosts = [
+        (
+            indexshare_host_pool.empty((2, page, width), dtype=dtype),
+            indexshare_host_pool.empty((2, page, rope_width), dtype=dtype)
+            if rope_width
+            else torch.empty((2, page, 0), dtype=dtype),
+        )
+        for _ in range(5)
+    ]
+    keys = [torch.full((2, page, width), -3, dtype=dtype, device="npu") for _ in hosts]
+    values = [torch.full((2, page, rope_width), -3, dtype=dtype, device="npu") for _ in hosts]
+    topk = torch.full((rows, 2048), -1, dtype=torch.int32, device="npu")
+    topk[:, :2] = torch.tensor([[7, 9], [11, 13]], dtype=torch.int32, device="npu")
+    member = torch.zeros((rows, 1, control + 16), dtype=torch.int16, device="npu")
+    member[:, 0, control - 2048 : control - 2048 + 2] = torch.tensor([-1, -3], device="npu")
+    member[:, 0, control + 4] = torch.tensor([0, 1], device="npu")
+    member[:, 0, control + 6] = page
+    prefix = torch.full((rows,), 100, dtype=torch.int32, device="npu")
+    table = torch.tensor([[1], [0]], dtype=torch.int32, device="npu")
+    common = DsaAttentionInputs(prefix, prefix, prefix, table, prefix, prefix)
+    plan = SimpleNamespace(group=group, topk=topk, membership=member, common_inputs=common, control_offset=control)
+    manager = SimpleNamespace(
+        lookup_backend="turbo_lookup" if control == 2080 else "fused_lookup_update",
+        plan_backend=SimpleNamespace(npu_layer_groups={group[0]: group}),
+        max_num_topk_rows=rows,
+        topk_buffers_k=keys,
+        topk_buffers_v=values,
+        block_size=page,
+        _get_offload_layer_id=group.index,
+        get_fused_overlap_cpu_kv_inputs=lambda name: hosts[group.index(name)],
+    )
+    prefetch = DsaIndexSharePrefetch(manager)
+    transfer = torch.npu.Stream()
+    next_ready = torch.empty_like(member)
+    observed = [torch.empty_like(member) for _ in range(3)]
+    context = SimpleNamespace(capturing=False)
+
+    def run():
+        done = prefetch.submit_group(group[0], plan)
+        transfer.wait_event(done)
+        with torch.npu.stream(transfer):
+            torch.ops._C_ascend.dsa_kv_gather(
+                topk, member, prefix, table, keys[4], values[4], *hosts[4], next_ready, page, control, 32
+            )
+            next_done = transfer.record_event()
+        for i, name in enumerate(group[1:]):
+            observed[i].copy_(prefetch.consume(name, plan))
+        torch.npu.current_stream().wait_event(next_done)
+
+    def check():
+        expected = member.cpu()
+        expected[:, 0, control - 2048 : control - 2048 + 2] *= -1
+        expected[:, 0, control + 7] = 0x5A52
+        for ready in (*observed, next_ready):
+            torch.testing.assert_close(ready.cpu(), expected, rtol=0, atol=0)
+        for layer in range(1, 5):
+            for row, host_page in enumerate((1, 0)):
+                for slot, rank in ((0, 0), (2, 1)):
+                    token = int(topk.cpu()[row, rank])
+                    torch.testing.assert_close(
+                        keys[layer][row, slot].cpu(), hosts[layer][0][host_page, token], rtol=0, atol=0
+                    )
+                    if rope_width:
+                        torch.testing.assert_close(
+                            values[layer][row, slot].cpu(), hosts[layer][1][host_page, token], rtol=0, atol=0
+                        )
+            assert bool((keys[layer][:, 3:] == -3).all())
+        assert not prefetch.pending
+
+    graph = torch.npu.NPUGraph()
+    with (
+        patch(
+            "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch.get_forward_context",
+            return_value=context,
+        ),
+        patch("vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch.wait_for_kv_layer_from_connector"),
+    ):
+        for i, (key, value) in enumerate(hosts):
+            key.fill_(i + 1)
+            value.fill_(i + 2)
+        run()
+        check()
+        context.capturing = True
+        with torch.npu.graph(graph), ExitStack() as finalizers:
+            context._graph_capture_finalizers = finalizers
+            run()
+        context.capturing = False
+        for iteration in range(4):
+            for i, (key, value) in enumerate(hosts):
+                key.fill_(iteration + i + 1)
+                value.fill_(iteration + i + 2)
+            for cache in (*keys, *values):
+                cache.fill_(-3)
+            topk[:, :2] += 1
+            graph.replay()
+            check()
+        graph.reset()
+        torch.npu.synchronize()

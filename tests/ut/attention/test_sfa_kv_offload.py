@@ -393,10 +393,15 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
     )
 
 
-@pytest.mark.parametrize("lookup_backend", ["turbo_lookup", "fused_lookup_update"])
+@pytest.mark.parametrize(
+    "lookup_backend,prediction", [("turbo_lookup", False), ("fused_lookup_update", False), ("turbo_lookup", True)]
+)
 @pytest.mark.parametrize("enable_c8", [False, True])
 @pytest.mark.parametrize("has_prefill", [False, True])
-def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8, has_prefill):
+@pytest.mark.parametrize("exact_prefetch", [False, True])
+def test_npu_backends_share_host_capable_sfa_consumer(
+    lookup_backend, prediction, enable_c8, has_prefill, exact_prefetch
+):
     impl = _make_fused_overlap_impl()
     impl.lookup_backend = lookup_backend
     impl.enable_sparse_sfa_c8 = enable_c8
@@ -422,6 +427,7 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
     control_offset = 2080 if compact else 16384
     plan = SimpleNamespace(
         topk=topk,
+        group=(layer,),
         membership=torch.zeros((2, 1, control_offset + 16), dtype=torch.int16),
         block_table=table,
         block_status=torch.zeros((2, 1, 8), dtype=torch.int32),
@@ -432,7 +438,17 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
     cache_dtype = torch.int8 if enable_c8 else torch.bfloat16
     cache_k = torch.zeros((2, 8, 1, 3), dtype=cache_dtype)
     cache_v = torch.zeros((2, 8, 1, 0 if enable_c8 else 1), dtype=cache_dtype)
+    leader = torch.ones_like(plan.membership)
+    predictor = MagicMock()
+    predictor.consume.return_value = leader
+    followers_ready = object()
+    prefetch = MagicMock()
+    prefetch.consume.return_value = plan.membership
+    prefetch.submit_group.side_effect = lambda *args: calls.append("follower_gathers") or followers_ready
+    predictor.submit_transfer.side_effect = lambda *args: calls.append("prediction_transfer")
     manager = SimpleNamespace(
+        indexshare_prefetch=prefetch if exact_prefetch else None,
+        hidden_state_prefetch=predictor if prediction else None,
         prepare_npu_fused_plan=MagicMock(return_value=plan),
         prepare_fused_lookup_update_plan=MagicMock(return_value=plan),
         topk_buffers_k=[cache_k],
@@ -466,8 +482,14 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
     assert calls == [
         *(["current_kv"] if has_prefill else []),
         "host_capable_sfa",
+        *(["follower_gathers"] if exact_prefetch else []),
+        *(["prediction_transfer"] if prediction else []),
         "finish",
     ]
+    if prediction:
+        predictor.submit_transfer.assert_called_once_with(layer, followers_ready if exact_prefetch else None)
+    else:
+        predictor.submit_transfer.assert_not_called()
     if lookup_backend == "turbo_lookup":
         manager.prepare_npu_fused_plan.assert_called_once()
         manager.prepare_fused_lookup_update_plan.assert_not_called()
@@ -475,7 +497,8 @@ def test_npu_backends_share_host_capable_sfa_consumer(lookup_backend, enable_c8,
         manager.prepare_fused_lookup_update_plan.assert_called_once()
         manager.prepare_npu_fused_plan.assert_not_called()
     assert op_inputs["membership_control_offset"] == plan.control_offset
-    assert op_inputs["membership"] is plan.membership
+    assert op_inputs["membership"] is (leader if prediction else plan.membership)
+    assert predictor.consume.call_count == int(prediction)
     assert op_inputs["topk_indices"] is plan.topk
     if enable_c8:
         assert op_inputs["resident_indices"] is plan.resident_layout[0]

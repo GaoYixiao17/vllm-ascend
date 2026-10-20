@@ -1,11 +1,11 @@
 """SFA backend for sparse KV offload.
 
 The NPU decode path keeps a per-layer hot cache and a shared Host KV pool.
-Grouped Lookup publishes the attention plan; every IndexShare layer consumes
-its misses inside SFA.
-The Prolog writes current KV into the hot cache and schedules its Host copy.
-Maintain updates the shared slot metadata after Lookup. Packed C8 uses the
-quantized offload SFA operator; BF16 uses fused overlap SFA on every layer.
+Grouped Lookup publishes a shared miss plan; each layer fills its own KV
+through SFA or an optional exact follower Gather. Hidden-state prediction fills
+only the next group leader and uses a private ready plan for that leader.
+The Prolog writes current KV into the hot cache. NPU C8/C16 use sfa_offload;
+CPU Lookup keeps fused overlap SFA. Maintain updates shared slot metadata.
 Prefill is available only with ``keep_device_kv_cache=True``.
 """
 
@@ -217,6 +217,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.block_size = self.vllm_config.cache_config.block_size
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.lookup_backend = offload_cfg.lookup_backend
+        self.enable_hidden_state_prefetch = offload_cfg.enable_prefetch_with_hidden_states
         self.lru_resident_capacity = offload_cfg.topk_buffer_size
         self.sfa_sparse_topk = offload_cfg.topk
 
@@ -354,6 +355,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self._current_attn_metadata = attn_metadata
         self._current_num_input_tokens = hidden_states.shape[0]
         try:
+            if self.enable_hidden_state_prefetch and attn_metadata is not None:
+                prediction = get_sparse_kv_offload_manager().hidden_state_prefetch
+                prediction.before_layer(layer_name)
+                if self._is_decode_only(attn_metadata):
+                    prediction.start(layer_name, hidden_states)
             return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         finally:
             self._current_layer_name = None
@@ -1026,6 +1032,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         host_k, host_v = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
         prefetch = getattr(manager, "indexshare_prefetch", None)
         membership = plan.membership if prefetch is None else prefetch.consume(layer_name, plan)
+        prediction = manager.hidden_state_prefetch
+        if prediction is not None and layer_name == plan.group[0]:
+            membership = prediction.consume(layer_name, plan)
         offload_inputs = {}
         if self.enable_sparse_sfa_c8:
             assert plan.resident_layout is not None
@@ -1057,8 +1066,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             output_tokens=output_tokens,
             **offload_inputs,
         )
-        if prefetch is not None:
-            prefetch.submit_next(layer_name, plan)
+        followers_ready = None if prefetch is None else prefetch.submit_group(layer_name, plan)
+        if prediction is not None:
+            prediction.submit_transfer(layer_name, followers_ready)
         manager.finish_npu_fused_layer(layer_name, plan)
         return self._pad_to_input_tokens(attn_output, output_tokens)
 

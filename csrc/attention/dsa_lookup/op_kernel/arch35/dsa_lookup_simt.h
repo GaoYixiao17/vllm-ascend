@@ -6,6 +6,7 @@
 #define DSA_LOOKUP_SIMT_H
 
 #include "simt_api/common_functions.h"
+#include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 
@@ -18,10 +19,13 @@ constexpr uint32_t QUERY_HALF = 1024;
 constexpr uint32_t QUERY_WIDTH = 2048;
 constexpr uint32_t LANES = QUERY_HALF / THREADS;
 constexpr uint32_t TOTALS_OFFSET = 256;
-constexpr uint32_t SCRATCH_WORDS = TOTALS_OFFSET + WARPS + 256;
+constexpr uint32_t RECONCILE_SCRATCH_OFFSET = TOTALS_OFFSET + WARPS + 256;
+constexpr uint32_t SCRATCH_WORDS = RECONCILE_SCRATCH_OFFSET + 4U * QUERY_HALF;
 constexpr uint32_t FREE_PER_ROW = 2048;
 constexpr uint32_t FREE_PER_HALF = 1024;
 constexpr uint32_t HEAD_SEGMENT = 16;
+constexpr uint32_t PREDICTION_START_OFFSET = 1U;
+constexpr uint32_t RECONCILE_REQUIRED_OFFSET = 2U;
 constexpr uint32_t PLAN_STORAGE = 16400;
 constexpr uint32_t PLAN_BEGIN = 14336;
 constexpr uint32_t PLAN_CONTROL = 16384;
@@ -30,6 +34,14 @@ constexpr int16_t PLAN_MISS_READY = 0x5A4E;
 constexpr int16_t PLAN_SHARED_PREFETCH_READY = 0x5A51;
 constexpr uint32_t PLAN_STATUS = 2064;
 constexpr int32_t INVALID = -1;
+constexpr uint32_t LOOKUP_PHASE_SHIFT = 3U;
+constexpr uint32_t LOOKUP_PHASE_MASK = 3U;
+constexpr uint32_t LOOKUP_PHASE_NORMAL = 0U;
+constexpr uint32_t LOOKUP_PHASE_PREDICT = 1U;
+constexpr uint32_t LOOKUP_PHASE_RECONCILE = 2U;
+constexpr uint32_t PENDING_TAG = 1U << 31U;
+constexpr uint32_t REFERENCE_BIT = 1U << 30U;
+constexpr uint32_t TOKEN_ID_MASK = REFERENCE_BIT - 1U;
 constexpr int32_t DENSE_ROW_MODE = 1;
 constexpr int32_t SPARSE_ROW_MODE = 2;
 constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
@@ -143,9 +155,11 @@ __simt_callee__ inline void ProcessSegment(
     uint32_t rows_per_request, uint32_t slot_count,
     uint32_t free_slot_count, uint32_t head_stride,
     uint32_t plan_tokens, uint32_t cache_stride, uint32_t prepare_mode,
-    uint32_t write_host)
+    uint32_t write_host, const __ubuf__ int32_t* prediction_observed = nullptr,
+    __gm__ int16_t* leader_membership = nullptr)
 {
     const bool compact = (prepare_mode & 4U) != 0U;
+    const uint32_t lookup_phase = (prepare_mode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK;
     const uint32_t plan_storage = compact ? 2096U : PLAN_STORAGE;
     const uint32_t plan_begin = compact ? 32U : PLAN_BEGIN;
     const uint32_t plan_descriptor = compact ? 0U : PLAN_MISS_DESCRIPTOR;
@@ -165,6 +179,13 @@ __simt_callee__ inline void ProcessSegment(
             tail_starts[row] + static_cast<int32_t>(row_in_request),
             slot_count + row_in_request, write_host != 0U && sparse,
             !sparse && mode != DENSE_ROW_MODE, compact);
+        if (leader_membership != nullptr) {
+            InitializePlan(leader_membership, plan_indices, plan_table, plan_lengths, plan_status,
+                static_cast<uint32_t>(plan_token), pool, half, cache_stride,
+                tail_starts[row] + static_cast<int32_t>(row_in_request),
+                slot_count + row_in_request, write_host != 0U && sparse,
+                !sparse && mode != DENSE_ROW_MODE, compact);
+        }
     }
     if (!sparse) {
         for (uint32_t j = 0; j < LANES; ++j) {
@@ -176,6 +197,10 @@ __simt_callee__ inline void ProcessSegment(
             if (has_plan && mode == DENSE_ROW_MODE) {
                 membership[static_cast<uint64_t>(plan_token) * plan_storage + plan_begin + lane_begin + j] =
                     static_cast<int16_t>(token == INVALID ? 0 : slot + 1);
+                if (leader_membership != nullptr) {
+                    leader_membership[static_cast<uint64_t>(plan_token) * plan_storage + plan_begin + lane_begin + j] =
+                        static_cast<int16_t>(token == INVALID ? 0 : slot + 1);
+                }
                 if (!compact) { plan_indices[static_cast<uint64_t>(plan_token) * QUERY_WIDTH + lane_begin + j] = slot; }
             }
         }
@@ -190,12 +215,29 @@ __simt_callee__ inline void ProcessSegment(
     const uint64_t head_offset = static_cast<uint64_t>(pool) * head_stride +
         (row_in_request * 2U + half) * HEAD_SEGMENT;
     int32_t query[LANES], observed[LANES], eligible[LANES];
+    bool leader_ready[LANES];
+    int32_t predicted_count = 0;
     int32_t count = 0;
     for (uint32_t j = 0; j < LANES; ++j) {
         const int32_t token = topk[row_base + lane_begin + j];
         query[j] = token;
         const bool history = token >= 0 && static_cast<uint32_t>(token) < index_width && token < tail;
-        observed[j] = history ? index[index_base + static_cast<uint32_t>(token)] : INVALID;
+        observed[j] = prediction_observed != nullptr
+            ? prediction_observed[tid * LANES + j]
+            : (history ? index[index_base + static_cast<uint32_t>(token)] : INVALID);
+        const uint32_t observed_state = static_cast<uint32_t>(observed[j]);
+        if (lookup_phase != LOOKUP_PHASE_NORMAL &&
+            (observed_state & (PENDING_TAG | REFERENCE_BIT)) == PENDING_TAG) {
+            const uint32_t pending_slot = observed_state & ~PENDING_TAG;
+            const uint32_t reverse_state = static_cast<uint32_t>(
+                reverse[reverse_base + pending_slot]);
+            observed[j] = lookup_phase == LOOKUP_PHASE_RECONCILE &&
+                (reverse_state & (PENDING_TAG | REFERENCE_BIT)) != REFERENCE_BIT
+                    ? INVALID : static_cast<int32_t>(pending_slot);
+        }
+        leader_ready[j] = leader_membership != nullptr && has_plan && history && observed[j] >= 0 &&
+            leader_membership[static_cast<uint64_t>(plan_token) * plan_storage + plan_begin + lane_begin + j] == observed[j] + 2;
+        predicted_count += leader_ready[j] ? 1 : 0;
         eligible[j] = history && observed[j] == INVALID ? 1 : 0;
         count += eligible[j];
     }
@@ -212,7 +254,15 @@ __simt_callee__ inline void ProcessSegment(
         if (eligible[j] != 0) {
             if (ordinal < budget) {
                 const int32_t slot = free_slots[free_base + static_cast<uint32_t>(head + ordinal)];
-                reverse[reverse_base + static_cast<uint32_t>(slot)] = query[j];
+                reverse[reverse_base + static_cast<uint32_t>(slot)] =
+                    lookup_phase == LOOKUP_PHASE_PREDICT
+                        ? static_cast<int32_t>(PENDING_TAG | static_cast<uint32_t>(query[j]))
+                        : query[j];
+                if (lookup_phase == LOOKUP_PHASE_PREDICT) {
+                    asc_atomic_min(
+                        index + index_base + static_cast<uint32_t>(query[j]),
+                        static_cast<int32_t>(PENDING_TAG | static_cast<uint32_t>(slot)));
+                }
                 observed[j] = slot;
                 miss = 1;
             }
@@ -226,6 +276,11 @@ __simt_callee__ inline void ProcessSegment(
             int32_t encoded = slot + 1;
             if (miss != 0) encoded = -encoded;
             if (query[j] == INVALID) encoded = 0;
+            if (leader_membership != nullptr) {
+                leader_membership[static_cast<uint64_t>(plan_token) * plan_storage + plan_begin + lane_begin + j] =
+                    static_cast<int16_t>(encoded);
+                if (leader_ready[j]) { encoded = -encoded; }
+            }
             membership[static_cast<uint64_t>(plan_token) * plan_storage + plan_begin + lane_begin + j] =
                 static_cast<int16_t>(encoded);
             if (!compact) {
@@ -234,19 +289,239 @@ __simt_callee__ inline void ProcessSegment(
             }
         }
     }
+    int32_t predicted_total = 0;
+    if (leader_membership != nullptr) {
+        ExclusiveScan(predicted_count, totals);
+        predicted_total = totals[WARPS - 1U];
+    }
     if (tid == 0) {
+        if (lookup_phase == LOOKUP_PHASE_PREDICT && budget != 0 &&
+            free_head[head_offset + PREDICTION_START_OFFSET] == 0) {
+            free_head[head_offset + PREDICTION_START_OFFSET] = -head - 1;
+        }
         free_head[head_offset] = head + budget;
         if (has_plan) {
             const uint64_t descriptor = static_cast<uint64_t>(plan_token) * plan_storage +
                 plan_descriptor + half * 16U;
             const bool safe = prepare_mode != 0U && head >= 0 &&
-                head + budget < static_cast<int32_t>(FREE_PER_HALF);
-            membership[descriptor] = static_cast<int16_t>(budget);
+                head <= static_cast<int32_t>(FREE_PER_HALF) && budget == total;
+            if (leader_membership != nullptr) {
+                leader_membership[descriptor] = static_cast<int16_t>(budget);
+                leader_membership[descriptor + 1U] = safe ? PLAN_MISS_READY : 0;
+                leader_membership[descriptor + 2U] = 0;
+                leader_membership[descriptor + 3U] = 0;
+                leader_membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
+            }
+            membership[descriptor] = static_cast<int16_t>(budget + predicted_total);
             membership[descriptor + 1U] = safe ? PLAN_MISS_READY : 0;
             membership[descriptor + 2U] = 0;
             membership[descriptor + 3U] = 0;
             membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
         }
+    }
+}
+
+__simt_callee__ inline bool IsPendingIndex(int32_t value) {
+    return (static_cast<uint32_t>(value) & (PENDING_TAG | REFERENCE_BIT)) == PENDING_TAG;
+}
+
+__simt_callee__ inline bool IsPendingReverse(int32_t value) {
+    return (static_cast<uint32_t>(value) & (PENDING_TAG | REFERENCE_BIT)) == PENDING_TAG;
+}
+
+__simt_callee__ inline uint32_t DecodePendingIndex(int32_t value) {
+    return static_cast<uint32_t>(value) & ~PENDING_TAG;
+}
+
+__simt_callee__ inline int32_t ReverseToken(int32_t value) {
+    return static_cast<int32_t>(static_cast<uint32_t>(value) & TOKEN_ID_MASK);
+}
+
+// A request owner references exact pending hits, then promotes or releases
+// only prediction allocations. UB scratch keeps compaction from overwriting
+// unread free-list entries. Ordinary flattened Lookup does not use this scratch.
+__simt_callee__ inline void ReconcileRequest(
+    __gm__ int32_t* index, __gm__ int32_t* reverse,
+    __gm__ int32_t* free_slots, __gm__ int32_t* free_head,
+    __gm__ int32_t* pool_indices, __gm__ int32_t* topk,
+    __gm__ int32_t* modes, __gm__ int32_t* tail_starts,
+    uint32_t first_row, uint32_t row_count, uint32_t pool_capacity,
+    uint32_t index_width, uint32_t rows_per_request, uint32_t slot_count,
+    uint32_t free_slot_count, uint32_t head_stride,
+    __ubuf__ int32_t* available_slots, __ubuf__ int32_t* totals,
+    __gm__ int32_t* plan_rows,
+    __gm__ int16_t* leader_membership)
+{
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    bool active[4] = {false};
+    uint32_t required[4][2] = {{0U}};
+    uint32_t available[2] = {0U, 0U};
+    uint32_t total_required[2] = {0U, 0U};
+    int32_t pool = INVALID;
+    for (uint32_t q = 0U; q < row_count; ++q) {
+        const uint32_t row = first_row + q;
+        const int32_t row_pool = pool_indices[row];
+        if (modes[row] != SPARSE_ROW_MODE || row_pool < 0 ||
+            static_cast<uint32_t>(row_pool) >= pool_capacity) { continue; }
+        if (pool == INVALID) { pool = row_pool; }
+        if (pool != row_pool) { continue; }
+        active[q] = true;
+    }
+    if (pool == INVALID) { return; }
+
+    bool pending = false;
+    for (uint32_t segment = 0U; segment < rows_per_request * 2U; ++segment) {
+        pending |= free_head[static_cast<uint64_t>(pool) * head_stride +
+            segment * HEAD_SEGMENT + PREDICTION_START_OFFSET] < 0;
+    }
+    if (!pending) { return; }
+
+    const uint64_t index_base = static_cast<uint64_t>(pool) * index_width;
+    const uint64_t reverse_base = static_cast<uint64_t>(pool) * slot_count;
+    const uint32_t physical_half = slot_count / 2U;
+    for (uint32_t q = 0U; q < row_count; ++q) {
+        if (!active[q]) { continue; }
+        const uint32_t row = first_row + q;
+        const int32_t tail = tail_starts[row];
+        const uint64_t query_base = static_cast<uint64_t>(row) * QUERY_WIDTH;
+        uint32_t local_required[2] = {0U, 0U};
+        // Probe disjoint ranks in parallel. Duplicate canonical tokens mark
+        // the same referenced value; atomic publication preserves that state.
+        for (uint32_t i = tid; i < QUERY_WIDTH; i += THREADS) {
+            const int32_t token = topk[query_base + i];
+            if (token < 0 || token >= tail ||
+                static_cast<uint32_t>(token) >= index_width) { continue; }
+            int32_t mapped = index[index_base + static_cast<uint32_t>(token)];
+            if (IsPendingIndex(mapped)) {
+                const uint32_t slot = DecodePendingIndex(mapped);
+                const int32_t plan_token = plan_rows[row];
+                if (slot < slot_count && plan_token >= 0) {
+                    leader_membership[static_cast<uint64_t>(plan_token) * 2096U + 32U + i] =
+                        static_cast<int16_t>(slot + 2U);
+                }
+                if (slot < slot_count &&
+                    slot / physical_half == i / QUERY_HALF) {
+                    asc_atomic_exch(reverse + reverse_base + slot,
+                        static_cast<int32_t>(REFERENCE_BIT | static_cast<uint32_t>(token)));
+                    mapped = static_cast<int32_t>(slot);
+                } else {
+                    mapped = INVALID;
+                }
+            }
+            if (mapped == INVALID) { ++local_required[i / QUERY_HALF]; }
+        }
+        for (uint32_t half = 0U; half < 2U; ++half) {
+            ExclusiveScan(static_cast<int32_t>(local_required[half]), totals);
+            required[q][half] = static_cast<uint32_t>(totals[WARPS - 1U]);
+            asc_syncthreads();
+        }
+    }
+    asc_threadfence();
+    asc_syncthreads();
+    // Only capacity redistribution needs a request owner. Every probe and
+    // reference publication above is complete before reclamation starts.
+    if (tid != 0U) { return; }
+
+    bool fits = true;
+    for (uint32_t q = 0U; q < row_count; ++q) {
+        if (!active[q]) { continue; }
+        for (uint32_t half = 0U; half < 2U; ++half) {
+            const uint64_t head_offset = static_cast<uint64_t>(pool) * head_stride +
+                (((first_row + q) % rows_per_request) * 2U + half) * HEAD_SEGMENT;
+            const int32_t head = free_head[head_offset];
+            free_head[head_offset + RECONCILE_REQUIRED_OFFSET] = static_cast<int32_t>(required[q][half]);
+            fits &= head >= 0 && head <= static_cast<int32_t>(FREE_PER_HALF) &&
+                required[q][half] <= FREE_PER_HALF - static_cast<uint32_t>(head);
+        }
+    }
+    if (fits) { return; }
+
+    for (uint32_t half = 0U; half < 2U; ++half) {
+        for (uint32_t q = 0U; q < row_count; ++q) {
+            const uint32_t row_in_request = (first_row + q) % rows_per_request;
+            const uint64_t segment = static_cast<uint64_t>(pool) * free_slot_count +
+                row_in_request * FREE_PER_ROW + half * FREE_PER_HALF;
+            const uint64_t head_offset = static_cast<uint64_t>(pool) * head_stride +
+                (row_in_request * 2U + half) * HEAD_SEGMENT;
+            const int32_t head = free_head[head_offset];
+            if (head < 0 || head > static_cast<int32_t>(FREE_PER_HALF)) { continue; }
+            const int32_t encoded_start = free_head[head_offset + PREDICTION_START_OFFSET];
+            const uint32_t start = encoded_start < 0
+                ? static_cast<uint32_t>(-encoded_start - 1) : static_cast<uint32_t>(head);
+            for (uint32_t i = start; i < static_cast<uint32_t>(head); ++i) {
+                const int32_t slot = free_slots[segment + i];
+                if (slot < 0 || static_cast<uint32_t>(slot) >= slot_count) { continue; }
+                const int32_t state = reverse[reverse_base + static_cast<uint32_t>(slot)];
+                if (state == INVALID) {
+                    // Preparation can invalidate a pending tail reservation.
+                    available_slots[available[half]++] = slot;
+                    continue;
+                }
+                const int32_t token = ReverseToken(state);
+                if ((static_cast<uint32_t>(state) & (PENDING_TAG | REFERENCE_BIT)) == REFERENCE_BIT) {
+                    const int32_t current = index[index_base + static_cast<uint32_t>(token)];
+                    if (IsPendingIndex(current) && DecodePendingIndex(current) == static_cast<uint32_t>(slot)) {
+                        index[index_base + static_cast<uint32_t>(token)] = slot;
+                    }
+                    continue;
+                }
+                if (!IsPendingReverse(state)) { continue; }
+                const int32_t current = index[index_base + static_cast<uint32_t>(token)];
+                if (IsPendingIndex(current) && DecodePendingIndex(current) == static_cast<uint32_t>(slot)) {
+                    index[index_base + static_cast<uint32_t>(token)] = INVALID;
+                }
+                reverse[reverse_base + static_cast<uint32_t>(slot)] = INVALID;
+                available_slots[available[half]++] = slot;
+            }
+            for (uint32_t i = static_cast<uint32_t>(head); i < FREE_PER_HALF; ++i) {
+                available_slots[available[half]++] = free_slots[segment + i];
+            }
+            free_head[head_offset + PREDICTION_START_OFFSET] = 0;
+            free_head[head_offset + RECONCILE_REQUIRED_OFFSET] = 0;
+            free_head[head_offset] = static_cast<int32_t>(FREE_PER_HALF);
+            if (active[q]) { total_required[half] += required[q][half]; }
+        }
+        uint32_t extra = available[half] > total_required[half]
+            ? available[half] - total_required[half] : 0U;
+        uint32_t cursor = 0U;
+        for (uint32_t q = 0U; q < row_count; ++q) {
+            if (!active[q]) { continue; }
+            const uint32_t room = FREE_PER_HALF - required[q][half];
+            const uint32_t row_extra = extra < room ? extra : room;
+            const uint32_t capacity = required[q][half] + row_extra;
+            extra -= row_extra;
+            const uint32_t head = FREE_PER_HALF - capacity;
+            const uint32_t row_in_request = (first_row + q) % rows_per_request;
+            const uint64_t segment = static_cast<uint64_t>(pool) * free_slot_count +
+                row_in_request * FREE_PER_ROW + half * FREE_PER_HALF;
+            for (uint32_t i = 0U; i < capacity; ++i) {
+                free_slots[segment + head + i] = available_slots[cursor++];
+            }
+            free_head[static_cast<uint64_t>(pool) * head_stride +
+                (row_in_request * 2U + half) * HEAD_SEGMENT] = static_cast<int32_t>(head);
+        }
+    }
+}
+
+__simt_vf__ __launch_bounds__(THREADS) inline void Reconcile(
+    __gm__ int32_t* index, __gm__ int32_t* reverse,
+    __gm__ int32_t* free_slots, __gm__ int32_t* free_head,
+    __gm__ int32_t* pool_indices, __gm__ int32_t* topk,
+    __gm__ int32_t* modes, __gm__ int32_t* tail_starts,
+    uint32_t num_rows, uint32_t pool_capacity, uint32_t index_width,
+    uint32_t rows_per_request, uint32_t slot_count,
+    uint32_t free_slot_count, uint32_t head_stride,
+    __ubuf__ int32_t* scratch, __gm__ int32_t* plan_rows,
+    __gm__ int16_t* leader_membership, uint32_t core_index, uint32_t core_count)
+{
+    const uint32_t groups = num_rows / rows_per_request;
+    for (uint32_t group = core_index; group < groups; group += core_count) {
+        ReconcileRequest(index, reverse, free_slots, free_head, pool_indices,
+            topk, modes, tail_starts, group * rows_per_request,
+            rows_per_request, pool_capacity, index_width, rows_per_request,
+            slot_count, free_slot_count, head_stride,
+            scratch + RECONCILE_SCRATCH_OFFSET, scratch + TOTALS_OFFSET,
+            plan_rows, leader_membership);
     }
 }
 
@@ -265,8 +540,54 @@ __simt_vf__ __launch_bounds__(THREADS) inline void Run(
     uint32_t rows_per_request, uint32_t slot_count,
     uint32_t free_slot_count, uint32_t head_stride,
     uint32_t plan_tokens, uint32_t cache_stride, uint32_t prepare_mode,
-    uint32_t write_host, uint32_t core_index, uint32_t core_count)
+    uint32_t write_host, __gm__ int16_t* leader_membership, uint32_t core_index, uint32_t core_count)
 {
+    if (((prepare_mode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK) ==
+        LOOKUP_PHASE_PREDICT) {
+        // Match A3's request-local snapshot: every row probes a half before
+        // any row publishes that half's pending entries. Half one then sees
+        // half zero's canonical reservations. A flattened job loop can split
+        // Q3 requests across iterations and otherwise observe its own writes.
+        const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        __ubuf__ int32_t* observed = scratch + RECONCILE_SCRATCH_OFFSET;
+        for (uint32_t group = core_index; group < num_rows / rows_per_request;
+             group += core_count) {
+            for (uint32_t half = 0U; half < 2U; ++half) {
+                for (uint32_t q = 0U; q < rows_per_request; ++q) {
+                    const uint32_t row = group * rows_per_request + q;
+                    const int32_t pool = pool_indices[row];
+                    const bool active = modes[row] == SPARSE_ROW_MODE &&
+                        pool >= 0 && static_cast<uint32_t>(pool) < pool_capacity;
+                    const uint64_t base = static_cast<uint64_t>(row) * QUERY_WIDTH +
+                        half * QUERY_HALF;
+                    for (uint32_t i = tid; i < QUERY_HALF; i += THREADS) {
+                        const int32_t token = topk[base + i];
+                        const bool history = active && token >= 0 &&
+                            token < tail_starts[row] &&
+                            static_cast<uint32_t>(token) < index_width;
+                        observed[q * QUERY_HALF + i] = history
+                            ? index[static_cast<uint64_t>(pool) * index_width +
+                                    static_cast<uint32_t>(token)] : INVALID;
+                    }
+                }
+                asc_syncthreads();
+                for (uint32_t q = 0U; q < rows_per_request; ++q) {
+                    ProcessSegment(index, reverse, free_slots, free_head,
+                        pool_indices, topk, modes, tail_starts,
+                        resident_tail_starts, plan_rows, resident_slots,
+                        miss_mask, attention_slots, membership, plan_indices,
+                        plan_table, plan_lengths, plan_status, scratch,
+                        group * rows_per_request + q, half, pool_capacity,
+                        index_width, rows_per_request, slot_count,
+                        free_slot_count, head_stride, plan_tokens, cache_stride,
+                        prepare_mode, write_host, observed + q * QUERY_HALF);
+                    asc_threadfence_block();
+                    asc_syncthreads();
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t job = core_index; job < num_rows * 2U; job += core_count) {
         ProcessSegment(index, reverse, free_slots, free_head, pool_indices, topk,
             modes, tail_starts, resident_tail_starts, plan_rows, resident_slots,
@@ -274,7 +595,7 @@ __simt_vf__ __launch_bounds__(THREADS) inline void Run(
             plan_lengths, plan_status, scratch, job / 2U, job % 2U,
             pool_capacity, index_width, rows_per_request, slot_count,
             free_slot_count, head_stride, plan_tokens, cache_stride,
-            prepare_mode, write_host);
+            prepare_mode, write_host, nullptr, leader_membership);
     }
 }
 

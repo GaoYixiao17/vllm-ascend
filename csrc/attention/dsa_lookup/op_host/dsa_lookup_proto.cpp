@@ -74,6 +74,9 @@ static ge::graphStatus InferShapeDsaLookup(gert::InferShapeContext* context)
     const auto* mode = attrs->GetAttrPointer<int64_t>(4U);
     OPS_LOG_E_IF_NULL(context, mode, return ge::GRAPH_FAILED);
     const bool compact = (*mode & 4) != 0;
+    OPS_ERR_IF((*mode >> 3) != 0 && !compact,
+               OPS_LOG_E(context->GetNodeName(), "Prediction lookup requires compact plans."),
+               return ge::GRAPH_FAILED);
     if (compact) {
         miss_shape->SetDim(0, 0);
         mapped_slot_shape->SetDim(0, 0);
@@ -95,6 +98,7 @@ static ge::graphStatus InferShapeDsaLookup(gert::InferShapeContext* context)
         const auto* table = context->GetInputShape(14U);
         OPS_LOG_E_IF_NULL(context, table, return ge::GRAPH_FAILED);
         preparedSize = query_shape->GetDim(0) * (2048 + 6) + *tokens * (2048 + 7 + table->GetDim(1));
+        if ((*mode >> 3) == 2) { preparedSize = (preparedSize + 7) / 8 * 8 + *tokens * 1048; }
     }
     prepared->SetDim(0, preparedSize);
     return ge::GRAPH_SUCCESS;
