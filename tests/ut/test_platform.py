@@ -702,6 +702,23 @@ class TestNPUPlatform(TestBase):
                     vllm_config.update_sizes_for_sequence_parallelism.assert_not_called()
                     self.assertEqual(compilation_config.cudagraph_capture_sizes, [1, 2, 4, 8])
 
+    def test_piecewise_splits_returned_mla_output_at_attention_boundary(self):
+        config = TestNPUPlatform.mock_vllm_config()
+        config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        config.compilation_config.splitting_ops = []
+        config.parallel_config.tensor_parallel_size = 1
+        config.additional_config = {"ascend_compilation_config": {}}
+        profile = MagicMock()
+        profile.supports.return_value = False
+        with (
+            patch("vllm_ascend.platform.enable_sp", return_value=False),
+            patch("vllm_ascend.platform.get_current_hardware_profile", return_value=profile),
+        ):
+            _setup_compile_backend(config, compile_backend="test_backend")
+        self.assertIn("vllm::mla_forward", config.compilation_config.splitting_ops)
+        self.assertIn("vllm::mla_forward_return", config.compilation_config.splitting_ops)
+
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
 

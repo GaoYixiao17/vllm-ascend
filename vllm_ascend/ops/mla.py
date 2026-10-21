@@ -250,6 +250,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         hidden_dim = self.hidden_size
+        if getattr(self.mla_attn.impl, "supports_returned_output", False) is True:
+            return torch.ops.vllm.mla_forward_return(hidden_states, hidden_dim, self.prefix).view(-1, hidden_dim)
         output = torch.empty(
             (hidden_states.shape[0], hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
         )
@@ -289,5 +291,30 @@ direct_register_custom_op(
     op_func=mla_forward,
     mutates_args=["output"],
     fake_impl=mla_forward_fake,
+    dispatch_key="PrivateUse1",
+)
+
+
+@eager_break_during_capture
+def mla_forward_return(hidden_states: torch.Tensor, hidden_dim: int, layer_name: str) -> torch.Tensor:
+    # This opaque op returns the projection allocation itself. A caller-owned
+    # output would force an eager copy inside the op, beyond compiler reinplace.
+    forward_context: ForwardContext = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
+    metadata = forward_context.attn_metadata
+    if metadata:
+        metadata = metadata[layer.mla_attn.layer_name]
+    return layer.mla_attn.impl.forward(layer.mla_attn.layer_name, hidden_states, layer.mla_attn.kv_cache, metadata)
+
+
+def mla_forward_return_fake(hidden_states: torch.Tensor, hidden_dim: int, layer_name: str) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], hidden_dim))
+
+
+direct_register_custom_op(
+    op_name="mla_forward_return",
+    op_func=mla_forward_return,
+    mutates_args=[],
+    fake_impl=mla_forward_return_fake,
     dispatch_key="PrivateUse1",
 )

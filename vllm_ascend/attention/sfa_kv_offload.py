@@ -217,6 +217,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.block_size = self.vllm_config.cache_config.block_size
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.lookup_backend = offload_cfg.lookup_backend
+        self.supports_returned_output = (
+            self.lookup_backend in ("turbo_lookup", "fused_lookup_update") and self.qk_rope_head_dim > 0
+        )
         self.enable_hidden_state_prefetch = offload_cfg.enable_prefetch_with_hidden_states
         self.lru_resident_capacity = offload_cfg.topk_buffer_size
         self.sfa_sparse_topk = offload_cfg.topk

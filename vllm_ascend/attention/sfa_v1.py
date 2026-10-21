@@ -1548,10 +1548,13 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _finalize_o_proj(
         self,
         attn_output: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
         gather_full_o_proj: bool,
     ) -> torch.Tensor:
-        output[...] = self.o_proj(attn_output)[0]
+        projected = self.o_proj(attn_output)[0]
+        if output is None:
+            return projected
+        output[...] = projected
         return output
 
     def _get_sfa_kv_slot_mapping(
@@ -1661,9 +1664,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        assert output is not None, "Output tensor must be provided."
+        assert output is not None or self.qk_rope_head_dim > 0, "NoPE SFA requires an output buffer."
         if attn_metadata is None:
             # Profiling run.
+            if output is None:
+                return torch.zeros_like(hidden_states)
             return output.fill_(0)
 
         if self.qk_rope_head_dim == 0:

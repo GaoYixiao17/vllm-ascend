@@ -1208,6 +1208,7 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
+                "vllm::mla_forward_return",
                 "vllm::dsa_forward",
             ]
         )

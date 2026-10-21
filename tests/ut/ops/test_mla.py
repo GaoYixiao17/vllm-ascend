@@ -12,7 +12,46 @@ from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
-from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.ops.mla import (
+    AscendMultiHeadLatentAttention,
+    IndexerWrapper,
+    mla_forward_return,
+    mla_forward_return_fake,
+)
+
+
+def test_forward_returns_projection_without_allocating_output_buffer():
+    attn = AscendMultiHeadLatentAttention.__new__(AscendMultiHeadLatentAttention)
+    nn.Module.__init__(attn)
+    attn.hidden_size = 4
+    attn.prefix = "return-output"
+    attn.mla_attn = SimpleNamespace(impl=SimpleNamespace(supports_returned_output=True))
+    hidden = torch.randn(3, 4)
+    projected = torch.randn(3, 4)
+    with (
+        patch("vllm_ascend.ops.mla.torch.ops.vllm.mla_forward_return", return_value=projected) as returned,
+        patch("vllm_ascend.ops.mla.torch.ops.vllm.mla_forward") as mutable,
+        patch("vllm_ascend.ops.mla.torch.empty") as allocate,
+    ):
+        actual = attn.forward(torch.arange(3), hidden)
+    returned.assert_called_once_with(hidden, 4, attn.prefix)
+    mutable.assert_not_called()
+    allocate.assert_not_called()
+    assert actual.data_ptr() == projected.data_ptr()
+    assert torch.equal(actual, projected)
+
+
+def test_returned_mla_op_preserves_metadata_and_cache_side_effect_call():
+    hidden, projected = torch.randn(3, 4), torch.randn(3, 4)
+    cache, metadata = (torch.zeros(1),), object()
+    impl = SimpleNamespace(forward=MagicMock(return_value=projected))
+    layer = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl, layer_name="layer.attn", kv_cache=cache))
+    context = SimpleNamespace(no_compile_layers={"layer": layer}, attn_metadata={"layer.attn": metadata})
+    with patch("vllm_ascend.ops.mla.get_forward_context", return_value=context):
+        assert mla_forward_return(hidden, 4, "layer") is projected
+    impl.forward.assert_called_once_with("layer.attn", hidden, cache, metadata)
+    fake = mla_forward_return_fake(hidden, 8, "layer")
+    assert fake.shape == (3, 8) and fake.dtype == hidden.dtype and fake.device == hidden.device
 
 
 class TestAscendSFAIndexerBackend(TestBase):

@@ -1035,6 +1035,24 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
 
 class TestAscendSFAImpl(TestBase):
+    def test_projection_can_return_its_allocation_or_fill_caller_output(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        projected = torch.randn(3, 4)
+        impl.o_proj = MagicMock(return_value=(projected, None))
+        hidden = torch.randn(3, 8)
+        self.assertIs(impl._finalize_o_proj(hidden, None, False), projected)
+        output = torch.empty_like(projected)
+        self.assertIs(impl._finalize_o_proj(hidden, output, False), output)
+        self.assertTrue(torch.equal(output, projected))
+
+    def test_returned_output_profiling_is_initialized(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.qk_rope_head_dim = 64
+        hidden = torch.randn(3, 4)
+        output = impl.forward("layer", hidden, (), None)
+        self.assertEqual(output.shape, hidden.shape)
+        self.assertTrue(torch.equal(output, torch.zeros_like(hidden)))
+
     @patch("vllm.distributed.parallel_state._TP", new_callable=lambda: MagicMock(spec=GroupCoordinator))
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.enable_sp")
