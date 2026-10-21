@@ -9,6 +9,7 @@ assignment, and receives cache references explicitly without a manager dependenc
 from dataclasses import dataclass
 from typing import NamedTuple
 
+import numpy as np
 import torch
 import torch_npu
 from vllm.config import VllmConfig
@@ -632,6 +633,71 @@ class DsaPlanBackend:
             self.lookup_backend == "fused_lookup_update",
             self.block_size,
         )
+
+    def prepare_fused_positions(
+        self,
+        common,
+        source,
+        positions,
+        tokens,
+        draft_index,
+        *,
+        actual_tokens=None,
+        computed_tokens=None,
+        query_offsets=None,
+        advance=False,
+        max_position=0,
+        copy_tokens=None,
+    ):
+        from vllm_ascend.ops.triton.sparse_offload_plan import prepare_positions_and_prolog_slots
+
+        args = self.prepare_npu_prolog_slot_buffer(common, tokens, draft_index)
+        if args is None:
+            return None
+        output = prepare_positions_and_prolog_slots(
+            source,
+            common.positions,
+            positions,
+            args,
+            tokens if actual_tokens is None else actual_tokens,
+            computed_tokens=computed_tokens,
+            query_offsets=query_offsets,
+            advance=advance,
+            max_position=max_position,
+            copy_tokens=copy_tokens,
+        )
+        common.offload_prolog_slot_mapping = output
+        return output
+
+    def prepare_turbo_host_slots(self, common, tokens, draft_index):
+        args = self.prepare_npu_prolog_slot_buffer(common, tokens, draft_index)
+        if args is None:
+            return None
+        pool_ids = common.offload_pool_ids_cpu
+        if pool_ids is None or pool_ids.device.type != "cpu":
+            raise ValueError("Turbo Host slots require CPU request pool IDs")
+        output = args[0]
+        rows = np.arange(tokens, dtype=np.int64)
+        # Every inactive row gets the same independent sink as the device path.
+        values = rows // self.npu_width * self.npu_cache_stride
+        values += self.npu_slot_count + self.npu_width + rows % self.npu_width
+        starts = common.query_start_loc_cpu[: common.num_reqs + 1].numpy()
+        requests = np.repeat(np.arange(common.num_reqs), np.diff(starts))[:tokens]
+        count = requests.size
+        pools = np.zeros(common.num_reqs, dtype=np.int64)
+        pools[: pool_ids.numel()] = pool_ids.numpy()
+        selected = pools[requests] - 1
+        local = rows[:count] - starts[requests]
+        active = (selected >= 0) & (selected < self.npu_pool_capacity) & (local < self.npu_width)
+        values[:count] = np.where(
+            active, selected * self.npu_cache_stride + self.npu_slot_count + local, values[:count]
+        )
+        # Fresh pinned storage lets the allocator retain each H2D source until
+        # DMA finishes, even when the next async batch is prepared immediately.
+        staging = torch.empty(tokens, dtype=torch.int64, device="cpu", pin_memory=output.device.type == "npu")
+        staging.copy_(torch.from_numpy(values))
+        output.copy_(staging, non_blocking=True)
+        return output
 
     def get_npu_prolog_slots(self, metadata, tokens):
         prepared = getattr(metadata, "prolog_slot_mapping", None)

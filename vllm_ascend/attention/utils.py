@@ -264,6 +264,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # resident LRU (adler32-hashed request ids and token->request mapping).
     req_ids_tensor: torch.Tensor | None = None
     token_to_req: torch.Tensor | None = None
+    offload_pool_ids_cpu: torch.Tensor | None = None
+    offload_prolog_slot_mapping: torch.Tensor | None = None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -320,6 +322,12 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             group_key_idx=self.group_key_idx,
             group_key_cache_idx=self.group_key_cache_idx,
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
+            offload_pool_ids_cpu=_slice_reqs(self.offload_pool_ids_cpu),
+            offload_prolog_slot_mapping=(
+                self.offload_prolog_slot_mapping[:num_actual_tokens]
+                if self.offload_prolog_slot_mapping is not None
+                else None
+            ),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
 

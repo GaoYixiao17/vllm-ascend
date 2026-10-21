@@ -50,6 +50,7 @@ from vllm_ascend.compilation.acl_graph import ACLGraphWrapper, update_full_graph
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+    get_sparse_kv_offload_manager,
     prepare_sparse_kv_offload_mtp_dummy_metadata,
 )
 from vllm_ascend.distributed.parallel_state import get_lmhead_tp_group
@@ -782,6 +783,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     group_key_idx=self.runner.group_key_idx.gpu[:num_reqs],
                     group_key_cache_idx=self.runner.group_key_cache_idx.gpu[:num_reqs],
                     req_ids_tensor=req_ids_tensor,
+                    offload_pool_ids_cpu=torch.arange(1, num_reqs + 1, dtype=torch.int64)
+                    if req_ids_tensor is not None
+                    else None,
                     token_to_req=token_to_req,
                 )
                 if dcp_manager is not None:
@@ -811,6 +815,22 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     if self.dcp_size > 1 and draft_index > 0:
                         assert self.block_table_tensor_clone is not None, "block_table_tensor_clone is not init"
                         common_attn_metadata.block_table_tensor = self.block_table_tensor_clone[:num_reqs]
+                    if getattr(self.runner, "sparse_kv_offload_enabled", False):
+                        manager = get_sparse_kv_offload_manager()
+                        if manager.lookup_backend == "turbo_lookup":
+                            common_attn_metadata.offload_prolog_slot_mapping = manager.prepare_turbo_host_slots(
+                                common_attn_metadata,
+                                num_tokens,
+                                draft_index,
+                            )
+                        elif manager.lookup_backend == "fused_lookup_update":
+                            manager.prepare_fused_positions(
+                                common_attn_metadata,
+                                common_attn_metadata.positions,
+                                common_attn_metadata.positions,
+                                num_tokens,
+                                draft_index,
+                            )
                     per_layer_attn_metadata = self._build_multi_group_graph_capture_metadata(
                         common_attn_metadata, draft_index
                     )
@@ -1721,6 +1741,28 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             self._last_draft_probs = torch.stack(draft_probs_list, dim=1).contiguous()
         return draft_token_ids
 
+    def _fuse_offload_positions(self, common, source, output, tokens, draft_index, **kwargs):
+        if (
+            not getattr(self.runner, "sparse_kv_offload_enabled", False)
+            or get_ascend_config().sparse_kv_offload_config.lookup_backend != "fused_lookup_update"
+            or self.uses_mrope
+            or getattr(self, "uses_xdrope_dim", 0)
+            or common.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        ):
+            return None
+        if output is None:
+            output = torch.empty_like(common.positions)
+            kwargs["copy_tokens"] = output.numel()
+        slots = get_sparse_kv_offload_manager().prepare_fused_positions(
+            common,
+            source,
+            output,
+            tokens,
+            draft_index,
+            **kwargs,
+        )
+        return output if slots is not None else None
+
     def set_inputs_first_pass(
         self,
         target_token_ids: torch.Tensor,
@@ -1780,7 +1822,18 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             if vllm_version_is("0.29.0") and self.uses_xdrope_dim > 0 and self.draft_uses_xdrope_dim == 0:
                 target_positions = target_positions[0]
 
-            self._set_positions(num_tokens, target_positions)
+            if (
+                self._fuse_offload_positions(
+                    cad,
+                    target_positions,
+                    self.positions,
+                    cad.token_to_req.numel() if cad.token_to_req is not None else num_tokens,
+                    0,
+                    actual_tokens=num_tokens,
+                )
+                is None
+            ):
+                self._set_positions(num_tokens, target_positions)
             self.hidden_states[:num_tokens] = target_hidden_states.view(num_tokens, -1)
 
             return num_tokens, token_indices_to_sample, cad, long_seq_args
@@ -1974,7 +2027,18 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
         # The loop part
         advance_draft_positions = not getattr(self, "constant_draft_positions", False)
-        if advance_draft_positions:
+        fused_positions = self._fuse_offload_positions(
+            common_attn_metadata,
+            used_update_positions,
+            None,
+            input_batch_size,
+            draft_index,
+            actual_tokens=batch_size,
+            advance=advance_draft_positions,
+            max_position=self.max_model_len,
+        )
+        positions_fused = fused_positions is not None
+        if advance_draft_positions and not positions_fused:
             used_update_positions += 1
 
         # Clone the data so that when calculating the data at position 2 and position 3
@@ -1987,7 +2051,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             common_attn_metadata._seq_lens_cpu = common_attn_metadata._seq_lens_cpu.clone()
         if common_attn_metadata.num_computed_tokens_cpu is not None:
             common_attn_metadata.num_computed_tokens_cpu = common_attn_metadata.num_computed_tokens_cpu.clone()
-        common_attn_metadata.positions = common_attn_metadata.positions.clone()
+        common_attn_metadata.positions = fused_positions if positions_fused else common_attn_metadata.positions.clone()
 
         # NOTE(woosuk): We should handle the case where the draft model
         # generates tokens beyond the max model length. Since it is complex
@@ -1995,7 +2059,10 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # but adjust the position ids and slot mappings to avoid the
         # out-of-range access during the model execution. The draft tokens
         # generated with this adjustment should be ignored.
-        if self.uses_mrope:
+        if positions_fused:
+            exceeds_max_model_len = used_update_positions >= self.max_model_len
+            clamped_positions = common_attn_metadata.positions[:batch_size]
+        elif self.uses_mrope:
             exceeds_max_model_len = used_update_positions[0] >= self.max_model_len
             # Mask out the position ids that exceed the max model length.
             # Otherwise, we may get out-of-range error in RoPE.
@@ -2029,10 +2096,11 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         if common_attn_metadata.num_computed_tokens_cpu is not None:
             if advance_draft_positions:
                 common_attn_metadata.num_computed_tokens_cpu[:batch_size] += 1
-        if self.uses_mrope:
-            common_attn_metadata.positions[:batch_size].copy_(clamped_positions[0])
-        else:
-            common_attn_metadata.positions[:batch_size].copy_(clamped_positions)
+        if not positions_fused:
+            if self.uses_mrope:
+                common_attn_metadata.positions[:batch_size].copy_(clamped_positions[0])
+            else:
+                common_attn_metadata.positions[:batch_size].copy_(clamped_positions)
 
         dcp_manager = getattr(self.runner, "dcp_manager", None)
         if dcp_manager is not None:
@@ -2317,6 +2385,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             group_key_idx=common_attn_metadata.group_key_idx,
             group_key_cache_idx=common_attn_metadata.group_key_cache_idx,
             req_ids_tensor=common_attn_metadata.req_ids_tensor,
+            offload_pool_ids_cpu=common_attn_metadata.offload_pool_ids_cpu,
             token_to_req=token_to_req,
         )
         return spec_common_attn_metadata, token_indices
@@ -2414,6 +2483,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             group_key_idx=common_attn_metadata.group_key_idx,
             group_key_cache_idx=common_attn_metadata.group_key_cache_idx,
             req_ids_tensor=common_attn_metadata.req_ids_tensor,
+            offload_pool_ids_cpu=common_attn_metadata.offload_pool_ids_cpu,
             token_to_req=common_attn_metadata.token_to_req,
         )
 

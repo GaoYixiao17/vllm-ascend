@@ -108,31 +108,11 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             and not kv_transfer_config.is_kv_producer
         )
 
-    def _prepare_rope_metadata(self, common_attn_metadata, input_positions, draft_index):
-        if (
-            (
-                getattr(self._offload_impl, "preprocess_type", None) != PreprocessType.PROLOG_V3
-                and not getattr(self._offload_impl, "enable_sparse_sfa_c8", False)
-            )
-            or get_ascend_config().sparse_kv_offload_config.lookup_backend
-            not in ("turbo_lookup", "fused_lookup_update")
-            or common_attn_metadata.attn_state
-            not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-        ):
-            return super()._prepare_rope_metadata(common_attn_metadata, input_positions, draft_index)
-        manager = get_sparse_kv_offload_manager()
-        slot_args = manager.prepare_npu_prolog_slot_buffer(common_attn_metadata, input_positions.numel(), draft_index)
-        if slot_args is None:
-            return super()._prepare_rope_metadata(common_attn_metadata, input_positions, draft_index)
-        from vllm_ascend.ops.triton.sparse_offload_plan import get_cos_and_sin_with_prolog_slots
-
-        cos, sin = get_cos_and_sin_with_prolog_slots(input_positions, draft_index is None, slot_args)
-        return cos, sin, slot_args[0]
-
     def _populate_offload_metadata(
         self,
         metadata: AscendSFAMetadata,
         common_attn_metadata: AscendCommonAttentionMetadata,
+        draft_index: int | None = None,
     ) -> AscendSFAMetadata:
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
@@ -149,6 +129,33 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         metadata.num_decode_tokens = num_decode_tokens
         metadata.req_ids_tensor = common_attn_metadata.req_ids_tensor
         metadata.token_to_req = common_attn_metadata.token_to_req
+        impl = getattr(self, "_offload_impl", None)
+        backend = getattr(impl, "lookup_backend", None)
+        if (
+            backend in ("turbo_lookup", "fused_lookup_update")
+            and common_attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            and (
+                getattr(impl, "preprocess_type", None) == PreprocessType.PROLOG_V3
+                or getattr(impl, "enable_sparse_sfa_c8", False)
+            )
+        ):
+            slots = common_attn_metadata.offload_prolog_slot_mapping
+            if slots is None or slots.numel() < metadata.num_input_tokens:
+                manager = get_sparse_kv_offload_manager()
+                phase = 0 if draft_index is None and getattr(impl, "_is_mtp_layer", False) else draft_index
+                if backend == "turbo_lookup":
+                    slots = manager.prepare_turbo_host_slots(common_attn_metadata, metadata.num_input_tokens, phase)
+                else:
+                    # Capture/dummy and nonstandard input paths have no position
+                    # update to fuse. Normal decode prepares slots with positions.
+                    slots = manager.prepare_fused_positions(
+                        common_attn_metadata,
+                        common_attn_metadata.positions,
+                        common_attn_metadata.positions,
+                        metadata.num_input_tokens,
+                        phase,
+                    )
+            metadata.prolog_slot_mapping = slots[: metadata.num_input_tokens] if slots is not None else None
         return metadata
 
     def build(
@@ -172,7 +179,7 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             draft_index,
             **kwargs,
         )
-        return self._populate_offload_metadata(metadata, common_attn_metadata)
+        return self._populate_offload_metadata(metadata, common_attn_metadata, draft_index)
 
 
 class AscendSFAKVOffloadImpl(AscendSFAImpl):

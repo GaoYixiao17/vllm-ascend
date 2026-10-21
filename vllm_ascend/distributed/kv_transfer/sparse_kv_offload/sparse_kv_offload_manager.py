@@ -503,7 +503,7 @@ def update_sparse_kv_offload_metadata(
     query_start_loc: CpuGpuBuffer,
     offload_req_ids_tensor: CpuGpuBuffer,
     offload_token_to_req: CpuGpuBuffer,
-) -> None:
+) -> torch.Tensor:
     """Populate per-request identity tensors for the Sparse KV offload LRU.
 
     Request ids are adler32 hashes of the scheduler request id,
@@ -536,6 +536,9 @@ def update_sparse_kv_offload_metadata(
     if num_tokens_padded > num_tokens:
         offload_token_to_req.np[num_tokens:num_tokens_padded].fill(0)
     offload_token_to_req.copy_to_gpu(num_tokens_padded)
+    # Keep a per-batch snapshot; the reusable pinned request buffer can be
+    # overwritten by asynchronous preparation of the next batch.
+    return torch.from_numpy(req_id_values)
 
 
 def prepare_sparse_kv_offload_mtp_dummy_metadata(
@@ -1271,6 +1274,12 @@ class SparseKVOffloadManager:
         if not hasattr(self, "plan_backend"):
             return None
         return self.plan_backend.prepare_npu_prolog_slot_buffer(common, tokens, draft_index)
+
+    def prepare_fused_positions(self, *args, **kwargs):
+        return self.plan_backend.prepare_fused_positions(*args, **kwargs)
+
+    def prepare_turbo_host_slots(self, common, tokens, draft_index):
+        return self.plan_backend.prepare_turbo_host_slots(common, tokens, draft_index)
 
     def get_npu_prolog_slots(self, metadata, tokens):
         return self.plan_backend.get_npu_prolog_slots(metadata, tokens)

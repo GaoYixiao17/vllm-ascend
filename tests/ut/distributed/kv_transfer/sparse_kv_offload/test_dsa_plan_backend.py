@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_plan_backend as plan_module
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as manager_module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     DsaPlanBackend,
     _npu_cache_geometry,
@@ -298,3 +299,106 @@ def test_prediction_uses_device_transactions_and_private_leader_plan(phase):
         assert plan.leader_membership.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
     else:
         assert plan.leader_membership is None
+
+
+@pytest.mark.parametrize("mtp", range(4))
+@pytest.mark.parametrize("draft_index", [None, 0, 1, 2])
+def test_turbo_host_slots_follow_pools_and_padding(mtp, draft_index):
+    width = mtp + 1
+    backend = DsaPlanBackend.__new__(DsaPlanBackend)
+    backend.npu_width, backend.npu_slot_count = width, 8192 + width * 2048
+    backend.npu_cache_stride = ((backend.npu_slot_count + 2 * width + 127) // 128) * 128
+    backend.npu_pool_capacity, backend.max_num_topk_rows = 2, 2 * width
+    backend.npu_prolog_slot_buffers = {}
+    backend.topk_buffers_k = [torch.empty(1)]
+    backend.lookup_backend, backend.block_size = "turbo_lookup", 128
+    counts = [width, max(width - 1, 0), 0]
+    starts = torch.tensor([0, counts[0], sum(counts), sum(counts)], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=3,
+        token_to_req=torch.repeat_interleave(torch.arange(3), torch.tensor(counts)),
+        req_ids_tensor=torch.tensor([2, 1, 0]),
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        offload_pool_ids_cpu=torch.tensor([2, 1]),
+    )
+    tokens = 2 * width
+    output = backend.prepare_turbo_host_slots(common, tokens, draft_index)
+    expected = []
+    for row in range(tokens):
+        if row < counts[0]:
+            expected.append(backend.npu_cache_stride + backend.npu_slot_count + row)
+        elif row < sum(counts):
+            expected.append(backend.npu_slot_count + row - counts[0])
+        else:
+            expected.append(row // width * backend.npu_cache_stride + backend.npu_slot_count + width + row % width)
+    assert output.tolist() == expected
+    address = output.data_ptr()
+    common.offload_pool_ids_cpu = torch.tensor([1, 2])
+    other = backend.prepare_turbo_host_slots(common, tokens, draft_index)
+    assert other.data_ptr() == address
+    assert other[0] == backend.npu_slot_count
+    if draft_index is not None:
+        separate = backend.prepare_turbo_host_slots(common, tokens, None)
+        assert separate.data_ptr() != address
+
+
+def test_turbo_host_slots_reject_device_only_pool_ids():
+    backend = make_backend("turbo_lookup")
+    common = SimpleNamespace(
+        token_to_req=torch.arange(2),
+        req_ids_tensor=torch.tensor([1, 2]),
+        num_reqs=2,
+        query_start_loc=torch.tensor([0, 1, 2]),
+        offload_pool_ids_cpu=None,
+    )
+    with pytest.raises(ValueError, match="CPU request pool IDs"):
+        backend.prepare_turbo_host_slots(common, 2, None)
+
+
+@pytest.mark.parametrize("draft_index", [None, 0, 1, 2])
+def test_fused_positions_publish_separate_stable_slots(draft_index):
+    backend = make_backend()
+    common = SimpleNamespace(
+        num_reqs=2,
+        token_to_req=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]),
+        req_ids_tensor=torch.tensor([2, 1]),
+        query_start_loc=torch.tensor([0, 4, 8]),
+        positions=torch.arange(8),
+        offload_prolog_slot_mapping=None,
+    )
+    output = torch.empty_like(common.positions)
+
+    def fill(source, previous, positions, args, actual, **kwargs):
+        assert source is common.positions and previous is common.positions
+        assert positions is output and actual == 8
+        args[0].fill_(123)
+        return args[0]
+
+    with patch(
+        "vllm_ascend.ops.triton.sparse_offload_plan.prepare_positions_and_prolog_slots",
+        side_effect=fill,
+    ) as fused:
+        slots = backend.prepare_fused_positions(common, common.positions, output, 8, draft_index)
+    assert fused.call_count == 1
+    assert common.offload_prolog_slot_mapping is slots
+    assert slots.data_ptr() == backend.npu_prolog_slot_buffers[draft_index].data_ptr()
+
+
+def test_host_pool_snapshot_survives_next_batch_upload():
+    starts = SimpleNamespace(cpu=torch.tensor([0, 2, 4]))
+
+    def buffer(n):
+        value = torch.zeros(n, dtype=torch.int64)
+        return SimpleNamespace(cpu=value, np=value.numpy(), copy_to_gpu=MagicMock())
+
+    pools, mapping = buffer(2), buffer(4)
+    owner = SimpleNamespace(
+        lookup_backend="turbo_lookup", assign_npu_request_pools=MagicMock(side_effect=[[2, 1], [1, 2]])
+    )
+    with patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", owner):
+        first = manager_module.update_sparse_kv_offload_metadata(4, 2, 4, 2, ["a", "b"], starts, pools, mapping)
+        second = manager_module.update_sparse_kv_offload_metadata(4, 2, 4, 2, ["b", "c"], starts, pools, mapping)
+    assert first.tolist() == [2, 1]
+    assert second.tolist() == [1, 2]
+    assert first.data_ptr() != pools.cpu.data_ptr()

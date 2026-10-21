@@ -146,6 +146,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     allocate_kv_offload_topk_profile_buffers,
+    get_sparse_kv_offload_manager,
     init_sparse_kv_offload_manager,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
     update_sparse_kv_offload_metadata,
@@ -1506,7 +1507,14 @@ class NPUModelRunner(GPUModelRunner):
                 positions_ready_on_device=False,
             )
 
-        if cp_async_rebuild.positions_ready_on_device:
+        self._offload_defer_positions = (
+            self.sparse_kv_offload_enabled
+            and self.sparse_kv_offload_config.lookup_backend == "fused_lookup_update"
+            and not with_prefill and not self.uses_mrope
+            and not getattr(self, "uses_xdrope_dim", 0)
+            and not cp_async_rebuild.rebuilt and not cp_async_rebuild.positions_ready_on_device
+        )
+        if self._offload_defer_positions or cp_async_rebuild.positions_ready_on_device:
             pass
         elif cp_async_rebuild.rebuilt:
             # The async rebuild computed corrected positions on CPU.
@@ -1543,11 +1551,12 @@ class NPUModelRunner(GPUModelRunner):
         if self._needs_seq_lens_cpu_sync and async_spec_decode_active:
             self._correct_optimistic_seq_lens_cpu(num_reqs)
 
-        self.input_batch.block_table.compute_slot_mapping(
-            num_reqs,
-            self.query_start_loc.gpu[: num_reqs + 1],
-            self.positions[:total_num_scheduled_tokens],
-        )
+        if not self._offload_defer_positions:
+            self.input_batch.block_table.compute_slot_mapping(
+                num_reqs,
+                self.query_start_loc.gpu[: num_reqs + 1],
+                self.positions[:total_num_scheduled_tokens],
+            )
 
         if self.use_async_spec_decode and (self.uses_mrope or (vllm_version_is("0.29.0") and self.uses_xdrope_dim > 0)):
             drift = self.num_computed_tokens[req_indices_gpu].to(
@@ -3362,8 +3371,9 @@ class NPUModelRunner(GPUModelRunner):
             return {}, None
         num_tokens_padded = num_tokens_padded or num_tokens
         num_reqs_padded = num_reqs_padded or num_reqs
+        offload_pool_ids_cpu = None
         if self.sparse_kv_offload_enabled:
-            update_sparse_kv_offload_metadata(
+            offload_pool_ids_cpu = update_sparse_kv_offload_metadata(
                 num_tokens,
                 num_reqs,
                 num_tokens_padded,
@@ -3550,6 +3560,7 @@ class NPUModelRunner(GPUModelRunner):
                 if self._offload_req_ids_tensor is not None
                 else None
             ),
+            offload_pool_ids_cpu=offload_pool_ids_cpu,
             token_to_req=(
                 self._offload_token_to_req.gpu[:num_tokens_padded]
                 if self._offload_token_to_req is not None
@@ -3557,6 +3568,19 @@ class NPUModelRunner(GPUModelRunner):
             ),
             mm_req_doc_ranges=req_doc_ranges,
         )
+
+        if getattr(self, "_offload_defer_positions", False):
+            slots = get_sparse_kv_offload_manager().prepare_fused_positions(
+                cm_base, self.positions, self.positions, num_tokens_padded, None,
+                actual_tokens=num_tokens, computed_tokens=self.num_computed_tokens,
+                query_offsets=self.query_pos.gpu,
+            )
+            if slots is None:
+                raise RuntimeError("10K decode position preparation requires a bounded request mapping")
+            self.input_batch.block_table.compute_slot_mapping(
+                num_reqs, self.query_start_loc.gpu[: num_reqs + 1], self.positions[:num_tokens],
+            )
+            self._offload_defer_positions = False
 
         if logits_indices is not None and self.cache_config.kv_sharing_fast_prefill:
             cm_base.num_logits_indices = logits_indices.size(0)

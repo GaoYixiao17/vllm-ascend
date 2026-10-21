@@ -557,3 +557,21 @@ def test_only_npu_backends_share_prolog_selection(lookup_backend):
     else:
         assert actual == PreprocessType.PROLOG_V3
         resolve.assert_called_once_with(torch.bfloat16)
+
+
+@pytest.mark.parametrize("backend", ["turbo_lookup", "fused_lookup_update"])
+def test_offload_reuses_prepared_slots_and_public_rope(backend):
+    builder = AscendSFAKVOffloadMetadataBuilder.__new__(AscendSFAKVOffloadMetadataBuilder)
+    builder.decode_threshold = 4
+    builder.is_pd_decode_consumer = True
+    builder._offload_impl = SimpleNamespace(lookup_backend=backend, enable_sparse_sfa_c8=True)
+    common = _make_boundary_decode_metadata()
+    common.attn_state = AscendAttentionState.SpecDecoding
+    common.offload_prolog_slot_mapping = torch.tensor([123, 456])
+    metadata = SimpleNamespace(num_input_tokens=1)
+    with patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager") as manager:
+        builder._populate_offload_metadata(metadata, common)
+    manager.assert_not_called()
+    assert metadata.prolog_slot_mapping.tolist() == [123]
+    assert metadata.prolog_slot_mapping.data_ptr() == common.offload_prolog_slot_mapping.data_ptr()
+    assert AscendSFAKVOffloadMetadataBuilder._prepare_rope_metadata is AscendSFAMetadataBuilder._prepare_rope_metadata
