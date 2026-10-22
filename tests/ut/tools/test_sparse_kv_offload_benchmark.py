@@ -4,6 +4,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import runpy
 import shlex
 import sys
@@ -51,7 +52,9 @@ def options(tmp_path):
 def test_arguments(controller, options, bs):
     options.local_bs = bs
     args, blocks = controller.build_arguments(options)
-    assert blocks == 517 * bs + 8
+    assert blocks == max(529, 517 * bs + 8)
+    max_model_len = int(args[args.index("--max-model-len") + 1])
+    assert (blocks - 1) * 128 >= max_model_len
     assert args[args.index("--max-num-seqs") + 1] == str(bs)
     assert args[args.index("--max-num-batched-tokens") + 1] == str(4 * bs)
     graph = json.loads(args[args.index("--compilation-config") + 1])
@@ -94,6 +97,29 @@ def test_prepare(controller, options, monkeypatch):
     assert provenance["binding_sha256"]["extension.so"] == hashlib.sha256(b"test extension").hexdigest()
     with pytest.raises(FileExistsError):
         controller.prepare(options)
+
+
+@pytest.mark.parametrize("indexshare,prediction", [(False, False), (True, False), (True, True)])
+def test_prefetch_arguments(controller, options, indexshare, prediction):
+    options.prefetch_indexshare_kv = indexshare
+    options.prefetch_hidden_states = prediction
+    args, _ = controller.build_arguments(options)
+    offload = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
+    assert offload.get("prefetch_indexshare_kv", False) == indexshare
+    assert offload.get("enable_prefetch_with_hidden_states", False) == prediction
+    if prediction:
+        assert offload["prefetch_top_k"] == 2048
+
+
+def test_reject_hidden_prediction_without_follower_prefetch(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_decode.py", "--input", str(tmp_path), "--output", str(tmp_path / "out"), "--prefetch-hidden-states"],
+    )
+    with pytest.raises(SystemExit) as error:
+        runpy.run_path(str(SCRIPTS / "run_decode.py"), run_name="__main__")
+    assert error.value.code == 2
 
 
 def test_reject_reduced_model(controller, options):
@@ -162,6 +188,31 @@ def test_stable_tpot(monkeypatch):
         client.stable_tpot([(0, 512)])
 
 
+def test_full_batch_timing_clips_early_and_late_events(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    client = load_script("client")
+    # Different arrival/acceptance rates need not yield identical token windows.
+    events = [[(i * 0.1 + offset, 4) for i in range(128)] for offset in (0, 3, 6)]
+    completed = [({"first_token_time": rows[0][0], "last_token_time": rows[-1][0]}, rows) for rows in events]
+    bounds = client.measure_full_batch(completed)
+    assert bounds == pytest.approx((6, 12.7))
+    for row, _ in completed:
+        window = row["stable_window"]
+        assert bounds[0] <= window["begin"] < window["end"] <= bounds[1]
+        assert window["tokens"] >= client.MIN_STABLE_TOKENS
+        assert row["stable_tpot_ms"] == pytest.approx(25)
+    assert completed[0][0]["stable_window"]["begin"] == pytest.approx(6)
+    assert completed[-1][0]["stable_window"]["end"] == pytest.approx(12.7)
+
+
+@pytest.mark.parametrize("bounds", [(0, 1), (8, 7), (11, 12.7)])
+def test_full_batch_timing_rejects_insufficient_samples(monkeypatch, bounds):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    client = load_script("client")
+    with pytest.raises(ValueError, match="Not enough|less than half"):
+        client.stable_tpot([(i * 0.1, 4) for i in range(128)], bounds)
+
+
 def sse_event(value):
     return [b"data: " + json.dumps(value).encode() + b"\n", b"\n"]
 
@@ -206,7 +257,7 @@ def test_generated_worker_control_path(tmp_path, monkeypatch):
     config = ModuleType("vllm_ascend.ascend_config")
     config.get_ascend_config = lambda: SimpleNamespace(enable_sparse_li_c8=True, enable_sparse_sfa_c8=True)
     monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", config)
-    (tmp_path / "control.json").write_text(json.dumps({"bs": 10}))
+    (tmp_path / "control.json").write_text(json.dumps({"bs": 10, "label": "startup"}))
     worker = SimpleNamespace(__name__="test.worker")
     worker.SFAPDRD2HConsumerWorker = type(
         "Worker",
@@ -221,18 +272,242 @@ def test_generated_worker_control_path(tmp_path, monkeypatch):
     bootstrap["patch"](worker)
     instance = worker.SFAPDRD2HConsumerWorker()
     instance._main_names = []
-    instance.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    instance.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_size=2))
     instance.register_kv_caches({})
     assert instance._benchmark_local_bs == 10
     assert (tmp_path / "runtime-c8-dp0.json").exists()
-    (tmp_path / "control.json").write_text(json.dumps({"bs": 12}))
+    (tmp_path / "control.json").write_text(json.dumps({"bs": 12, "label": "bs12-r1"}))
     assert instance.start_load_kv(SimpleNamespace(requests=[SimpleNamespace(req_id="new")])) == "started"
     assert instance._benchmark_local_bs == 12
     instance._staged_ready = {"new"}
     assert instance.get_finished() == (set(), set())
+    ready = tmp_path / "ready" / "bs12-r1"
+    assert not ready.exists()
+    instance._staged_ready = {str(i) for i in range(12)}
+    assert instance.get_finished() == (set(), set())
+    assert (ready / "dp0").is_file()
+    (ready / "dp1").touch()
+    assert instance.get_finished() == (set(), {"ready"})
+
+    # A previous round's markers cannot release a new round.
+    (tmp_path / "control.json").write_text(json.dumps({"bs": 12, "label": "bs12-r2"}))
+    instance.start_load_kv(SimpleNamespace(requests=[SimpleNamespace(req_id="next")]))
+    assert instance.get_finished() == (set(), set())
+    assert (tmp_path / "ready" / "bs12-r2" / "dp0").is_file()
+
+    # Functional cancellation/reentry tests do not populate every DP.
+    (tmp_path / "control.json").write_text(json.dumps({"bs": 1, "label": "functional"}))
+    instance.start_load_kv(SimpleNamespace(requests=[SimpleNamespace(req_id="functional")]))
+    instance._staged_ready = {"functional"}
+    assert instance.get_finished() == (set(), {"ready"})
+    assert not (tmp_path / "ready" / "functional").exists()
+
+    # The decode hot path does not poll the filesystem once ready is drained.
+    instance._staged_ready = set()
+    del instance._benchmark_round
+    assert instance.get_finished() == (set(), {"ready"})
 
 
 def test_profile_interval_union():
     analysis = load_script("analyze_profile")
     assert analysis.merge([(0, 3), (2, 5), (7, 8)]) == [[0, 5], [7, 8]]
     assert analysis.length([(0, 3), (2, 5), (7, 8)]) == 6
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_repeatability_enforces_token_multisets(tmp_path, monkeypatch, matches):
+    for round_number in (1, 2, 3):
+        for rank in range(16):
+            for ordinal in range(2):
+                # Scheduler rows may exchange client ordinals between rounds.
+                local = 1 - ordinal if round_number == 2 else ordinal
+                token_ids = [rank, local, 1]
+                if not matches and round_number == 3 and rank == ordinal == 0:
+                    token_ids[-1] = 2
+                folder = tmp_path / f"bs2-r{round_number}" / f"item{rank * 2 + ordinal:04d}"
+                folder.mkdir(parents=True)
+                (folder / "result.json").write_text(
+                    json.dumps({"rank": rank, "response": {"choices": [{"token_ids": token_ids}]}})
+                )
+    monkeypatch.setattr(sys, "argv", ["check_repeatability", str(tmp_path)])
+    checker = load_script("check_repeatability")
+    if matches:
+        checker.main()
+    else:
+        with pytest.raises(SystemExit, match="Decode outputs differ"):
+            checker.main()
+    result = json.loads((tmp_path / "repeatability.json").read_text())
+    assert result["all_rounds_match"] is matches
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_host_pool_initialization_preserves_model_file_cache(tmp_path, monkeypatch, rank):
+    paths = ModuleType("benchmark_paths")
+    paths.INPUT = paths.RUN = paths.SNAPSHOT = tmp_path
+    monkeypatch.setitem(sys.modules, "benchmark_paths", paths)
+    group = SimpleNamespace(rank_in_group=rank, cpu_group=object())
+    distributed = ModuleType("vllm.distributed")
+    distributed.get_dp_group = lambda: group
+    monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+    barrier = Mock()
+    torch_module = ModuleType("torch")
+    torch_module.distributed = SimpleNamespace(barrier=barrier)
+    monkeypatch.setitem(sys.modules, "torch", torch_module)
+    advise = Mock(side_effect=AssertionError("model file cache must be preserved"))
+    monkeypatch.setattr(os, "posix_fadvise", advise)
+    (tmp_path / "model.safetensors").write_bytes(b"cached model")
+    original = Mock(return_value=None)
+    manager = type("Manager", (), {"__init__": original})
+    restore = load_script("staged_kv_restore")
+    restore.patch(SimpleNamespace(__name__="test.sparse_kv_offload_manager", SparseKVOffloadManager=manager))
+    config = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)))
+    instance = manager(config)
+    original.assert_called_once_with(instance, config)
+    barrier.assert_called_once_with(group=group.cpu_group)
+    advise.assert_not_called()
+    assert (tmp_path / "host_pool_init.lock").exists()
+    assert not list(tmp_path.glob("model_cache_release.*"))
+
+
+@pytest.mark.parametrize("ranks", [[-1], [16], [0, 0]])
+def test_reject_invalid_profile_ranks(monkeypatch, tmp_path, ranks):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_decode.py",
+            "--input",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "out"),
+            "--profile-ranks",
+            *map(str, ranks),
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        load_script("run_decode").main()
+    assert error.value.code == 2
+
+
+def test_prepare_profile_ranks_and_opp(controller, options, monkeypatch):
+    options.profile_ranks = list(range(16))
+    options.kv_port = 44040
+    options.opp = "/path/with space/vendor:/path/second/vendor"
+    monkeypatch.setattr(controller.subprocess, "check_output", lambda args, **kw: "head" if kw.get("text") else b"")
+    run, config = controller.prepare(options)
+    assert config["profile_ranks"] == list(range(16))
+    transfer = json.loads(config["args"][config["args"].index("--kv-transfer-config") + 1])
+    assert transfer["kv_port"] == 44040
+    launch = (run / "launch.sh").read_text()
+    assert shlex.quote(options.opp) in launch
+    assert shlex.quote("/path/with space/vendor/op_api/lib:/path/second/vendor/op_api/lib") in launch
+
+
+def test_parse_requested_rank_profiles(controller, tmp_path, monkeypatch):
+    for rank in [0, 3]:
+        directory = tmp_path / f"dp{rank}"
+        directory.mkdir()
+        (directory / "collection.done").touch()
+        (directory / "kernel_details.csv").write_text("Type,Duration(us)\n")
+    calls = []
+    monkeypatch.setattr(controller.subprocess, "run", lambda args, **kw: calls.append(args))
+    files = controller.parse_profiles(tmp_path, [0, 3])
+    assert files == [tmp_path / "dp0/kernel_details.csv", tmp_path / "dp3/kernel_details.csv"]
+    assert {args[-1] for args in calls} == {str(tmp_path / "dp0"), str(tmp_path / "dp3")}
+    with pytest.raises(AssertionError, match="Rank 1"):
+        controller.parse_profiles(tmp_path, [1])
+
+
+@pytest.mark.parametrize("rank,selected", [(0, [0]), (1, [0]), (1, [0, 1])])
+def test_profile_rank_selection(tmp_path, monkeypatch, rank, selected):
+    paths = ModuleType("benchmark_paths")
+    paths.RUN = tmp_path
+    monkeypatch.setitem(sys.modules, "benchmark_paths", paths)
+    (tmp_path / "control.json").write_text(
+        json.dumps({"label": "bs3-profile", "bs": 3, "profile": True, "profile_ranks": selected})
+    )
+    worker = SimpleNamespace(
+        __name__="test.worker", NPUWorker=type("Worker", (), {"execute_model": Mock(return_value="done")})
+    )
+    hook = load_script("profile_hook")
+    hook.patch(worker)
+    instance = worker.NPUWorker()
+    instance.parallel_config = SimpleNamespace(data_parallel_rank=rank)
+    scheduled = SimpleNamespace(
+        scheduled_new_reqs=True, total_num_scheduled_tokens=12, num_scheduled_tokens={str(i): 4 for i in range(3)}
+    )
+    assert instance.execute_model(scheduled) == "done"
+    assert getattr(instance, "_benchmark_profile_step", 0) == int(rank in selected)
+
+
+@pytest.mark.parametrize("profile", [True, False])
+def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile):
+    run = tmp_path / "run"
+    run.mkdir()
+    for rank in range(16):
+        (run / f"runtime-c8-dp{rank}.json").write_text(json.dumps({"enable_sparse_li_c8": True}))
+    (run / "graph-bs3-dp0.json").write_text(
+        json.dumps({"actual_requests": 3, "actual_tokens": 12, "graph_tokens": 12, "graph_mode": "FULL"})
+    )
+    config = dict(port=8440, capacity=3, main_layers=78, model="model", input="input", profile_ranks=[0, 3])
+    monkeypatch.setattr(controller, "check_inputs", Mock())
+    monkeypatch.setattr(controller, "prepare", lambda options: (run, config))
+    monkeypatch.setattr(controller, "fetch", lambda *args: b"healthy")
+    process = Mock(pid=123)
+    process.poll.return_value = None
+    process.wait.side_effect = lambda **kwargs: setattr(process.poll, "return_value", 0)
+    monkeypatch.setattr(controller.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(controller.os, "killpg", Mock())
+    labels = []
+
+    def measure(run, config, label, profiling=False):
+        labels.append((label, profiling))
+        return dict(
+            mean_stable_tpot_ms=21.0, steady_global_tps=2200.0, counters=dict(zip(controller.COUNTERS, [10, 30, 24]))
+        )
+
+    monkeypatch.setattr(controller, "measure", measure)
+    raw = run / "kernel_details.csv"
+    raw.write_text(
+        "Name,Type\n" + "rejection_greedy_sample_triton,Rejection\n" * 10 + "indexer,LightningIndexerQuant\n"
+    )
+    parsed = []
+
+    def parse(folder, ranks):
+        assert process.poll() == 0, "Profiler parsing must follow service shutdown"
+        parsed.append(ranks)
+        return [raw]
+
+    monkeypatch.setattr(controller, "parse_profiles", parse)
+
+    def tool(args, **kwargs):
+        if args[1].endswith("analyze_profile.py"):
+            Path(args[-1]).write_text(json.dumps({"complete_steps": 10}))
+
+    monkeypatch.setattr(controller.subprocess, "run", tool)
+    argv = [
+        "run_decode.py",
+        "--input",
+        str(tmp_path),
+        "--snapshot",
+        str(tmp_path),
+        "--output",
+        str(run),
+        "--local-bs",
+        "3",
+        "--profile-ranks",
+        "0",
+        "3",
+    ]
+    if not profile:
+        argv.append("--no-profile")
+    monkeypatch.setattr(sys, "argv", argv)
+    controller.main()
+    result = json.loads((run / "summary.json").read_text())
+    assert result["status"] == "passed"
+    assert result["stable_token_window"] == [80, 464]
+    assert result["tpot_ms"] == 21.0
+    assert result["mtp_acceptance"] == 0.8
+    assert result["tokens_per_step"] == pytest.approx(3.4)
+    assert len(labels) == 4 + int(profile)
+    assert parsed == ([[0, 3]] if profile else [])

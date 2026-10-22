@@ -38,6 +38,8 @@ def main():
     result["all_rounds_match"] = all(len(ranks) == 16 for ranks in result["matching_ranks"].values())
     (options.run / "repeatability.json").write_text(json.dumps(result, indent=2))
     print(json.dumps({key: value for key, value in result.items() if key != "rounds"}, indent=2))
+    if not result["all_rounds_match"]:
+        raise SystemExit("Decode outputs differ between timing rounds; see repeatability.json")
 
 
 if __name__ == "__main__":

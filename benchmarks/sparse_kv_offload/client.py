@@ -15,19 +15,42 @@ from stream_response import read_stream
 
 DP_SIZE = 16
 PROMPT_TOKENS = 65536
-STABLE_WINDOW = (64, 448)
+STABLE_WINDOW = (80, 464)
+MIN_STABLE_TOKENS = (STABLE_WINDOW[1] - STABLE_WINDOW[0]) // 2
 
 
-def stable_tpot(events):
+def stable_events(events, time_window=None):
     cumulative = 0
     stable = []
     for timestamp, count in events:
         cumulative += count
-        if STABLE_WINDOW[0] <= cumulative <= STABLE_WINDOW[1]:
+        if STABLE_WINDOW[0] <= cumulative <= STABLE_WINDOW[1] and (
+            time_window is None or time_window[0] <= timestamp <= time_window[1]
+        ):
             stable.append((timestamp, cumulative))
     if len(stable) < 3:
         raise ValueError("Not enough streamed token events in the stable window")
+    if time_window is not None and stable[-1][1] - stable[0][1] < MIN_STABLE_TOKENS:
+        raise ValueError("Full-batch interval retains less than half of the stable token window")
+    return stable
+
+
+def stable_tpot(events, time_window=None):
+    stable = stable_events(events, time_window)
     return 1000 * (stable[-1][0] - stable[0][0]) / (stable[-1][1] - stable[0][1])
+
+
+def measure_full_batch(completed):
+    """Keep timing samples inside every request's conservative SSE lifetime."""
+    time_window = (
+        max(row["first_token_time"] for row, _ in completed),
+        min(row["last_token_time"] for row, _ in completed),
+    )
+    for row, events in completed:
+        stable = stable_events(events, time_window)
+        row["stable_tpot_ms"] = stable_tpot(events, time_window)
+        row["stable_window"] = {"begin": stable[0][0], "end": stable[-1][0], "tokens": stable[-1][1] - stable[0][1]}
+    return time_window
 
 
 def main():
@@ -132,7 +155,7 @@ def main():
                 "response": result,
             }
             (folder / "result.json").write_text(json.dumps(row, ensure_ascii=False, indent=2))
-            return row
+            return row, events
         except BaseException as error:
             (folder / "error.json").write_text(json.dumps({"error": repr(error)}))
             raise
@@ -140,10 +163,16 @@ def main():
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=DP_SIZE * options.local_bs) as pool:
             futures = [pool.submit(call, rank, local) for rank in range(DP_SIZE) for local in range(options.local_bs)]
-            results = [future.result() for future in futures]
+            completed = [future.result() for future in futures]
     finally:
         stop.set()
         thread.join()
+    time_window = measure_full_batch(completed)
+    results = []
+    for row, _ in completed:
+        index = row["rank"] * options.local_bs + row["local"]
+        (output / f"item{index:04d}" / "result.json").write_text(json.dumps(row, ensure_ascii=False, indent=2))
+        results.append(row)
     maximum = {str(rank): 0 for rank in range(DP_SIZE)}
     for sample in samples:
         for row in sample["rows"]:
@@ -158,7 +187,9 @@ def main():
         "every_dp_reached_local_bs": all(maximum[str(rank)] >= options.local_bs for rank in range(DP_SIZE)),
         "mean_stable_tpot_ms": sum(row["stable_tpot_ms"] for row in results) / len(results),
         "steady_global_tps": sum(1000 / row["stable_tpot_ms"] for row in results),
-        "note": "Stable SSE window only; restored requests have independent KV blocks.",
+        "full_batch_window": time_window,
+        "minimum_timed_tokens": min(row["stable_window"]["tokens"] for row in results),
+        "note": "Token80–464 intersected with all requests' SSE lifetimes; independent KV blocks.",
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)

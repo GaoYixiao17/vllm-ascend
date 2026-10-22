@@ -20,8 +20,6 @@ def patch(module):
 
     def execute(self, scheduler_output, *args, **kwargs):
         rank = self.parallel_config.data_parallel_rank
-        if rank != 0:
-            return original(self, scheduler_output, *args, **kwargs)
         if not hasattr(self, "_benchmark_control") or scheduler_output.scheduled_new_reqs:
             control = json.loads((RUN / "control.json").read_text())
             if control != getattr(self, "_benchmark_control", None):
@@ -29,6 +27,8 @@ def patch(module):
                 self._benchmark_control = control
                 self._benchmark_profile_step = 0
         control = self._benchmark_control
+        if rank not in control.get("profile_ranks", [0]):
+            return original(self, scheduler_output, *args, **kwargs)
         valid = (
             control["profile"]
             and scheduler_output.total_num_scheduled_tokens == 4 * control["bs"]
@@ -36,7 +36,7 @@ def patch(module):
         )
         step = self._benchmark_profile_step + int(valid)
         self._benchmark_profile_step = step
-        folder = RUN / control["label"] / "profile"
+        folder = RUN / control["label"] / "profile" / f"dp{rank}"
         if valid and step == 25:
             import torch_npu
 
@@ -51,7 +51,7 @@ def patch(module):
                     aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
                     data_simplification=True,
                 ),
-                on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(folder), worker_name="dp0"),
+                on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(folder), worker_name=f"dp{rank}"),
             )
             profiler.start()
             self._benchmark_profiler = profiler

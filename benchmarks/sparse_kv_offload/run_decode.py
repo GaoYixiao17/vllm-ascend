@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Replay full-model 64K offload decode and collect an independent DP0 profile."""
+"""Replay full-model 64K offload decode and collect independent rank profiles."""
 
 import argparse
+import concurrent.futures
 import csv
 import hashlib
 import json
@@ -19,6 +20,10 @@ from pathlib import Path
 
 BUNDLE = Path(__file__).resolve().parent
 REPO = BUNDLE.parents[1]
+REPLAY_MAX_MODEL_LEN = 67584
+REPLAY_BLOCK_SIZE = 128
+REPLAY_TOPK = 2048
+REPLAY_STABLE_WINDOW = (80, 464)
 COUNTERS = (
     "vllm:spec_decode_num_drafts_total",
     "vllm:spec_decode_num_draft_tokens_total",
@@ -38,7 +43,26 @@ def counter(raw, name):
 def build_arguments(options):
     """Use the measured TP1/DP16/EP16 C8 configuration; vary only BS and budget."""
     # 64K/128 = 512 prefix blocks, plus five decode blocks and shared headroom.
-    blocks = options.num_gpu_blocks or (517 * options.local_bs + 8)
+    # Reserve the pool's null block as well as one max-length request.
+    minimum_blocks = (REPLAY_MAX_MODEL_LEN + REPLAY_BLOCK_SIZE - 1) // REPLAY_BLOCK_SIZE + 1
+    blocks = options.num_gpu_blocks or max(517 * options.local_bs + 8, minimum_blocks)
+    offload = {
+        "enabled": True,
+        "lookup_backend": "turbo_lookup",
+        "async_maintain": True,
+        "keep_device_kv_cache": False,
+        "dram_size_per_dp_GB": 48,
+        "topk_buffer_size": 4096,
+        "prefetch_indexshare_kv": False,
+        "enable_prefetch_with_hidden_states": False,
+        "prefetch_top_k": REPLAY_TOPK,
+    }
+    indexshare = getattr(options, "prefetch_indexshare_kv", False)
+    prediction = getattr(options, "prefetch_hidden_states", False)
+    if indexshare or prediction:
+        offload.update(prefetch_indexshare_kv=indexshare, enable_prefetch_with_hidden_states=prediction)
+    if prediction:
+        offload["prefetch_top_k"] = REPLAY_TOPK
     args = [
         sys.executable,
         "-m",
@@ -67,7 +91,7 @@ def build_arguments(options):
         "--seed",
         "1024",
         "--max-model-len",
-        "67584",
+        str(REPLAY_MAX_MODEL_LEN),
         "--max-num-seqs",
         str(options.local_bs),
         "--max-num-batched-tokens",
@@ -81,25 +105,13 @@ def build_arguments(options):
         "--speculative-config",
         json.dumps({"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": True}),
         "--additional-config",
-        json.dumps(
-            {
-                "enable_fused_mc2": 0,
-                "sparse_kv_offload_config": {
-                    "enabled": True,
-                    "lookup_backend": "turbo_lookup",
-                    "async_maintain": True,
-                    "keep_device_kv_cache": False,
-                    "dram_size_per_dp_GB": 48,
-                    "topk_buffer_size": 4096,
-                },
-            }
-        ),
+        json.dumps({"enable_fused_mc2": 0, "sparse_kv_offload_config": offload}),
         "--kv-transfer-config",
         json.dumps(
             {
                 "kv_connector": "SfaRemoteD2HConnector",
                 "kv_role": "kv_consumer",
-                "kv_port": 43310,
+                "kv_port": getattr(options, "kv_port", 43310),
                 "engine_id": "matrix-turbo-no-prefetch-exact",
                 "kv_connector_extra_config": {
                     "transfer_backend": "memfabric",
@@ -139,12 +151,13 @@ def prepare(options):
     run.mkdir(parents=True, exist_ok=False)
     config = {
         "port": options.port,
-        "prefetch": False,
+        "prefetch": getattr(options, "prefetch_hidden_states", False),
         "args": args,
         "capacity": options.local_bs,
         "num_gpu_blocks": blocks,
         "model": str(options.model.resolve()),
         "main_layers": 78,
+        "profile_ranks": getattr(options, "profile_ranks", [0]),
         "input": str(options.input.resolve()),
         "snapshot": str(options.snapshot.resolve()),
     }
@@ -173,6 +186,11 @@ def prepare(options):
     launch.append(
         "export PYTHONPATH=" + shlex.quote(str(boot) + ":" + str(BUNDLE) + ":" + str(REPO)) + ":${PYTHONPATH:-}"
     )
+    if getattr(options, "opp", None):
+        packages = options.opp.split(":")
+        launch.append("export ASCEND_CUSTOM_OPP_PATH=" + shlex.quote(options.opp) + ":${ASCEND_CUSTOM_OPP_PATH:-}")
+        libraries = ":".join(str(Path(package) / "op_api/lib") for package in packages)
+        launch.append("export LD_LIBRARY_PATH=" + shlex.quote(libraries) + ":${LD_LIBRARY_PATH:-}")
     if options.binding_dir:
         launch.append(
             "export LD_LIBRARY_PATH=" + shlex.quote(str(options.binding_dir.resolve())) + ":${LD_LIBRARY_PATH:-}"
@@ -202,7 +220,11 @@ def prepare(options):
 
 
 def measure(run, config, label, profiling=False):
-    (run / "control.json").write_text(json.dumps({"label": label, "bs": config["capacity"], "profile": profiling}))
+    (run / "control.json").write_text(
+        json.dumps(
+            {"label": label, "bs": config["capacity"], "profile": profiling, "profile_ranks": config["profile_ranks"]}
+        )
+    )
     before = fetch(config["port"], "/metrics")
     (run / (label + "-metrics-before.txt")).write_bytes(before)
     with (run / (label + "-client.log")).open("w") as log:
@@ -235,6 +257,34 @@ def measure(run, config, label, profiling=False):
     return result
 
 
+def parse_profiles(folder, ranks):
+    """Parse captured rank directories after the inference process has exited."""
+
+    def parse(rank):
+        directory = folder / f"dp{rank}"
+        assert (directory / "collection.done").is_file(), f"Rank {rank} profile did not finish"
+        with (folder.parent / f"parse-dp{rank}.log").open("w") as log:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from torch_npu.profiler.profiler import analyse; import sys; "
+                    'analyse(sys.argv[1], max_process_number=2, export_type="text")',
+                    str(directory),
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=1200,
+            )
+        paths = list(directory.rglob("kernel_details.csv"))
+        assert len(paths) == 1, paths
+        return paths[0]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ranks))) as pool:
+        return list(pool.map(parse, ranks))
+
+
 def main():
     # Warmup and profiling are separate from the three measured decode rounds.
     parser = argparse.ArgumentParser(description=__doc__)
@@ -249,13 +299,27 @@ def main():
         "--snapshot", type=Path, help="KV manifest/payload directory; defaults to the capture summary path"
     )
     parser.add_argument("--port", type=int, default=8440)
+    parser.add_argument("--kv-port", type=int, default=43310)
+    parser.add_argument("--opp", help="Prepend matching custom operator vendor package paths (colon separated)")
+    parser.add_argument("--profile-ranks", type=int, nargs="+", default=[0], help="DP ranks to profile (default: 0)")
+    parser.add_argument("--no-profile", action="store_true", help="Only run warmup and the three timing rounds")
     parser.add_argument("--memory-utilization", type=float, default=0.95)
     parser.add_argument("--num-gpu-blocks", type=int)
     parser.add_argument("--local-bs", type=int, default=10)
+    parser.add_argument("--prefetch-indexshare-kv", action="store_true", help="Prefetch exact IndexShare follower KV")
+    parser.add_argument(
+        "--prefetch-hidden-states", action="store_true", help="Predict and prefetch the next group leader KV"
+    )
     parser.add_argument("--prepare-only", action="store_true")
     options = parser.parse_args()
+    if len(set(options.profile_ranks)) != len(options.profile_ranks) or any(
+        rank not in range(16) for rank in options.profile_ranks
+    ):
+        parser.error("profile-ranks must be distinct DP ranks in [0, 15]")
     if options.local_bs <= 0 or not 0 < options.memory_utilization <= 1:
         parser.error("local-bs must be positive and memory-utilization must be in (0, 1]")
+    if options.prefetch_hidden_states and not options.prefetch_indexshare_kv:
+        parser.error("prefetch-hidden-states requires prefetch-indexshare-kv")
     if options.num_gpu_blocks is not None and options.num_gpu_blocks <= 0:
         parser.error("num-gpu-blocks must be positive")
     if options.env:
@@ -305,48 +369,49 @@ def main():
             "global_bs": 16 * options.local_bs,
             "prompt_tokens": 65536,
             "output_tokens": 512,
-            "stable_token_window": [64, 448],
+            "stable_token_window": list(REPLAY_STABLE_WINDOW),
             "round_tpot_ms": [row["mean_stable_tpot_ms"] for row in rounds],
             "tpot_ms": statistics.mean(row["mean_stable_tpot_ms"] for row in rounds),
             "aggregate_tps": statistics.mean(row["steady_global_tps"] for row in rounds),
             "mtp_acceptance": accepted / proposed if proposed else None,
             "tokens_per_step": 1 + accepted / drafts if drafts else None,
             "graph_audit": audit,
-            "prefetch": False,
+            "prefetch": options.prefetch_hidden_states,
+            "indexshare_prefetch": options.prefetch_indexshare_kv,
             "tps_definition": "sum of per-request steady output token rates across 16 ranks",
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2))
-        measure(run, config, prefix + "-profile", profiling=True)
-        folder = run / (prefix + "-profile/profile")
-        assert (folder / "collection.done").exists(), "Profile hook did not finish"
-        with (run / "profile-parse.log").open("w") as log:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "from torch_npu.profiler.profiler import analyse; "
-                    'import sys; analyse(sys.argv[1], max_process_number=8, export_type="text")',
-                    str(folder),
-                ],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
-                timeout=600,
-            )
-        paths = list(folder.rglob("kernel_details.csv"))
-        assert paths, "No kernel_details.csv after profile parsing"
-        with paths[-1].open() as stream:
-            rows = list(csv.DictReader(stream))
-        decode_steps = sum("rejection_greedy_sample_triton" in row["Name"] for row in rows)
-        assert decode_steps >= 10, decode_steps
-        assert any("LightningIndexerQuant" in row["Type"] for row in rows)
-        result.update(profile=str(paths[-1]), profiled_decode_steps=decode_steps)
-        (run / "summary.json").write_text(json.dumps(result, indent=2))
         subprocess.run([sys.executable, str(BUNDLE / "check_repeatability.py"), str(run)], check=True)
+        if not options.no_profile:
+            measure(run, config, prefix + "-profile", profiling=True)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=40)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+    if not options.no_profile:
+        paths = parse_profiles(run / (prefix + "-profile/profile"), options.profile_ranks)
+        for path in paths:
+            with path.open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert any("LightningIndexerQuant" in row["Type"] for row in rows)
+            decode_steps = sum("rejection_greedy_sample_triton" in row["Name"] for row in rows)
+            assert decode_steps >= 10, decode_steps
+        result["profiles"] = [str(path) for path in paths]
+        # Keep the existing detailed single-rank report for the first selected rank.
+        result["profile"] = str(paths[0])
         analysis = run / "profile-analysis.json"
         subprocess.run(
-            [sys.executable, str(BUNDLE / "analyze_profile.py"), str(paths[-1]), "--output", str(analysis)], check=True
+            [sys.executable, str(BUNDLE / "analyze_profile.py"), str(paths[0]), "--output", str(analysis)], check=True
         )
+        complete_steps = json.loads(analysis.read_text())["complete_steps"]
+        assert complete_steps >= 10, complete_steps
+        result["profiled_decode_steps"] = complete_steps
+        (run / "summary.json").write_text(json.dumps(result, indent=2))
         subprocess.run(
             [
                 sys.executable,
@@ -358,20 +423,9 @@ def main():
             ],
             check=True,
         )
-        complete_steps = json.loads(analysis.read_text())["complete_steps"]
-        assert complete_steps >= 10, complete_steps
-        result["profiled_decode_steps"] = complete_steps
-        result["status"] = "passed"
-        (run / "summary.json").write_text(json.dumps(result, indent=2))
-        print(json.dumps(result, indent=2), flush=True)
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=40)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+    result["status"] = "passed"
+    (run / "summary.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2), flush=True)
 
 
 if __name__ == "__main__":

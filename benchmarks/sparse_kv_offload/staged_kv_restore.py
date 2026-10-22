@@ -10,13 +10,11 @@ import json
 import os
 import sys
 import time
-from pathlib import Path
 
 from benchmark_paths import INPUT as ROOT
 from benchmark_paths import RUN as LOG_ROOT
 from benchmark_paths import SNAPSHOT
 
-RECLAIM_MODEL_CACHE = True
 TARGETS = {
     "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker",
@@ -26,8 +24,6 @@ TARGETS = {
 
 def patch(module):
     if module.__name__.endswith(".sparse_kv_offload_manager"):
-        if not RECLAIM_MODEL_CACHE:
-            return
         cls = module.SparseKVOffloadManager
         original = cls.__init__
 
@@ -36,27 +32,7 @@ def patch(module):
             from vllm.distributed import get_dp_group
 
             group = get_dp_group()
-            torch.distributed.barrier(group=group.cpu_group)
-            if group.rank_in_group == 0:
-                before = Path("/proc/meminfo").read_text()
-                model_path = Path(args[0].model_config.model)
-                files = sorted(model_path.glob("*.safetensors"))
-                assert files, f"No weight shards in {model_path}"
-                for path in files:
-                    fd = os.open(path, os.O_RDONLY)
-                    try:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    finally:
-                        os.close(fd)
-                record = {
-                    "before": before,
-                    "after": Path("/proc/meminfo").read_text(),
-                    "files": len(files),
-                    "bytes": sum(path.stat().st_size for path in files),
-                    "note": "Release clean cache of this model only after all ranks finish loading; files unchanged.",
-                }
-                (LOG_ROOT / f"model_cache_release.pid{os.getpid()}.json").write_text(json.dumps(record, indent=2))
-                print("DSA_MODEL_FILE_CACHE_RELEASED", flush=True)
+            # Align model loading without discarding its reusable file pages.
             torch.distributed.barrier(group=group.cpu_group)
             import fcntl
 
@@ -213,7 +189,22 @@ def patch(module):
 
     def finished(self, finished_req_ids=None):
         ready = self._staged_ready
-        self._staged_ready = set()
+        if ready:
+            control_path = LOG_ROOT / "control.json"
+            control = json.loads(control_path.read_text())
+            batch = LOG_ROOT / "restore-ready" / str(control_path.stat().st_mtime_ns)
+            batch.mkdir(parents=True, exist_ok=True)
+            if len(ready) >= control["bs"]:
+                (batch / f"dp{self.vllm_config.parallel_config.data_parallel_rank}.ready").touch()
+            # Poll rather than block: workers must still accept remaining
+            # restore requests before the complete global batch is released.
+            if all(
+                (batch / f"dp{rank}.ready").is_file()
+                for rank in range(self.vllm_config.parallel_config.data_parallel_size)
+            ):
+                self._staged_ready = set()
+            else:
+                ready = set()
         if finished_req_ids:
             self._cleanup_request_state(finished_req_ids)
             self._staged_restored.difference_update(finished_req_ids)

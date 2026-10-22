@@ -66,6 +66,7 @@ def patch(module):
         if any(req.req_id not in getattr(self, "_staged_restored", set()) for req in metadata.requests):
             control = json.loads((RUN / "control.json").read_text())
             self._benchmark_local_bs = control["bs"]
+            self._benchmark_round = control["label"]
         return original_start(self, metadata)
 
     cls.start_load_kv = start
@@ -78,6 +79,17 @@ def patch(module):
             return set(), set()
         if ready:
             assert len(ready) == bs, len(ready)
+            if self._benchmark_round.startswith("bs"):
+                parallel = self.vllm_config.parallel_config
+                folder = RUN / "ready" / self._benchmark_round
+                folder.mkdir(parents=True, exist_ok=True)
+                marker = folder / f"dp{parallel.data_parallel_rank}"
+                if not marker.exists():
+                    marker.touch()
+                # Keep polling so workers can still participate in EP dummy
+                # forwards while other DPs finish restoring their snapshots.
+                if not all((folder / f"dp{rank}").is_file() for rank in range(parallel.data_parallel_size)):
+                    return set(), set()
         return original_finished(self, finished_req_ids)
 
     cls.get_finished = finished
