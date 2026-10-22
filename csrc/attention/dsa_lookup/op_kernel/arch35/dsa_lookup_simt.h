@@ -173,17 +173,25 @@ __simt_callee__ inline void ProcessSegment(
                         static_cast<uint32_t>(pool) < pool_capacity;
     const int32_t plan_token = plan_tokens == 0U ? INVALID : plan_rows[row];
     const bool has_plan = plan_token >= 0 && static_cast<uint32_t>(plan_token) < plan_tokens;
+    const uint32_t tail_extra = cache_stride > slot_count ? cache_stride - slot_count : 0U;
+    const uint32_t page_candidate = tail_extra / 3U;
+    const uint32_t page_size = prepare_mode != 0U && tail_extra == 3U * page_candidate &&
+        page_candidate >= rows_per_request && (page_candidate & (page_candidate - 1U)) == 0U ? page_candidate : 0U;
+    const int32_t current_position = tail_starts[row] + static_cast<int32_t>(row_in_request);
+    const uint32_t current_slot = page_size != 0U && current_position >= 0 ? slot_count +
+        ((current_position / page_size) % 2U) * 2U * page_size + current_position % page_size :
+        slot_count + row_in_request;
     if (has_plan) {
         InitializePlan(membership, plan_indices, plan_table, plan_lengths, plan_status,
             static_cast<uint32_t>(plan_token), pool, half, cache_stride,
             tail_starts[row] + static_cast<int32_t>(row_in_request),
-            slot_count + row_in_request, write_host != 0U && sparse,
+            current_slot, write_host != 0U && sparse,
             !sparse && mode != DENSE_ROW_MODE, compact);
         if (leader_membership != nullptr) {
             InitializePlan(leader_membership, plan_indices, plan_table, plan_lengths, plan_status,
                 static_cast<uint32_t>(plan_token), pool, half, cache_stride,
                 tail_starts[row] + static_cast<int32_t>(row_in_request),
-                slot_count + row_in_request, write_host != 0U && sparse,
+                current_slot, write_host != 0U && sparse,
                 !sparse && mode != DENSE_ROW_MODE, compact);
         }
     }
@@ -206,7 +214,11 @@ __simt_callee__ inline void ProcessSegment(
         }
         return;
     }
-    const int32_t tail = tail_starts[row];
+    const uint32_t extra = cache_stride > slot_count ? cache_stride - slot_count : 0U;
+    const uint32_t candidate_page = extra / 3U;
+    const uint32_t tail_page = prepare_mode != 0U && extra == 3U * candidate_page && candidate_page >= rows_per_request &&
+        (candidate_page & (candidate_page - 1U)) == 0U ? candidate_page : 0U;
+    const int32_t tail = tail_page != 0U ? resident_tail_starts[row] : tail_starts[row];
     const int32_t tail_offset = resident_tail_starts[row] - tail;
     const uint64_t index_base = static_cast<uint64_t>(pool) * index_width;
     const uint64_t reverse_base = static_cast<uint64_t>(pool) * slot_count;
@@ -268,7 +280,9 @@ __simt_callee__ inline void ProcessSegment(
             }
             ++ordinal;
         }
-        const int32_t slot = query[j] < tail ? observed[j] : query[j] + tail_offset;
+        const int32_t slot = query[j] < tail ? observed[j] :
+            (tail_page != 0U ? slot_count + ((query[j] / tail_page) % 2U) * 2U * tail_page + query[j] % tail_page :
+             query[j] + tail_offset);
         const uint64_t off = row_base + lane_begin + j;
         resident_slots[off] = observed[j];
         if (!compact) { miss_mask[off] = miss; attention_slots[off] = slot; }

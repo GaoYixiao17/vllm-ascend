@@ -1509,7 +1509,7 @@ class NPUModelRunner(GPUModelRunner):
 
         self._offload_defer_positions = (
             self.sparse_kv_offload_enabled
-            and self.sparse_kv_offload_config.lookup_backend == "fused_lookup_update"
+            and self.sparse_kv_offload_config.lookup_backend in ("turbo_lookup", "fused_lookup_update")
             and not with_prefill and not self.uses_mrope
             and not getattr(self, "uses_xdrope_dim", 0)
             and not cp_async_rebuild.rebuilt and not cp_async_rebuild.positions_ready_on_device
@@ -2823,6 +2823,12 @@ class NPUModelRunner(GPUModelRunner):
                     # ngram and other speculative decoding methods use the sampled
                     # tokens on the CPU, so they are run after bookkeeping.
                     propose_draft_token_ids(valid_sampled_token_ids)
+
+            if (self.sparse_kv_offload_enabled
+                    and self.sparse_kv_offload_config.lookup_backend in ("turbo_lookup", "fused_lookup_update")):
+                manager = get_sparse_kv_offload_manager()
+                metadata = attn_metadata[manager.offload_layer_names[0]]
+                manager.writeback_completed_blocks(metadata, sampler_output.sampled_token_ids)
 
             # vLLM v0.18 defers KV connector finalization during target-model
             # forward when speculative decoding is enabled. Finalize here after

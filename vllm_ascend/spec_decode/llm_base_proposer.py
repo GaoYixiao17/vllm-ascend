@@ -817,13 +817,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                         common_attn_metadata.block_table_tensor = self.block_table_tensor_clone[:num_reqs]
                     if getattr(self.runner, "sparse_kv_offload_enabled", False):
                         manager = get_sparse_kv_offload_manager()
-                        if manager.lookup_backend == "turbo_lookup":
-                            common_attn_metadata.offload_prolog_slot_mapping = manager.prepare_turbo_host_slots(
-                                common_attn_metadata,
-                                num_tokens,
-                                draft_index,
-                            )
-                        elif manager.lookup_backend == "fused_lookup_update":
+                        if manager.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
                             manager.prepare_fused_positions(
                                 common_attn_metadata,
                                 common_attn_metadata.positions,
@@ -1744,14 +1738,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
     def _fuse_offload_positions(self, common, source, output, tokens, draft_index, **kwargs):
         if (
             not getattr(self.runner, "sparse_kv_offload_enabled", False)
-            or get_ascend_config().sparse_kv_offload_config.lookup_backend != "fused_lookup_update"
+            or get_ascend_config().sparse_kv_offload_config.lookup_backend
+            not in ("turbo_lookup", "fused_lookup_update")
             or self.uses_mrope
             or getattr(self, "uses_xdrope_dim", 0)
             or common.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
         ):
             return None
         if output is None:
-            output = torch.empty_like(common.positions)
+            # Keep draft slot arithmetic in the source dtype. The inherited
+            # target positions may be int64 while draft positions are int32.
+            output = torch.empty_like(common.positions, dtype=source.dtype)
             kwargs["copy_tokens"] = output.numel()
         slots = get_sparse_kv_offload_manager().prepare_fused_positions(
             common,

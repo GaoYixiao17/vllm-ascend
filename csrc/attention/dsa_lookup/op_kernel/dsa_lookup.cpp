@@ -174,6 +174,18 @@ public:
         }
     }
 
+    __aicore__ inline uint32_t TailPageSize() const {
+        const uint32_t extra = cacheStride_ > slotCount_ ? cacheStride_ - slotCount_ : 0U;
+        const uint32_t page = extra / 3U;
+        return prepareMode_ != 0U && extra == 3U * page && page >= rowsPerRequest_ &&
+            (page & (page - 1U)) == 0U ? page : 0U;
+    }
+
+    __aicore__ inline int32_t HistoryBoundary(uint32_t row) {
+        return ReadMetadata(TailPageSize() != 0U ? residentTailBlockStartsGm_ :
+            sequenceTailBlockStartsGm_, TailPageSize() != 0U ? 3U : 2U, row);
+    }
+
     __aicore__ inline int32_t ReadRawPool(uint32_t request) {
         if (idWordStride_ == 2U && rawIdsGm_.GetValue(request * 2U + 1U) != 0) { return NOT_FOUND; }
         const int32_t id = rawIdsGm_.GetValue(request * idWordStride_);
@@ -189,7 +201,9 @@ public:
         scratch.SetValue(0, pool);
         scratch.SetValue(BLOCK, mode);
         scratch.SetValue(2U * BLOCK, prefix);
-        scratch.SetValue(3U * BLOCK, static_cast<int32_t>(slotCount_));
+        const uint32_t page = TailPageSize();
+        scratch.SetValue(3U * BLOCK, page != 0U ?
+            prefix / static_cast<int32_t>(page) * page : static_cast<int32_t>(slotCount_));
         scratch.SetValue(4U * BLOCK, token);
         scratch.SetValue(5U * BLOCK, maintainMode);
         SyncPipelines<HardEvent::S_MTE3>();
@@ -280,10 +294,15 @@ public:
                 active ? SPARSE_ROW_MODE : 0, active ? prefix : 0,
                 present ? token : NOT_FOUND, active ? 3 : 0);
             if (!present) { continue; }
-            const int32_t sink = token / rowsPerRequest_ * cacheStride_ + slotCount_ + rowsPerRequest_ + token % rowsPerRequest_;
+            const uint32_t page = TailPageSize();
+            const int32_t position = prefix + local;
+            const int32_t current = page != 0U ? slotCount_ + ((position / page) % 2U) * 2U * page + position % page :
+                slotCount_ + local;
+            const int32_t sink = token / rowsPerRequest_ * cacheStride_ + slotCount_ +
+                (page != 0U ? page + token % page : rowsPerRequest_ + token % rowsPerRequest_);
             const int32_t rawId = rawIdsGm_.GetValue(req * idWordStride_);
             StoreTokenMetadata(token,
-                active ? pool * cacheStride_ + slotCount_ + local : sink,
+                active ? pool * cacheStride_ + current : sink,
                 length, rawId,
                 idWordStride_ == 2U ? rawIdsGm_.GetValue(req * 2U + 1U) : (rawId < 0 ? -1 : 0),
                 prefix, limit, token + 1);
@@ -320,8 +339,9 @@ public:
                 DataCopy(compactQueryGm_[static_cast<uint64_t>(token) * QUERY_COUNT], values, QUERY_HALF);
                 DataCopy(compactQueryGm_[static_cast<uint64_t>(token) * QUERY_COUNT + QUERY_HALF], values, QUERY_HALF);
                 DrainOutputs();
-                const uint32_t sink = token / rowsPerRequest_ * cacheStride_ + slotCount_
-                    + rowsPerRequest_ + token % rowsPerRequest_;
+                const uint32_t page = TailPageSize();
+                const uint32_t sink = token / rowsPerRequest_ * cacheStride_ + slotCount_ +
+                    (page != 0U ? page + token % page : rowsPerRequest_ + token % rowsPerRequest_);
                 StoreTokenMetadata(token, static_cast<int32_t>(sink),
                     0, 0, 0, 0, 0, static_cast<int32_t>(actualTokens));
                 for (uint32_t col = 0U; col < tableColumns_; col += QUERY_HALF) {
@@ -612,8 +632,7 @@ private:
             auto output = outputs[q * QUERY_HALF];
             auto history = histories[q * QUERY_HALF];
             auto historyMask = historyMasks[q * QUERY_HALF];
-            const int32_t sequenceTail = ReadMetadata(
-                sequenceTailBlockStartsGm_, 2U, row);
+            const int32_t sequenceTail = HistoryBoundary(row);
             const uint64_t queryBase = static_cast<uint64_t>(row) * QUERY_COUNT
                 + half * QUERY_HALF;
             DataCopy(query, topkTokenPositionsGm_[queryBase], QUERY_HALF);
@@ -1161,7 +1180,23 @@ private:
                                     static_cast<uint32_t>(maxSlot) + 1U, indexTile, freeSlots);
             }
             SyncPipelines<HardEvent::S_V>();
-            Adds(helper, query, tailOffsets[q], QUERY_HALF);
+            const uint32_t page = TailPageSize();
+            if (page != 0U) {
+                Duplicate(compactRanks, static_cast<int32_t>(2U * page - 1U), QUERY_HALF);
+                PipeBarrier<PIPE_V>();
+                And(helper.ReinterpretCast<uint16_t>(), query.ReinterpretCast<uint16_t>(),
+                    compactRanks.ReinterpretCast<uint16_t>(), QUERY_HALF * 2U);
+                Duplicate(compactRanks, static_cast<int32_t>(page), QUERY_HALF);
+                PipeBarrier<PIPE_V>();
+                And(compactRanks.ReinterpretCast<uint16_t>(), query.ReinterpretCast<uint16_t>(),
+                    compactRanks.ReinterpretCast<uint16_t>(), QUERY_HALF * 2U);
+                PipeBarrier<PIPE_V>();
+                Add(helper, helper, compactRanks, QUERY_HALF);
+                PipeBarrier<PIPE_V>();
+                Adds(helper, helper, static_cast<int32_t>(slotCount_), QUERY_HALF);
+            } else {
+                Adds(helper, query, tailOffsets[q], QUERY_HALF);
+            }
             PipeBarrier<PIPE_V>();
             Select(history.ReinterpretCast<float>(), historyMask,
                    output.ReinterpretCast<float>(), helper.ReinterpretCast<float>(),
@@ -1234,7 +1269,7 @@ private:
             rowPools[q] = pool;
             if (commonPool == NOT_FOUND) { commonPool = pool; }
             else if (commonPool != pool) { sharedPool = false; }
-            const int32_t sequenceTail = ReadMetadata(sequenceTailBlockStartsGm_, 2U, row);
+            const int32_t sequenceTail = HistoryBoundary(row);
             tailOffsets[q] = ReadMetadata(residentTailBlockStartsGm_, 3U, row) - sequenceTail;
             DataCopy(query, topkTokenPositionsGm_[queryBase], QUERY_HALF);
             if constexpr (REUSE_PROBE) {
@@ -1274,8 +1309,10 @@ private:
         const int32_t position = sequenceTailBlockStartsGm_.GetValue(row) + row % rowsPerRequest_;
         const bool writeHost = prepareMode_ != 0U && writeHost_ != 0U &&
             pool >= 0 && static_cast<uint32_t>(pool) < poolCapacity_ && position >= 0;
-        InitializeTokenPlan(static_cast<uint32_t>(token), half, pool, initializeBody,
-                            position, slotCount_ + row % rowsPerRequest_, writeHost);
+        const uint32_t page = TailPageSize();
+        const uint32_t slot = page != 0U && position >= 0 ? slotCount_ +
+            ((position / page) % 2U) * 2U * page + position % page : slotCount_ + row % rowsPerRequest_;
+        InitializeTokenPlan(static_cast<uint32_t>(token), half, pool, initializeBody, position, slot, writeHost);
     }
 
     __aicore__ inline void InitializeTokenPlan(uint32_t token, uint32_t half,

@@ -1237,3 +1237,207 @@ def test_indexshare_group_gathers_and_next_leader_graph(dtype, control, indexsha
             check()
         graph.reset()
         torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("dtype,dimension", [(torch.int8, 656), (torch.bfloat16, 512), (torch.bfloat16, 64)])
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_confirmed_block_writeback_and_rejected_tail(dtype, dimension, graph_mode, indexshare_host_pool):
+    """Partial admission, MTP rejection and repeated physical-page reuse."""
+    from vllm_ascend.ops.triton.sparse_offload_plan import (
+        commit_completed_tail_blocks,
+        prepare_tail_pages,
+        prolog_slots,
+    )
+
+    page, slots, stride = 128, 16384, 16768
+    cache = torch.zeros((2, stride, dimension), dtype=dtype, device="npu")
+    host = indexshare_host_pool.empty([16 * page * dimension], dtype=dtype).reshape(16, page, dimension)
+    tags = torch.full((2, 2), -1, dtype=torch.int32, device="npu")
+    valid = torch.zeros((2, 2, page), dtype=torch.uint8, device="npu")
+    dirty = torch.zeros((2, 2), dtype=torch.int32, device="npu")
+    errors = torch.zeros(2, dtype=torch.int32, device="npu")
+    confirmed = torch.zeros(2, dtype=torch.int32, device="npu")
+    origin = torch.full((2,), -1, dtype=torch.int32, device="npu")
+    ids = torch.tensor([2, 1, 0], dtype=torch.int64, device="npu")
+    cumulative = torch.tensor([4, 8, 8], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([127, 127, 0], dtype=torch.int32, device="npu")
+    table_storage = torch.zeros((3, 8), dtype=torch.int32, device="npu")
+    table = table_storage[:, :4]
+    table.copy_(torch.tensor([[3, 7, 5, 9], [2, 6, 4, 8], [0, 0, 0, 0]], dtype=torch.int32))
+    mapping = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device="npu")
+    positions = torch.tensor([123, 124, 125, 126] * 2, dtype=torch.int64, device="npu")
+    current = torch.ones((8, dimension), dtype=dtype, device="npu")
+    metadata = SimpleNamespace(req_ids_tensor=ids, seq_lens=lengths, cum_query_lens=cumulative, block_table=table)
+    initial = torch.arange(page * dimension, dtype=torch.int32).remainder(97).to(dtype).reshape(page, dimension)
+    host[3].copy_(initial)
+    host[2].copy_(initial)
+    request_pools = torch.full((3,), -1, dtype=torch.int32, device="npu")
+    host_blocks = torch.full((2, 2), -1, dtype=torch.int32, device="npu")
+    sampled = torch.full((3, 4), -1, dtype=torch.int32, device="npu")
+    side = torch.npu.Stream()
+    addresses = torch.tensor([[cache.data_ptr()], [0], [host.data_ptr()], [0]], dtype=torch.int64, device="npu")
+
+    def work():
+        commit_completed_tail_blocks(
+            addresses,
+            tags[None, None],
+            valid[None, None],
+            dirty[None, None],
+            request_pools,
+            host_blocks,
+            confirmed,
+            sampled,
+            3,
+            cache,
+            0,
+            page,
+            True,
+        )
+        prepare_tail_pages(
+            cache,
+            host,
+            metadata,
+            tags,
+            valid,
+            dirty,
+            errors,
+            confirmed,
+            origin,
+            request_pools,
+            host_blocks,
+            page,
+            True,
+        )
+        physical = prolog_slots(
+            mapping,
+            ids,
+            cumulative,
+            8,
+            4,
+            slots,
+            stride,
+            2,
+            positions=positions,
+            fused_layout=True,
+            page_size=page,
+        )
+        ready = torch.npu.current_stream().record_event()
+        with torch.npu.stream(side):
+            side.wait_event(ready)
+            torch_npu.npu_scatter_nd_update_(cache.view(-1, dimension), physical.view(-1, 1), current)
+        # The validity mask is prepared before the payload. Commit on the next
+        # step must still wait for the producer, including on a side stream.
+        torch.npu.current_stream().wait_stream(side)
+
+    work()
+    torch.npu.synchronize()
+    graph = None
+    if graph_mode:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            work()
+    tags.fill_(-1)
+    valid.zero_()
+    dirty.zero_()
+    origin.fill_(-1)
+    golden = [initial.clone(), initial.clone()]
+    host_table = table.cpu().tolist()
+    previous_prefix = 123
+    try:
+        for step, prefix in enumerate([123, 124, 126, 128, 129, 132, *range(136, 396, 4)]):
+            sampled.fill_(-1)
+            sampled[:2, : prefix - previous_prefix].fill_(42)
+            previous_prefix = prefix
+            lengths[:2].fill_(prefix + 4)
+            positions.copy_(torch.tensor(list(range(prefix, prefix + 4)) * 2))
+            value = (prefix + step) % 97
+            current.fill_(value)
+            work() if graph is None else graph.replay()
+            torch.npu.synchronize()
+            assert errors.cpu().tolist() == [0, 0]
+            for request in range(2):
+                while golden[request].shape[0] < prefix + 4:
+                    golden[request] = torch.cat((golden[request], torch.zeros((page, dimension), dtype=dtype)))
+                golden[request][prefix : prefix + 4].fill_(value)
+                for logical in range(prefix // page):
+                    torch.testing.assert_close(
+                        host[host_table[request][logical]],
+                        golden[request][logical * page : (logical + 1) * page],
+                        rtol=0,
+                        atol=0,
+                    )
+    finally:
+        if graph is not None:
+            graph.reset()
+        torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16])
+def test_last_accepted_token_commits_full_block_without_another_decode(dtype, indexshare_host_pool):
+    from vllm_ascend.ops.triton.sparse_offload_plan import (
+        commit_completed_tail_blocks,
+        prepare_tail_pages,
+    )
+
+    page, dimension, stride = 128, 32, 16768
+    cache = torch.zeros((1, stride, dimension), dtype=dtype, device="npu")
+    host = indexshare_host_pool.empty([4 * page * dimension], dtype=dtype).reshape(4, page, dimension)
+    initial = torch.arange(page * dimension).remainder(97).to(dtype).reshape(page, dimension)
+    host[3].copy_(initial)
+    tags = torch.full((1, 2), -1, dtype=torch.int32, device="npu")
+    valid = torch.zeros((1, 2, page), dtype=torch.uint8, device="npu")
+    dirty = torch.zeros((1, 2), dtype=torch.int32, device="npu")
+    errors = torch.zeros(1, dtype=torch.int32, device="npu")
+    confirmed = torch.zeros(1, dtype=torch.int32, device="npu")
+    origin = torch.full((1,), -1, dtype=torch.int32, device="npu")
+    metadata = SimpleNamespace(
+        req_ids_tensor=torch.tensor([1], dtype=torch.int64, device="npu"),
+        seq_lens=torch.tensor([128], dtype=torch.int32, device="npu"),
+        cum_query_lens=torch.tensor([1], dtype=torch.int32, device="npu"),
+        block_table=torch.tensor([[3, 2]], dtype=torch.int32, device="npu"),
+    )
+    addresses = torch.tensor([[cache.data_ptr()], [0], [host.data_ptr()], [0]], dtype=torch.int64, device="npu")
+    request_pools = torch.full((1,), -1, dtype=torch.int32, device="npu")
+    host_blocks = torch.full((1, 2), -1, dtype=torch.int32, device="npu")
+    prepare_tail_pages(
+        cache,
+        host,
+        metadata,
+        tags,
+        valid,
+        dirty,
+        errors,
+        confirmed,
+        origin,
+        request_pools,
+        host_blocks,
+        page,
+        True,
+    )
+    cache[0, 16384 + 127].fill_(85)
+    torch.npu.synchronize()
+    torch.testing.assert_close(host[3], initial, rtol=0, atol=0)
+    # Async input preparation may already recycle all borrowed metadata.
+    metadata.req_ids_tensor.zero_()
+    metadata.seq_lens.zero_()
+    metadata.cum_query_lens.zero_()
+    metadata.block_table.fill_(-1)
+    commit_completed_tail_blocks(
+        addresses,
+        tags[None, None],
+        valid[None, None],
+        dirty[None, None],
+        request_pools,
+        host_blocks,
+        confirmed,
+        torch.tensor([[42, -1, -1, -1]], dtype=torch.int32, device="npu"),
+        1,
+        cache,
+        0,
+        page,
+        True,
+    )
+    torch.npu.synchronize()
+    initial[127].fill_(85)
+    torch.testing.assert_close(host[3], initial, rtol=0, atol=0)
+    assert dirty.cpu().tolist() == [[0, 0]]

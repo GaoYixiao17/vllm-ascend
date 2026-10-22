@@ -86,7 +86,7 @@ required addresses become known:
 | :--- | :--- | :--- |
 | Prefill NPU to Decode host | Layer/block ranges | Populate Decode's full main KV history |
 | Prefill NPU to Decode NPU | Block ranges within indexer/scale tensors | Populate rank-local indexer and optional LIC8 scale data |
-| Decode current KV to Decode host | Token rows | Append newly generated KV without a full NPU main cache |
+| Decode current KV to Decode host | Token rows (CPU) or complete blocks (NPU) | Append newly generated KV without a full NPU main cache |
 | Decode host to Decode NPU | Top-k miss rows | Populate only missing entries in the per-layer hot buffer |
 
 The Prefill transfers are known after each layer finishes and can be issued in
@@ -214,7 +214,7 @@ and manager integration require separate validation with the KVIO runtime.
 
 ### Decode step
 
-For each Decode step:
+For each CPU-backend Decode step:
 
 1. Decode generates the new-token K/V without writing it to a full NPU paged
    main cache;
@@ -235,6 +235,35 @@ MemFabric offload path.
 The full history remains available in host memory, but transfer volume is
 proportional to top-k misses rather than total sequence length. This makes
 offload practical for the low-compute Decode stage.
+
+### Complete-block writeback for NPU Decode
+
+The NPU backends keep the existing MemFabric Host pool. `sfa_offload` continues
+loading historical misses directly from Host while computing attention. It no
+longer writes each current token back to Host.
+
+Each request has two alternating tail pages and a separate padding sink outside
+the Lookup-managed slots. Turbo retains `8192 + Q * 2048` Lookup slots, where
+`Q = mtp + 1`; both layouts add three physical pages. KV generation writes the
+tail page selected by the actual token position. Initial admission loads the
+valid Host suffix after the connector's per-layer completion fence. A new page
+without Host payload performs no Host read.
+
+After sampling and draft generation, one device kernel commits full blocks
+across all layers using the sampler's device-side acceptance result. This also
+commits the last full page when a request ends without another Decode step.
+A block must be both accepted and fully materialized in that layer. Draft KV has
+its own materialization state; generating speculative KV does not confirm it. Tail
+rotation touches only pages required by the current query span, so draft
+lookahead followed by formal verification cannot reclaim an unnecessary page.
+
+TP0 performs the Host stores. TP>1 joins one device collective per formal step
+after those stores, before peers read Host in the next step. The first main
+layer publishes a private device route in its existing tail admission kernel. Writeback uses that route, so input preparation can recycle
+its request IDs and page tables without waiting for Host stores. Steady Decode
+stays on device with no Host acceptance reads. Request admission and pool reuse
+drain the previous owner before clearing tail state. The CPU backend, Lookup/Maintain slot budgets,
+public RoPE operators, and existing IndexShare/prediction scheduling are retained.
 
 ## 5. Joint Prefill and Decode Design
 
@@ -335,10 +364,9 @@ gates to recover a failed session.
   invoke the BF16 fused-overlap kernel. `async_maintain=true` schedules metadata
   updates on an auxiliary stream and requires `lookup_backend="turbo_lookup"`.
   Both NPU Lookup backends publish the current logical token and local hot
-  slot in the external plan. Offload SFA commits current KV from that slot
-  to the shared Host pool on TP0, in compute-stream order. The C8 kernel
-  copies the packed row, including scales; the C16 kernel copies KV and
-  RoPE. No independent Prolog Host copy or auxiliary writeback event is used.
+  slot in the external plan. Complete-block writeback commits accepted,
+  materialized tail pages before they become Host history. C8 copies the
+  complete packed page, including scales; C16 copies both KV and RoPE planes.
   Producer and consumer must use the same packed layout.
 - Hybrid KV cache layouts are not supported.
 - Sparse Decode Offload supports DP and TP; CP and PP are not supported.
@@ -365,20 +393,12 @@ group, or Graph replay must never switch between the two NPU layouts in place.
 
 ### Current KV Host writeback
 
-Both NPU Lookup plans retain their output shapes and publish one current-row
-writeback descriptor in the 16-word membership control trailer. Words 11/12
-encode the logical token as unsigned low/high 16-bit halves, word 13 enables
-writing only on TP0, word 14 is the local physical hot-cache slot, and word 15
-is the descriptor marker `0x5A57`. Padding and invalid pools disable writing.
-`dsa_lookup_prepare_plan` adds the optional `write_host=false` argument;
-`dsa_lookup_update` keeps its existing argument.
-
-Prolog or the native RMSNorm/RoPE store produces HBM tail KV before SFA.
-The corresponding offload SFA writes the current payload once per active query,
-including queries with empty TopK. Packed C8 copies all 656 bytes, including
-RoPE and scales; C16 copies the KV and RoPE planes. The compute stream orders
-these writes before subsequent Host reads or tail reuse. Prefetch and Maintain
-remain separate and do not own current Host writeback. CPU planning and Host
+Both NPU Lookup plans keep their output shapes and disable per-token Host
+writeback. Prolog or RMSNorm/RoPE writes the two HBM tail pages. After sampling
+and draft generation, the complete-block writer copies accepted, materialized
+pages to the existing Host pool. Packed C8 copies all 656 bytes per token,
+including RoPE and scales; C16 copies its KV and RoPE planes separately.
+Prefetch and Maintain do not own current Host writeback. CPU planning and Host
 writeback remain unchanged.
 
 ### State and physical cache
@@ -481,15 +501,17 @@ target SoC. A5 C8 uses the same offload SFA call as A3. Ascend950 kernel
 compilation and Lookup simulator comparisons cover the available A5 checks;
 hardware Graph, Host KV, and full-model output validation remain outstanding.
 
-For packed C8 with `fused_lookup_update`, Prolog writes the current KV directly
-to the hot tail. Offload SFA copies that complete packed row to Host, including
-RoPE and scales, before it completes. No separate Host-write kernel is
-required. The optional `output_tokens` argument extends the output and
-zeros its padding rows within SFA. Request ID zero is the Graph warmup empty
-request: Lookup emits an inactive plan and leaves persistent cache state
-unchanged. Invalid nonzero pool IDs still set the plan error marker.
+For both NPU backends, current KV stays in the alternating HBM tail pages.
+The plan's current-row descriptor is retained, with per-token Host writes
+disabled. The manager commits complete accepted pages as described above.
+Graph padding uses the independent sink and inactive request ID zero.
 
 ### Mutation and stream order
+
+Tail-page preparation also reserves the generated token range in the valid/dirty
+metadata. The mask records writes scheduled in the current step; payload readiness
+comes from stream ordering. Full-block writeback must remain after all KV producers
+and their stream joins, including MTP generation.
 
 For `turbo_lookup`, Lookup reserves slots but does not publish new forward
 index entries. Gather must finish writing missed KV before the corresponding

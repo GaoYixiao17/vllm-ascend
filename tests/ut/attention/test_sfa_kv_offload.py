@@ -417,6 +417,7 @@ def test_npu_backends_share_host_capable_sfa_consumer(
     layer = "model.layers.1.self_attn"
     calls = []
     metadata = SimpleNamespace(
+        attn_state=AscendAttentionState.DecodeOnly,
         num_decodes=2,
         num_prefills=int(has_prefill),
         req_ids_tensor=torch.tensor([1, 2]),
@@ -458,6 +459,8 @@ def test_npu_backends_share_host_capable_sfa_consumer(
         inject_npu_current_kv=lambda *args: calls.append("current_kv"),
         finish_npu_fused_layer=lambda *args: calls.append("finish"),
         wait_for_current_kv_writeback=lambda *args, **kwargs: calls.append("writeback"),
+        prepare_npu_tail_pages=lambda *args: calls.append("tail_admission"),
+        current_kv_save_stream=object(),
     )
     op_inputs = {}
 
@@ -480,7 +483,7 @@ def test_npu_backends_share_host_capable_sfa_consumer(
 
     assert result is query
     assert calls == [
-        *(["current_kv"] if has_prefill else []),
+        *(["tail_admission", "current_kv"] if has_prefill else []),
         "host_capable_sfa",
         *(["follower_gathers"] if exact_prefetch else []),
         *(["prediction_transfer"] if prediction else []),
@@ -524,7 +527,7 @@ def test_npu_backends_share_native_bf16_kv_generation(lookup_backend):
     store = MagicMock()
     with patch(
         "vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager",
-        return_value=SimpleNamespace(store_npu_current_kv=store),
+        return_value=SimpleNamespace(store_npu_current_kv=store, prepare_npu_tail_pages=MagicMock()),
     ):
         rope, kv = impl.exec_kv(
             torch.ones((1, 6)), torch.ones((1, 2)), torch.zeros((1, 2)), (), torch.tensor([0]), metadata

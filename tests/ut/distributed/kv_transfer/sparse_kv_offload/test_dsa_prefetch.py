@@ -145,6 +145,7 @@ def test_interrupted_group_copy_is_registered_for_pool_reuse(failed_copy):
 @pytest.mark.parametrize("pending", [False, True])
 def test_interrupted_eager_transfer_is_drained_before_pool_reuse(pending):
     manager = object.__new__(manager_module.SparseKVOffloadManager)
+    manager.tail_writeback_done = None
     manager.hidden_state_prefetch = None
     manager.indexshare_prefetch = MagicMock(pending={"layer": object()} if pending else {})
     manager.plan_backend = MagicMock(npu_capture_needs_reset=False)

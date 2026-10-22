@@ -395,3 +395,223 @@ def store_current(
         page_size,
         enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _prepare_tail_pages(
+    cache,
+    host_address,
+    ids,
+    lengths,
+    cumulative,
+    tags,
+    valid,
+    dirty,
+    errors,
+    confirmed,
+    origin,
+    request_pools,
+    host_blocks,
+    DIM: tl.constexpr,
+    STRIDE: tl.constexpr,
+    PAGE: tl.constexpr,
+    POOLS: tl.constexpr,
+    TABLE_WIDTH: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    host_table,
+    PUBLISH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req, parity = tl.program_id(0), tl.program_id(1)
+    pool = tl.load(ids + req).to(tl.int32) - 1
+    begin = tl.load(cumulative + req - 1, req > 0, other=0)
+    end = tl.load(cumulative + req)
+    length = tl.load(lengths + req).to(tl.int32)
+    active = (pool >= 0) & (pool < POOLS) & (end > begin)
+    if PUBLISH:
+        if parity == 0:
+            tl.store(request_pools + req, tl.where(active, pool, -1))
+    if (pool >= 0) & (pool < POOLS) & (end > begin):
+        prefix = length - (end - begin)
+        initial = tl.load(origin + pool)
+        if initial < 0:
+            initial = prefix
+        if PUBLISH:
+            if parity == 0:
+                tl.store(origin + pool, initial)
+                tl.store(confirmed + pool, prefix)
+        last = tl.maximum(length - 1, 0) // PAGE
+        if PUBLISH:
+            logical_host = last - (last % 2 != parity).to(tl.int32)
+            host_block = tl.load(host_table + req * TABLE_STRIDE + logical_host, logical_host >= 0, other=-1)
+            tl.store(host_blocks + pool * 2 + parity, host_block)
+        first = tl.maximum(prefix, 0) // PAGE
+        logical = tl.where(first % 2 == parity, first, first + 1)
+        state = pool * 2 + parity
+        previous = tl.load(tags + state)
+        if (logical <= last) & (previous != logical):
+            pending = tl.load(dirty + state)
+            if (previous >= 0) & (pending != 0):
+                tl.store(errors + pool, 1)
+                tl.device_assert(False, "Uncommitted sparse KV tail overwritten")
+            # A new Decode page has no Host payload. Avoid even a masked
+            # load from block zero: mapped Host pools may leave it unmapped.
+            if logical * PAGE < initial:
+                host_block = tl.load(host_table + req * TABLE_STRIDE + logical)
+                hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
+                col = tl.arange(0, BLOCK)
+                host = tl.cast(host_address, tl.pointer_type(cache.dtype.element_ty))
+                for chunk in range(tl.cdiv(PAGE * DIM, BLOCK)):
+                    offset = chunk * BLOCK + col
+                    mask = (offset < PAGE * DIM) & (logical * PAGE + offset // DIM < initial)
+                    value = tl.load(host + host_block * PAGE * DIM + offset, mask, other=0)
+                    tl.store(cache + hot * DIM + offset, value, offset < PAGE * DIM)
+            row = tl.arange(0, PAGE)
+            tl.store(valid + state * PAGE + row, (logical * PAGE + row < initial).to(tl.uint8))
+            tl.store(tags + state, logical)
+            tl.store(dirty + state, 0)
+
+        # Reserve the generated range in this same launch. These bits describe
+        # the ordered KV writes, not payload readiness: commit runs only after
+        # the producer/attention streams have joined.
+        logical = tl.load(tags + state)
+        row = tl.arange(0, PAGE)
+        position = logical * PAGE + row
+        produced = (logical >= 0) & (position >= prefix) & (position < length)
+        initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
+        tl.store(valid + state * PAGE + row, tl.maximum(initialized, produced.to(tl.int32)).to(tl.uint8))
+        has_writes = (logical >= 0) & (logical * PAGE < length) & ((logical + 1) * PAGE > prefix)
+        changed = tl.maximum(tl.load(dirty + state), has_writes.to(tl.int32))
+        tl.store(dirty + state, changed)
+
+
+def prepare_tail_pages(
+    cache, host, metadata, tags, valid, dirty, errors, confirmed, origin, request_pools, host_blocks, page_size, publish
+):
+    """Admit/rotate clean pages and reserve this step's ordered KV writes."""
+    _prepare_tail_pages[(getattr(metadata, "num_decodes", metadata.cum_query_lens.numel()), 2)](
+        cache,
+        host.data_ptr(),
+        metadata.req_ids_tensor,
+        metadata.seq_lens,
+        metadata.cum_query_lens,
+        tags,
+        valid,
+        dirty,
+        errors,
+        confirmed,
+        origin,
+        request_pools,
+        host_blocks,
+        cache.shape[-1],
+        cache.shape[1],
+        page_size,
+        cache.shape[0],
+        metadata.block_table.shape[1],
+        metadata.block_table.stride(0),
+        metadata.block_table,
+        publish,
+        2048,
+        debug=True,
+    )
+
+
+@triton.jit
+def _commit_completed_tail_blocks(
+    addresses,
+    tags,
+    valid,
+    dirty,
+    request_pools,
+    host_blocks,
+    sampled_token_ids,
+    confirmed,
+    SAMPLED_WIDTH: tl.constexpr,
+    SAMPLED_BLOCK: tl.constexpr,
+    SAMPLED_ROW_STRIDE: tl.constexpr,
+    SAMPLED_COLUMN_STRIDE: tl.constexpr,
+    LAYERS: tl.constexpr,
+    POOLS: tl.constexpr,
+    STRIDE: tl.constexpr,
+    PAGE: tl.constexpr,
+    K_DIM: tl.constexpr,
+    V_DIM: tl.constexpr,
+    ELEMENT: tl.constexpr,
+    WRITE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    plane_layer, req, parity = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    plane, layer = plane_layer // LAYERS, plane_layer % LAYERS
+    dimension = K_DIM if plane == 0 else V_DIM
+    pool = tl.load(request_pools + req).to(tl.int32)
+    if (pool >= 0) & (pool < POOLS) & (dimension > 0):
+        columns = tl.arange(0, SAMPLED_BLOCK)
+        token = tl.load(
+            sampled_token_ids + req * SAMPLED_ROW_STRIDE + columns * SAMPLED_COLUMN_STRIDE,
+            columns < SAMPLED_WIDTH,
+            other=-1,
+        )
+        prefix = tl.load(confirmed + pool) + tl.sum((token >= 0).to(tl.int32), 0)
+        state = (plane_layer * POOLS + pool) * 2 + parity
+        logical = tl.load(tags + state)
+        changed = tl.load(dirty + state)
+        if (logical >= 0) & ((logical + 1) * PAGE <= prefix) & (changed != 0):
+            row = tl.arange(0, PAGE)
+            initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
+            if tl.sum(initialized, 0) == PAGE:
+                if WRITE:
+                    source = tl.load(addresses + plane * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                    target = tl.load(addresses + (plane + 2) * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                    host_block = tl.load(host_blocks + pool * 2 + parity)
+                    hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
+                    col = tl.arange(0, BLOCK)
+                    for chunk in range(tl.cdiv(PAGE * dimension, BLOCK)):
+                        offset = chunk * BLOCK + col
+                        payload = tl.load(source + hot * dimension + offset, offset < PAGE * dimension, other=0)
+                        tl.store(target + host_block * PAGE * dimension + offset, payload, offset < PAGE * dimension)
+                tl.store(dirty + state, 0)
+
+
+def commit_completed_tail_blocks(
+    addresses,
+    tags,
+    valid,
+    dirty,
+    request_pools,
+    host_blocks,
+    confirmed,
+    sampled_token_ids,
+    num_requests,
+    cache,
+    rope_dim,
+    page_size,
+    write,
+):
+    """Commit accepted pages using the private route published by main Prolog."""
+    if num_requests == 0:
+        return
+    layers, pools = tags.shape[1:3]
+    element = tl.int8 if cache.dtype == torch.int8 else tl.bfloat16
+    _commit_completed_tail_blocks[(2 * layers, num_requests, 2)](
+        addresses,
+        tags,
+        valid,
+        dirty,
+        request_pools,
+        host_blocks,
+        sampled_token_ids,
+        confirmed,
+        sampled_token_ids.shape[1],
+        triton.next_power_of_2(sampled_token_ids.shape[1]),
+        sampled_token_ids.stride(0),
+        sampled_token_ids.stride(1),
+        layers,
+        pools,
+        cache.shape[1],
+        page_size,
+        cache.shape[-1],
+        rope_dim,
+        element,
+        write,
+        2048,
+    )

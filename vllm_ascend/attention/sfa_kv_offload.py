@@ -282,6 +282,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         metadata = self._current_attn_metadata
         layer_name = self._offload_layer_name()
         if self._is_decode_only(metadata):
+            # The parent has joined the connector's per-layer load fence.
+            manager.prepare_npu_tail_pages(layer_name, metadata)
             layer = manager._get_offload_layer_id(layer_name)
             k, v = manager.topk_buffers_k[layer], manager.topk_buffers_v[layer]
             hot_cache = (k.view(-1, self.block_size, 1, k.shape[-1]),)
@@ -411,6 +413,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slots: torch.Tensor,
         attn_metadata: M,
     ):
+        if self.lookup_backend in ("turbo_lookup", "fused_lookup_update") and self._is_decode_only(attn_metadata):
+            get_sparse_kv_offload_manager().prepare_npu_tail_pages(self._offload_layer_name(), attn_metadata)
         if self.enable_sparse_sfa_c8:
             if not self._is_decode_only(attn_metadata):
                 raise NotImplementedError(
@@ -1006,6 +1010,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if num_tokens <= 0 or num_reqs <= 0:
             raise RuntimeError("NPU lookup offload requires positive decode rows")
         manager = get_sparse_kv_offload_manager()
+        if attn_metadata.num_prefills:
+            manager.prepare_npu_tail_pages(layer_name, attn_metadata)
         topk = self._normalize_fused_overlap_topk_indices(topk_indices_decode, num_tokens, ql_nope_decode.device)
         if topk.shape[1] != 1:
             raise ValueError("NPU lookup offload requires one TopK head")

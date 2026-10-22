@@ -115,7 +115,10 @@ DSA_PLAN_INLINE void DsaPreparePlanRequest(
     }
     const int32_t prefix = length - (end - begin);
     const int32_t page = tiling.blockSize;
-    const int32_t tail = (prefix / page - (prefix % page < 0 ? 1 : 0)) * page;
+    // Keep the preceding page local until its confirmed block writeback has
+    // completed. At a query boundary the two pages cover the whole query span.
+    const int32_t lastPage = length > 0 ? (length - 1) / page : 0;
+    const int32_t tail = (lastPage > 0 ? lastPage - 1 : 0) * page;
     const int32_t stride = tiling.tailBase + 3 * page;
     if (worker == 0U) {
         scratch[0] = pool;

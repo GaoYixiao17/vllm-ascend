@@ -26,6 +26,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.spec_decode.llm_base_proposer import (
     AscendSpecDecodeBaseProposer,
     _draft_embed_accepts_mm,
@@ -44,6 +45,32 @@ NON_FULL_CUDAGRAPH_MODES = [
     CUDAGraphMode.NONE,
     CUDAGraphMode.PIECEWISE,
 ]
+
+
+@pytest.mark.parametrize("backend", ["turbo_lookup", "fused_lookup_update"])
+@pytest.mark.parametrize("source_dtype", [torch.int32, torch.int64])
+def test_fused_draft_positions_preserve_source_dtype(backend, source_dtype):
+    proposer = AscendSpecDecodeBaseProposer.__new__(AscendSpecDecodeBaseProposer)
+    proposer.runner = SimpleNamespace(sparse_kv_offload_enabled=True)
+    proposer.uses_mrope = False
+    common = SimpleNamespace(
+        positions=torch.arange(8, dtype=torch.int64),
+        attn_state=AscendAttentionState.DecodeOnly,
+    )
+    source = torch.arange(2, dtype=source_dtype)
+    manager = MagicMock()
+    config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(lookup_backend=backend))
+    with (
+        patch("vllm_ascend.spec_decode.llm_base_proposer.get_ascend_config", return_value=config),
+        patch("vllm_ascend.spec_decode.llm_base_proposer.get_sparse_kv_offload_manager", return_value=manager),
+    ):
+        result = proposer._fuse_offload_positions(common, source, None, 4, 1, actual_tokens=2)
+
+    assert result.dtype == source_dtype
+    assert result.shape == common.positions.shape
+    manager.prepare_fused_positions.assert_called_once_with(
+        common, source, result, 4, 1, actual_tokens=2, copy_tokens=8
+    )
 
 
 def test_query_start_loc_arange_expands_to_required_capacity():

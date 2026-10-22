@@ -302,58 +302,23 @@ def test_prediction_uses_device_transactions_and_private_leader_plan(phase):
 
 
 @pytest.mark.parametrize("mtp", range(4))
+@pytest.mark.parametrize("name", ["turbo_lookup", "fused_lookup_update"])
+def test_cache_layout_keeps_two_tail_pages_outside_lookup(mtp, name):
+    config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=mtp))
+    width, slots, stride = _npu_cache_geometry(config, 128, name)
+    assert width == mtp + 1
+    assert slots == 8192 + (1 if name == "fused_lookup_update" else width) * 2048
+    assert stride == slots + 3 * 128
+
+
 @pytest.mark.parametrize("draft_index", [None, 0, 1, 2])
-def test_turbo_host_slots_follow_pools_and_padding(mtp, draft_index):
-    width = mtp + 1
-    backend = DsaPlanBackend.__new__(DsaPlanBackend)
-    backend.npu_width, backend.npu_slot_count = width, 8192 + width * 2048
-    backend.npu_cache_stride = ((backend.npu_slot_count + 2 * width + 127) // 128) * 128
-    backend.npu_pool_capacity, backend.max_num_topk_rows = 2, 2 * width
-    backend.npu_prolog_slot_buffers = {}
-    backend.topk_buffers_k = [torch.empty(1)]
-    backend.lookup_backend, backend.block_size = "turbo_lookup", 128
-    counts = [width, max(width - 1, 0), 0]
-    starts = torch.tensor([0, counts[0], sum(counts), sum(counts)], dtype=torch.int32)
-    common = SimpleNamespace(
-        num_reqs=3,
-        token_to_req=torch.repeat_interleave(torch.arange(3), torch.tensor(counts)),
-        req_ids_tensor=torch.tensor([2, 1, 0]),
-        query_start_loc=starts,
-        query_start_loc_cpu=starts,
-        offload_pool_ids_cpu=torch.tensor([2, 1]),
-    )
-    tokens = 2 * width
-    output = backend.prepare_turbo_host_slots(common, tokens, draft_index)
-    expected = []
-    for row in range(tokens):
-        if row < counts[0]:
-            expected.append(backend.npu_cache_stride + backend.npu_slot_count + row)
-        elif row < sum(counts):
-            expected.append(backend.npu_slot_count + row - counts[0])
-        else:
-            expected.append(row // width * backend.npu_cache_stride + backend.npu_slot_count + width + row % width)
-    assert output.tolist() == expected
-    address = output.data_ptr()
-    common.offload_pool_ids_cpu = torch.tensor([1, 2])
-    other = backend.prepare_turbo_host_slots(common, tokens, draft_index)
-    assert other.data_ptr() == address
-    assert other[0] == backend.npu_slot_count
-    if draft_index is not None:
-        separate = backend.prepare_turbo_host_slots(common, tokens, None)
-        assert separate.data_ptr() != address
-
-
-def test_turbo_host_slots_reject_device_only_pool_ids():
+def test_turbo_slots_use_actual_positions(draft_index):
     backend = make_backend("turbo_lookup")
-    common = SimpleNamespace(
-        token_to_req=torch.arange(2),
-        req_ids_tensor=torch.tensor([1, 2]),
-        num_reqs=2,
-        query_start_loc=torch.tensor([0, 1, 2]),
-        offload_pool_ids_cpu=None,
-    )
-    with pytest.raises(ValueError, match="CPU request pool IDs"):
-        backend.prepare_turbo_host_slots(common, 2, None)
+    common = SimpleNamespace(positions=torch.tensor([126, 127, 128, 129]))
+    backend.prepare_fused_positions = MagicMock(return_value=object())
+    output = backend.prepare_turbo_host_slots(common, 4, draft_index)
+    backend.prepare_fused_positions.assert_called_once_with(common, common.positions, common.positions, 4, draft_index)
+    assert output is backend.prepare_fused_positions.return_value
 
 
 @pytest.mark.parametrize("draft_index", [None, 0, 1, 2])
@@ -402,3 +367,34 @@ def test_host_pool_snapshot_survives_next_batch_upload():
     assert first.tolist() == [2, 1]
     assert second.tolist() == [1, 2]
     assert first.data_ptr() != pools.cpu.data_ptr()
+
+
+def test_tail_pool_reentry_preserves_active_request_and_resets_new_owner():
+    backend = make_backend("turbo_lookup")
+    owner = manager_module.SparseKVOffloadManager.__new__(manager_module.SparseKVOffloadManager)
+    owner.plan_backend = backend
+    owner.indexshare_prefetch = owner.hidden_state_prefetch = None
+    owner.num_layers, owner.npu_pool_capacity, owner.block_size = 4, 2, 128
+    owner.addr_k_bases = owner.addr_v_bases = owner.gvas_k_bases = owner.gvas_v_bases = [0] * 4
+    owner._initialize_tail_pages(torch.device("cpu"))
+    assert owner.assign_npu_request_pools(["a", "b"]) == [1, 2]
+    owner.tail_tags.fill_(5)
+    owner.tail_valid.fill_(1)
+    owner.tail_dirty.fill_(1)
+    owner.tail_origin.fill_(123)
+    owner.tail_confirmed.fill_(123)
+    writeback_done = MagicMock()
+    owner.tail_writeback_done = writeback_done
+    assert owner.assign_npu_request_pools(["b", "a"]) == [2, 1]
+    assert (owner.tail_tags == 5).all()
+    writeback_done.synchronize.assert_not_called()
+    assert owner.assign_npu_request_pools(["b", "c"]) == [2, 1]
+    assert (owner.tail_tags[:, :, 0] == -1).all()
+    assert (owner.tail_valid[:, :, 0] == 0).all()
+    assert (owner.tail_dirty[:, :, 0] == 0).all()
+    assert owner.tail_origin[0] == -1
+    assert owner.tail_confirmed[0] == 0
+    assert owner.tail_confirmed[1] == 123
+    assert (owner.tail_tags[:, :, 1] == 5).all()
+    assert owner.tail_origin[1] == 123
+    writeback_done.synchronize.assert_called_once()

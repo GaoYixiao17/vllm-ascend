@@ -985,6 +985,7 @@ class SparseKVOffloadManager:
 
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             self._initialize_npu_lookup_states(device)
+            self._initialize_tail_pages(device)
             if self.sparse_kv_offload_config.prefetch_indexshare_kv:
                 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
 
@@ -1226,6 +1227,76 @@ class SparseKVOffloadManager:
             device=device,
         )
 
+    def _initialize_tail_pages(self, device: torch.device) -> None:
+        shape = (2, self.num_layers, self.npu_pool_capacity, 2)
+        self.tail_tags = torch.full(shape, -1, dtype=torch.int32, device=device)
+        self.tail_dirty = torch.zeros(shape, dtype=torch.int32, device=device)
+        self.tail_valid = torch.zeros((*shape, self.block_size), dtype=torch.uint8, device=device)
+        self.tail_errors = torch.zeros((self.num_layers, self.npu_pool_capacity), dtype=torch.int32, device=device)
+        # Private device routes outlive borrowed input-preparation buffers.
+        self.tail_request_pools = torch.full((self.npu_pool_capacity,), -1, dtype=torch.int32, device=device)
+        self.tail_host_blocks = torch.full((self.npu_pool_capacity, 2), -1, dtype=torch.int32, device=device)
+        self.tail_confirmed = torch.zeros(self.npu_pool_capacity, dtype=torch.int32, device=device)
+        self.tail_origin = torch.full((self.npu_pool_capacity,), -1, dtype=torch.int32, device=device)
+        self.tail_addresses = torch.tensor(
+            [self.addr_k_bases, self.addr_v_bases, self.gvas_k_bases, self.gvas_v_bases],
+            dtype=torch.int64,
+            device=device,
+        )
+        self.tail_visibility = torch.zeros(1, device=device)
+        self.tail_writeback_done = None
+
+    def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
+        from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
+
+        layer = self._get_offload_layer_id(layer_name)
+        host_k, host_v = self.get_fused_overlap_cpu_kv_inputs(layer_name)
+        for plane, (cache, host) in enumerate(
+            ((self.topk_buffers_k[layer], host_k), (self.topk_buffers_v[layer], host_v))
+        ):
+            if cache.numel():
+                # Track both C16 planes independently: neither may reuse a
+                # dirty page before its complete payload has reached Host.
+                prepare_tail_pages(
+                    cache,
+                    host,
+                    metadata,
+                    self.tail_tags[plane, layer],
+                    self.tail_valid[plane, layer],
+                    self.tail_dirty[plane, layer],
+                    self.tail_errors[layer],
+                    self.tail_confirmed,
+                    self.tail_origin,
+                    self.tail_request_pools,
+                    self.tail_host_blocks,
+                    self.block_size,
+                    layer_name == self.offload_layer_names[0],
+                )
+
+    def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
+        from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
+
+        commit_completed_tail_blocks(
+            self.tail_addresses,
+            self.tail_tags,
+            self.tail_valid,
+            self.tail_dirty,
+            self.tail_request_pools,
+            self.tail_host_blocks,
+            self.tail_confirmed,
+            sampled_token_ids,
+            common.num_decodes,
+            self.topk_buffers_k[0],
+            self.topk_buffers_v[0].shape[-1],
+            self.block_size,
+            self.tp_rank == 0,
+        )
+        if self.tp_size > 1:
+            # HCCL orders TP0's mapped Host stores before any peer's Graph
+            # reads. This is one visibility join per step, independent of layers.
+            self.tp_group.all_reduce(self.tail_visibility)
+        self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
+
     def _validate_npu_maintain_capability(self, device: torch.device) -> None:
         # Older kernels silently ignore mode 3. Probe once at initialization,
         # where a host synchronization is safe, rather than corrupting replay.
@@ -1239,7 +1310,31 @@ class SparseKVOffloadManager:
         if self.hidden_state_prefetch is not None and self.hidden_state_prefetch.pending:
             self.hidden_state_prefetch.drain()
             self.plan_backend.npu_capture_needs_reset = True
-        return self.plan_backend.assign_npu_request_pools(request_ids)
+        previous = dict(self.plan_backend.npu_request_pools)
+        reset = self.plan_backend.npu_capture_needs_reset
+        if (reset or any(request not in previous for request in request_ids)) and self.tail_writeback_done is not None:
+            # A new owner may reuse Host pages as well as HBM tails. Wait only
+            # for the previous stores, recorded outside Graph after sampling.
+            self.tail_writeback_done.synchronize()
+        pools = self.plan_backend.assign_npu_request_pools(request_ids)
+        if hasattr(self, "tail_tags"):
+            if reset:
+                self.tail_tags.fill_(-1)
+                self.tail_dirty.zero_()
+                self.tail_valid.zero_()
+                self.tail_errors.zero_()
+                self.tail_origin.fill_(-1)
+                self.tail_confirmed.zero_()
+            for request, pool_id in zip(request_ids, pools):
+                pool = pool_id - 1
+                if reset or previous.get(request) != pool:
+                    self.tail_tags[:, :, pool].fill_(-1)
+                    self.tail_dirty[:, :, pool].zero_()
+                    self.tail_valid[:, :, pool].zero_()
+                    self.tail_errors[:, pool].zero_()
+                    self.tail_origin[pool] = -1
+                    self.tail_confirmed[pool] = 0
+        return pools
 
     def prepare_npu_fused_plan(
         self,
@@ -1301,8 +1396,8 @@ class SparseKVOffloadManager:
             self.npu_width,
             self.npu_slot_count,
             norm_rope=norm_rope,
-            sequence_lengths=metadata.seq_lens if self.lookup_backend == "fused_lookup_update" else None,
-            fused_layout=self.lookup_backend == "fused_lookup_update",
+            sequence_lengths=metadata.seq_lens,
+            fused_layout=True,
             page_size=self.block_size,
         )
 
