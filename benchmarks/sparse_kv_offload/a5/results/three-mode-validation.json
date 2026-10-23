@@ -1,0 +1,28 @@
+{
+  "status": "passed",
+  "all_timing_outputs_match": true,
+  "runs": [
+    {
+      "path": "/workspace/mxfp4-offload/compare-hbm-bs3-v2",
+      "validated_timing_requests": 72,
+      "profile_complete_steps": 14,
+      "tpot_ms": 10.745930680406024,
+      "aggregate_tps": 2233.4036681540892
+    },
+    {
+      "path": "/workspace/mxfp4-offload/compare-offload-bs3-v1",
+      "validated_timing_requests": 72,
+      "profile_complete_steps": 14,
+      "tpot_ms": 14.60168432248266,
+      "aggregate_tps": 1643.6460200016184
+    },
+    {
+      "path": "/workspace/lookup-maintain-a5/bs3-async-v4",
+      "validated_timing_requests": 72,
+      "profile_complete_steps": 14,
+      "tpot_ms": 13.722892367003256,
+      "aggregate_tps": 1748.908286663782
+    }
+  ],
+  "comparison": "512-token sequence multisets per DP rank and round"
+}

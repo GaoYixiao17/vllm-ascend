@@ -1,0 +1,11 @@
+--- a/memfabric_hybrid/__init__.py
++++ b/memfabric_hybrid/__init__.py
+@@ -15,0 +16 @@
++import glob
+@@ -22 +23,2 @@
+-    ctypes.CDLL(os.path.join(libs_path, lib), mode=ctypes.RTLD_GLOBAL)
++    bundled = glob.glob(os.path.join(current_dir, "..", "memfabric_hybrid.libs", lib[:-3] + "-*.so"))
++    ctypes.CDLL(bundled[0] if len(bundled) == 1 else os.path.join(libs_path, lib), mode=ctypes.RTLD_GLOBAL)
+@@ -45 +47 @@
+-from _pymf_transfer import TransferEngine, TransferOpcode, create_config_store
++from _pymf_transfer import TransferEngine, TransferOpcode, TransDataOpType, create_config_store

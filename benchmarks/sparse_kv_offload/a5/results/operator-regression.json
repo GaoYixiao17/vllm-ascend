@@ -1,0 +1,28 @@
+{
+  "date": "2026-10-23",
+  "hardware": "Ascend950DT_9582",
+  "fp8_host_attention": {
+    "resident": {
+      "passed": true,
+      "max_abs_diff": 0.0
+    },
+    "host_miss": {
+      "passed": true,
+      "max_abs_diff": 0.0
+    },
+    "host_install": {
+      "passed": true,
+      "max_abs_diff": 0.0
+    },
+    "current_commit": {
+      "passed": true,
+      "max_abs_diff": 0.0
+    }
+  },
+  "lookup_maintain": {
+    "eager": "passed",
+    "async_stream": "passed",
+    "npu_graph_replay": "passed"
+  },
+  "scope": "Re-executed versioned probes in va-main-a5 against the existing CANN9.1 operator package; no new full-model performance run"
+}

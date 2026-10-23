@@ -1,0 +1,13 @@
+{
+  "weight_nz_mode": 1,
+  "weight_model": "/mnt/sfs_turbo/models/GLM-5.2-w4a4c8-mxfp4",
+  "baseline_and_offload_original_files": {
+    "vllm_ascend/utils.py": "e4112a9d7e8086a4c946645d07a13ea29d8791758a76deb00047c29e7da289ce",
+    "vllm_ascend/device/hardware_profile.py": "c7c160f872248f44ba513d3da640fa50ca7a8d281c51f7d74c9c0296eb98e7f4",
+    "vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py": "6b840dacf2a0a48f261789f927d68ff38effcfe83066d162eb2990bb7995bc17",
+    "vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py": "99154bf7da831f8e3eb0256692cba777aa2d4a239fe105f8c307af7b6d84857a",
+    "vllm_ascend/attention/sfa_v1.py": "779e7909f8d8e6d0adf9d3bd3a6fc9940b7fe996a93772d4edc1eca3046bf051"
+  },
+  "weight_or_quantization_override": false,
+  "cache_port_only": true
+}

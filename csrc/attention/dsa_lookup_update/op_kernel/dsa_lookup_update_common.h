@@ -107,7 +107,8 @@ DSA_PLAN_INLINE void DsaPreparePlanRequest(
         end - begin > MAX_QUERY_ROWS ||
         (request_id > 0 && (length < end - begin || length > static_cast<int32_t>(tiling.indexCapacity)))) {
 #if (__CCE_AICORE__ == 310)
-        __builtin_trap();
+        // Match the CANN 9.1 SIMT trap; builtin trap lowers to unsupported abort.
+        *((volatile uint8_t __gm__*)-1) = 0;
 #else
         AscendC::Trap();
 #endif

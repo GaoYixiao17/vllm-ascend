@@ -1,0 +1,230 @@
+absl-py==2.5.0
+affinity-sched @ file:///root/selfgz3291332282/affinity_sched-26.1.0-py3-none-any.whl#sha256=2655f3f2191210efbc1cb064c88796837171b488039b61e01bc0af172e18791a
+agent-detector==2.0.0
+aiofiles==25.1.0
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anthropic==2.1.0
+anyio==4.15.1
+apache-tvm-ffi==0.1.15.post0
+arctic_inference==0.1.1
+asc_op_compile_base @ file:///root/selfgz524425006/lib/asc_op_compile_base-0.1.0-py3-none-any.whl#sha256=585d518614fadd46ec44bc1669bd5931b620126a52728a8b821cd88df351f096
+asc_opc_tool @ file:///root/selfgz524425006/lib/asc_opc_tool-0.1.0-py3-none-any.whl#sha256=b3791ea7b0f144fd010ee65b7db2cd5f51bf2d5aebb1560960dc2870187704b8
+astor==0.8.1
+attrs==24.2.0
+auto_tune @ file:///root/selfgz2054318429/share/info/tbe-tik/python/auto_tune-0.1.0-py3-none-any.whl#sha256=25a2aa42da74ea0bdca516daace9bcbe633dbbcbb49f96a0ae46d552c6e5c417
+av==19.0.2
+batch_invariant_ops @ file:///vllm-workspace/vllm-ascend/csrc/torch_ops_extension/batch_invariant_ops/dist/batch_invariant_ops-1.0.0-cp312-cp312-linux_aarch64.whl#sha256=ad538981d8dbefc2553c2e4894769bc62ae565fbe8f1e0acc7938203dc2ceb7a
+blake3==1.0.11
+blinker==1.9.0
+cachetools==7.2.4
+cann_ops_transformer @ file:///root/selfgz9139412114/ops_transformer/es_packages/whl/cann_ops_transformer-1.0.0-py3-none-any.whl#sha256=ba162b9e1b3a89963f563930a266902fae4f84159ad9a663b187950227bb4c9d
+cannsim @ file:///usr/local/Ascend/cann-9.1.0/tools/simulator/bin/cannsim-0.1.0-py3-none-any.whl#sha256=34661b2a729c1f301aef00e3765ee439fda13be2fe65cfd2e6ef662e97a10926
+cbor2==6.1.5
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.1
+click==8.5.0
+cloudpickle==3.1.2
+cmake==4.4.4
+compressed-tensors==0.17.0
+concurrent-log-handler==0.9.31
+cryptography==50.0.2
+Cython==3.3.0
+dataflow @ file:///root/selfgz131629863/aarch64-linux/lib64/dataflow-0.0.1-py3-none-any.whl#sha256=bb284bd429663951adbc97f3c0ea451e487529a6e4ef9e556422e0335bfe54ae
+decorator==5.1.1
+depyf==0.20.0
+detect-installer==0.2.1
+dill==0.4.1
+dnspython==2.9.0
+docstring_parser==0.18.0
+einops==0.8.2
+email-validator==2.3.0
+es_cv @ file:///root/selfgz8726518462/ops_cv/es_packages/whl/es_cv-1.0.0-py3-none-any.whl#sha256=001536b6866b783df76d7c19fe9e34005a56f8a49125731cd64d6a0ced5bf4d1
+es_hccl @ file:///usr/local/Ascend/cann/ops_hccl/es_packages/whl/es_hccl-1.0.0-py3-none-any.whl#sha256=e2390631aa5aee92b844a817bbefac7072de79ad52f564616d838a09291bb6af
+es_math @ file:///root/selfgz2607711681/ops_math/es_packages/whl/es_math-1.0.0-py3-none-any.whl#sha256=da053498d5f2441804aa045b9dca87860553908391cd64736835e368ec294b72
+es_nn @ file:///root/selfgz5213630666/ops_nn/es_packages/whl/es_nn-1.0.0-py3-none-any.whl#sha256=d21f3fbd4265ec30f6a2df51125bf4031d3acabf8ed16127f48ab1aaa5ffefe9
+es_transformer @ file:///root/selfgz9139412114/ops_transformer/es_packages/whl/es_transformer-1.0.0-py3-none-any.whl#sha256=4ac77a6dbbc4a987167e76af3ad32d9558b61262e86c9c0931a6e8c756cc0f33
+execnet==2.1.2
+fastapi==0.123.10
+fastapi-cli==0.0.32
+fastapi-cloud-cli==0.26.0
+fastar==0.12.0
+fastokens==0.2.0
+filelock==4.2.4
+Flask==3.1.3
+frozenlist==1.8.0
+fsspec==2026.9.0
+ge-py @ file:///root/selfgz131629863/aarch64-linux/lib64/ge_py-0.0.1-py3-none-any.whl#sha256=10c16acd73eebf9161ba6487f43de1a51462f49c0261e2cf39a63ae9037284b2
+googleapis-common-protos==1.75.5
+grpcio==1.84.0
+h11==0.16.0
+h2==4.4.1
+hccl @ file:///root/selfgz392599452/aarch64-linux/lib64/hccl-0.1.0-py3-none-any.whl#sha256=30d0eec4933c50d3bdddca6f3a0279fbf5757b25e97828f1c702d002f519152d
+hf-xet==1.7.0
+hpack==4.2.0
+httpcore==1.0.9
+httpcore2==2.16.0
+httptools==0.9.0
+httpx==0.28.1
+httpx2==2.16.0
+huggingface_hub==1.33.0
+Hypercorn==0.18.0
+hyperframe==6.1.0
+idna==3.19
+ijson==3.6.0
+iniconfig==2.3.1
+interegular==0.3.3
+itsdangerous==2.2.0
+Jinja2==3.1.6
+jiter==0.17.0
+jmespath==1.1.0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+lark==1.2.2
+llguidance==1.7.6
+llm_datadist @ file:///root/selfgz180135193/hixl/lib/llm_datadist-0.0.1-py3-none-any.whl#sha256=b4441575465eefa5f36ee256ba051aa0e7f7e4086cbdf53227e7b6020c245ec6
+llm_datadist_v1 @ file:///root/selfgz131629863/aarch64-linux/lib64/llm_datadist_v1-0.0.1-py3-none-any.whl#sha256=5ec9048e16dd244fe3b47ebbaa62183ea9e37c537dded1cb5cd8441702afc5b7
+llvmlite==0.50.0
+lm-format-enforcer==0.11.3
+loguru==0.7.3
+markdown-it-py==4.2.0
+MarkupSafe==3.0.4
+mcp==2.3.0
+mcp-types==2.3.0
+mdurl==0.1.2
+memcache_hybrid==1.2.0
+memfabric_hybrid==1.2.0
+mindstudio-kl @ file:///usr/local/Ascend/cann-9.1.0/mindstudio-operator-tools/mindstudio_kl-26.1.0-py3-none-any.whl#sha256=a068295c9db8f6aa32c9c6304cd31f82aae194dfcf01497b9f07e6621112ef9e
+mindstudio-kpp @ file:///usr/local/Ascend/cann-9.1.0/mindstudio-operator-tools/mindstudio_kpp-26.1.0-py3-none-manylinux_2_17_aarch64.whl#sha256=a2bfc864ee19f67d50e24fb9ade5bca91f1a99fa47de79d06670be59c587be1a
+mindstudio-opgen @ file:///usr/local/Ascend/cann-9.1.0/tools/mindstudio_opgen-26.0.0-py3-none-any.whl#sha256=2cf90eb09ab53c7368e579f8086b8ba9bf027c823d65f6863b73dca4b3f65062
+mindstudio-opst @ file:///usr/local/Ascend/cann-9.1.0/tools/mindstudio_opst-26.0.0-py3-none-any.whl#sha256=6bda89d784b741915c6a6ad7dde131ceba54a5a6ddfc01c027c7610e87176a45
+mistral_common==1.12.0
+model-hosting-container-standards==0.1.16
+modelscope==1.37.1
+mooncake-transfer-engine-npu==0.3.11.post1
+mpmath==1.3.0
+ms_service_profiler @ file:///root/selfgz33773546/ms_service_profiler-26.0.0-py3-none-linux_aarch64.whl#sha256=ff5eef520445fb768a4c0ab3ec9f2ebce8e85a4cefcf63890c4ef247083f0cab
+msgpack==1.2.3
+msgspec==0.22.0
+msobjdump @ file:///usr/local/Ascend/cann-9.1.0/tools/msobjdump-0.1.0-py3-none-any.whl#sha256=311983f1ddaac6dfa81538516bd3295e7e1bc10f02fa344efad6b554eb282513
+mspti @ file:///usr/local/Ascend/cann-9.1.0/tools/mspti/python/mspti-26.1.0-py3-none-any.whl#sha256=f0b4021eca1dd91c54b370d979fa57ee53355954aad5129d3f13dd00277876a5
+multidict==7.1.0
+networkx==3.7
+ninja==1.13.2
+numba==0.68.0
+numpy==1.26.4
+op_compile_tool @ file:///root/selfgz2054318429/share/info/tbe-tik/python/op_compile_tool-0.1.0-py3-none-any.whl#sha256=f2defcdc68d5525afc12c5109418a3dda5dae8788c2683b67605fd50464d9f5d
+opc_tool @ file:///root/selfgz2054318429/share/info/tbe-tik/python/opc_tool-0.1.0-py3-none-any.whl#sha256=309b48279bb5d18eaa252ea351c86a760f5b9d193637943ce4eeaa8906235a86
+openai==3.36.1
+openai-harmony==0.0.8
+opencv-python-headless==5.0.0.93
+opentelemetry-api==1.45.1
+opentelemetry-exporter-http-transport==0.66b1
+opentelemetry-exporter-otlp==1.45.1
+opentelemetry-exporter-otlp-common==0.66b1
+opentelemetry-exporter-otlp-proto-common==1.45.1
+opentelemetry-exporter-otlp-proto-grpc==1.45.1
+opentelemetry-exporter-otlp-proto-http==1.45.1
+opentelemetry-proto==1.45.1
+opentelemetry-sdk==1.45.1
+opentelemetry-semantic-conventions==0.66b1
+opentelemetry-semantic-conventions-ai==0.5.1
+optype_collector @ file:///usr/local/Ascend/cann-9.1.0/tools/optype_collector-0.1.0-py3-none-any.whl#sha256=73f6ead4dd52c59d29fdb7e9d895344a8dae97b4a63034ef6e29fbcb49d90d65
+outlines_core==0.2.14
+packaging==26.3
+pandas==3.0.6
+pandas-stubs==3.0.5.260914
+partial-json-parser==0.2.1.1.post7
+pathlib2==2.3.7.post1
+pillow==13.0.0
+pluggy==1.7.0
+portalocker==4.4.1
+priority==2.0.0
+prometheus-fastapi-instrumentator==8.1.0
+prometheus_client==0.26.0
+propcache==0.5.4
+protobuf==7.36.2
+psutil==6.0.0
+py-cpuinfo==9.0.0
+pybase64==1.5.1
+pybind11==3.1.0
+pycountry==26.2.16
+pycparser==3.0
+pydantic==2.14.1
+pydantic-extra-types==2.11.1
+pydantic-settings==2.16.1
+pydantic_core==2.50.1
+Pygments==2.21.0
+PyJWT==2.15.1
+pypto @ file:///usr/local/Ascend/cann/aarch64-linux/lib64/pypto-0.2.1-cp37-abi3-manylinux2014_aarch64.whl#sha256=4965fb137b4f76e5619284acdf56aa8be7baea87ebdb58e1a521f0ea21503ef4
+pytest==8.3.2
+pytest-xdist==3.6.1
+python-dateutil==3.0.0
+python-dotenv==1.2.4
+python-json-logger==4.2.0
+python-multipart==0.0.32
+PyYAML==6.0.3
+pyzmq==27.2.0
+Quart==0.22.0
+ray==2.48.0
+referencing==0.37.0
+regex==2026.9.29
+requests==2.34.2
+rich==15.0.0
+rich-toolkit==0.20.6
+rignore==0.8.1
+rpds-py==2026.9.1
+safetensors==0.8.0
+schedule_search @ file:///root/selfgz2054318429/share/info/tbe-tik/python/schedule_search-0.1.0-py3-none-any.whl#sha256=f2308a9d2a74728d607d4b70580084f89415878753769847a2b961c4c779792b
+scipy==1.13.1
+semantic-version==2.10.0
+sentencepiece==0.2.2
+sentry-sdk==2.73.0
+setproctitle==1.3.8
+setuptools==80.10.2
+setuptools-rust==1.13.0
+setuptools-scm==10.3.4
+shellingham==1.5.4
+show_kernel_debug_data @ file:///usr/local/Ascend/cann-9.1.0/tools/show_kernel_debug_data-0.1.0-py3-none-any.whl#sha256=89ebb146a313d10c99bac970df95e9a6ab1aaabde6c74b3ce61429bb8f17f05d
+six==1.17.0
+sniffio==1.3.1
+soundfile==0.14.0
+soxr==1.1.0
+sse-starlette==3.5.0
+starlette==0.50.0
+superkernel @ file:///root/selfgz1806010982/graph_autofusion/lib/superkernel-0.1.0-py3-none-any.whl#sha256=9dd7b87b06576a2ce16c70f4d0149e017ba8709498f6c0cc847844c03878dd6d
+supervisor==4.3.0
+sympy==1.14.0
+te @ file:///root/selfgz2054318429/share/info/tbe-tik/python/te-0.4.0-py3-none-any.whl#sha256=4402436328db2f418fcba4ec2a237afd8cb6334663796f1170062036832b1eb2  # codespell:ignore
+tiktoken==0.14.0
+tokenizers==0.22.2
+torch==2.10.0+cpu
+torch_npu==2.10.0.post4
+torchaudio==2.10.0+cpu
+torchvision==0.25.0+cpu
+tqdm==4.70.1
+transformers==5.14.1
+triton==3.5.0
+triton_ascend==3.2.2
+truststore==0.10.5
+typer==0.27.3
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+tzdata==2026.5
+urllib3==2.7.0
+uvicorn==0.54.0
+uvloop==0.23.0
+vcs-versioning==2.6.0
+-e git+https://github.com/vllm-project/vllm.git@98dff2a81d747d1dba01a47f939f48c3526d4206#egg=vllm
+vllm_ascend==0.1.dev5414+g0b2a0230d
+watchfiles==1.3.0
+websockets==17.3
+Werkzeug==3.1.9
+wheel==0.48.0
+wsproto==1.3.2
+xgrammar==0.2.8
+yarl==1.25.1

@@ -1,0 +1,221 @@
+{
+  "rounds": {
+    "bs3-r0": {
+      "validated_requests": 24,
+      "matching_baseline_ranks": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7"
+      ],
+      "signatures": {
+        "0": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "1": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "2": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "3": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "4": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "5": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "6": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "7": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        }
+      }
+    },
+    "bs3-r1": {
+      "validated_requests": 24,
+      "matching_baseline_ranks": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7"
+      ],
+      "signatures": {
+        "0": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "1": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "2": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "3": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "4": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "5": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "6": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "7": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        }
+      }
+    },
+    "bs3-r2": {
+      "validated_requests": 24,
+      "matching_baseline_ranks": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7"
+      ],
+      "signatures": {
+        "0": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "1": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "2": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "3": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "4": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "5": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "6": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "7": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        }
+      }
+    },
+    "bs3-r3": {
+      "validated_requests": 24,
+      "matching_baseline_ranks": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7"
+      ],
+      "signatures": {
+        "0": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "1": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "2": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "3": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "4": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "5": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "6": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "7": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        }
+      }
+    },
+    "bs3-profile": {
+      "validated_requests": 24,
+      "matching_baseline_ranks": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7"
+      ],
+      "signatures": {
+        "0": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "1": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "2": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "3": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "4": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "5": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "6": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        },
+        "7": {
+          "2712f3a848cc9ffe0167434f016fb125a09bd9e140596eed80c680a64c1be6f3": 3
+        }
+      }
+    }
+  },
+  "baseline": "/workspace/mxfp4-offload/compare-hbm-bs3-v2",
+  "comparison": "512 output token sequence multisets per DP rank",
+  "profile_complete_steps": 14,
+  "attention_counts": [
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81,
+    81
+  ],
+  "all_outputs_match_baseline": true,
+  "valid_512_token_requests": 120,
+  "whole_model_profile_passed": true
+}

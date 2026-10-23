@@ -1,0 +1,6 @@
+{
+  "static_graph_kernels": 2269,
+  "kernel_rows": 40143,
+  "sfa_offload_calls": 1293,
+  "minimum_main_attention_calls": 780
+}

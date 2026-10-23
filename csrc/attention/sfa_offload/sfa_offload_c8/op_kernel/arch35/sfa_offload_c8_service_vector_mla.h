@@ -296,7 +296,8 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS
     LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t keyOffset, int64_t topkBase,
     int64_t rank, int64_t row, const ConstInfo &constInfo)
 {
-    if constexpr (std::is_same<KV_T, int8_t>::value) {
+    if constexpr (std::is_same<KV_T, int8_t>::value ||
+                  std::is_same<KV_T, fp8_e4m3fn_t>::value) {
         if (keyOffset < 0 || rank >= constInfo.sparseBlockCount) {
             return;
         }
@@ -323,9 +324,11 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS
         }
         const int64_t source = static_cast<int64_t>(page) * blockSize + token % blockSize;
         DataCopyExtParams copyParams{1, combineBytes, 0, 0, 0};
-        DataCopyPadExtParams<KV_T> padParams{true, 0,
+        // Packed C8 contains FP8, BF16 and FP32 bytes; transfer without scalar FP8 conversion.
+        DataCopyPadExtParams<int8_t> padParams{true, 0,
             static_cast<uint8_t>(combineDimAlign - constInfo.dSizeVInput), 0};
-        DataCopyPad(kvInUb[startRow * combineDimAlign], hostKvGm[source * constInfo.dSizeVInput],
+        DataCopyPad(kvInUb.template ReinterpretCast<int8_t>()[startRow * combineDimAlign],
+            hostKvGm.template ReinterpretCast<int8_t>()[source * constInfo.dSizeVInput],
             copyParams, padParams);
         if (encoded < 0) {
             offloadInstallDest[offloadInstallCount] = keyOffset;
@@ -584,7 +587,8 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::CommitOffloadCurrentKv
     const RunInfo &runInfo, ConstInfo &constInfo)
 {
     constexpr int16_t CURRENT_KV_DESCRIPTOR_MARKER = 0x5A57;
-    if constexpr (std::is_same<KV_T, int8_t>::value) {
+    if constexpr (std::is_same<KV_T, int8_t>::value ||
+                  std::is_same<KV_T, fp8_e4m3fn_t>::value) {
         if (!offloadEnabled || GetSubBlockIdx() != 0 || runInfo.s2StartIdx != 0 || runInfo.goIdx != 0) return;
         const auto &params = tilingData->baseParams;
         const int64_t row = GetTopkBase(runInfo, constInfo) / constInfo.sparseBlockCount;
@@ -604,13 +608,14 @@ __aicore__ inline void SFAC8VectorService<TEMPLATE_ARGS>::CommitOffloadCurrentKv
             (static_cast<int64_t>(offloadMembershipGm.GetValue(control + 4)) * stride + slot) * constInfo.dSizeVInput :
             GetkeyOffset(slot, runInfo, constInfo);
         if (source < 0) { AscendC::Trap(); return; }
-        auto local = stage0InQue.AllocTensor<KV_T>();
+        auto local = stage0InQue.AllocTensor<int8_t>();
         DataCopyExtParams copy{1, PACKED_C8_ROW_BYTES, 0, 0, 0};
-        DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
-        DataCopyPad(local, keyGm[source], copy, pad);
+        DataCopyPadExtParams<int8_t> pad{false, 0, 0, 0};
+        DataCopyPad(local, keyGm.template ReinterpretCast<int8_t>()[source], copy, pad);
         SetFlag<HardEvent::MTE2_MTE3>(0);
         WaitFlag<HardEvent::MTE2_MTE3>(0);
-        DataCopyPad(hostKvGm[(page * blockSize + token % blockSize) * PACKED_C8_ROW_BYTES], local, copy);
+        DataCopyPad(hostKvGm.template ReinterpretCast<int8_t>()[
+            (page * blockSize + token % blockSize) * PACKED_C8_ROW_BYTES], local, copy);
         SetFlag<HardEvent::MTE3_MTE2>(0);
         WaitFlag<HardEvent::MTE3_MTE2>(0);
         stage0InQue.FreeTensor(local);
