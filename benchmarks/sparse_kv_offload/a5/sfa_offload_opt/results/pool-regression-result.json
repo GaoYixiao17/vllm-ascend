@@ -1,0 +1,145 @@
+{
+ "atol": 0.0005,
+ "corr": 0.9999,
+ "golden": true,
+ "ulp_k": 2.0,
+ "repeat": 2,
+ "results": [
+  {
+   "name": "mtp3_h090_nofill_B3_identity",
+   "ok": true,
+   "same_in": true,
+   "bad": [],
+   "dmax": 0.0,
+   "dmean": 0.0,
+   "corr": 1.0,
+   "exact": true,
+   "finite": true,
+   "out_ok": true,
+   "sm_ok": true,
+   "host_ok": true,
+   "wp_oracle": true,
+   "bytes_ok": true,
+   "guard_ok": true,
+   "dest_ok": true,
+   "dest_bad": [],
+   "rec": {
+    "case": "mtp3_h090_nofill_B3_identity",
+    "rows": 6,
+    "hit": 0.89990234375,
+    "inst": 0,
+    "hostW": 4,
+    "skip13": 1,
+    "skip15": 1,
+    "pages": 1,
+    "alias": 0,
+    "alias_rows": 0,
+    "tok_min": 130816,
+    "tok_max": 130826,
+    "pg_min": 1023,
+    "pg_max": 1023,
+    "slot_max": 4107,
+    "seg": 16384,
+    "input_ok": true
+   },
+   "bytes_dbg": "bytes: wp(4, 656)/f78eaf exp(4, 656)/f78eaf opt(4, 656)/f78eaf skip wp3c4cf2 exp3c4cf2",
+   "host_md5": "0c86d371",
+   "exp_md5": "0c86d371",
+   "verdict": "PASS(golden)",
+   "deterministic": true,
+   "gstats": {
+    "ulp_k": 2.0,
+    "opt_golden": {
+     "tag": "",
+     "maxdiff": 0.000244140625,
+     "mean": 2.1500161776562738e-05,
+     "p999": 0.0001220703125,
+     "max_ulp": 8.0,
+     "pitch": 3.0517578125e-05,
+     "amax": 0.055419921875,
+     "n_ne": 96555,
+     "n_gt1": 43090,
+     "n_gt2": 8198,
+     "n_gt8": 0,
+     "n": 196608,
+     "finite": true,
+     "argmax": [
+      0,
+      4,
+      436
+     ],
+     "got_at": -0.032470703125,
+     "ref_at": -0.0322265625,
+     "ulp_at": 3.0517578125e-05
+    },
+    "wp_golden": {
+     "tag": "",
+     "maxdiff": 0.000244140625,
+     "mean": 2.1500161776562738e-05,
+     "p999": 0.0001220703125,
+     "max_ulp": 8.0,
+     "pitch": 3.0517578125e-05,
+     "amax": 0.055419921875,
+     "n_ne": 96555,
+     "n_gt1": 43090,
+     "n_gt2": 8198,
+     "n_gt8": 0,
+     "n": 196608,
+     "finite": true,
+     "argmax": [
+      0,
+      4,
+      436
+     ],
+     "got_at": -0.032470703125,
+     "ref_at": -0.0322265625,
+     "ulp_at": 3.0517578125e-05
+    },
+    "opt_wp": {
+     "tag": "opt-wp",
+     "maxdiff": 0.0,
+     "mean": 0.0,
+     "p999": 0.0,
+     "max_ulp": 0.0,
+     "n_gt1": 0,
+     "n_gt2": 0,
+     "n_gt8": 0,
+     "n": 196608,
+     "finite": true,
+     "argmax": [
+      0,
+      0,
+      0
+     ],
+     "got_at": -0.006500244140625,
+     "ref_at": -0.006500244140625,
+     "ulp_at": 3.814697265625e-06
+    },
+    "self_diff": [
+     {
+      "tag": "opt#1-opt#2",
+      "maxdiff": 0.0,
+      "mean": 0.0,
+      "p999": 0.0,
+      "max_ulp": 0.0,
+      "n_gt1": 0,
+      "n_gt2": 0,
+      "n_gt8": 0,
+      "n": 196608,
+      "finite": true,
+      "argmax": [
+       0,
+       0,
+       0
+      ],
+      "got_at": -0.006500244140625,
+      "ref_at": -0.006500244140625,
+      "ulp_at": 3.814697265625e-06
+     }
+    ],
+    "deterministic": true,
+    "verdict": "PASS(golden)"
+   }
+  }
+ ]
+}

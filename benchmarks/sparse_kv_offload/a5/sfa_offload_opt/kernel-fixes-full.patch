@@ -1,0 +1,700 @@
+diff --git a/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h b/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h
+index 27b4572..ed446fe 100644
+--- a/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h
++++ b/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h
+@@ -37,6 +37,8 @@ static const std::string ATTEN_OUT_NAME = "attention_out";
+ static const std::string SOFTMAX_MAX_NAME = "softmax_max";
+ static const std::string SOFTMAX_SUM_NAME = "softmax_sum";
+ 
++static constexpr uint32_t OFFLOAD_QUERY_INPUT_INDEX = 9U;
++
+ const std::map<std::string, std::vector<ge::DataType>> DTYPE_SUPPORT_MAP = {
+     {QUERY_NAME,                  {ge::DT_FLOAT16, ge::DT_BF16}},
+ #if ASU_KVQ_ENABLE
+@@ -396,8 +398,10 @@ void MPSMlaTiling::FillTilingSplitKVMla()
+         tilingData_.splitKVParams.set_s2(0);
+     }
+ 
+-    const uint32_t s2Split = CalcS2SplitNum(aicNum_, sfaInfo_->bSize,
+-                                            static_cast<uint32_t>(sfaInfo_->gSize));
++    // Native C8 TND uses one S2 reduction per query. The experimental
++    // split-S2 merge changes BF16 rounding and adds a device-wide barrier
++    // that is unsafe under multi-stream graph replay. Keep TND unsplit.
++    const uint32_t s2Split = 1U;
+     tilingData_.splitKVParams.set_s2(s2Split);
+     OP_LOGI(sfaInfo_->opName, "SFA s2SplitNum=%u (bSize(B')=%u gSize=%u aicNum=%u).",
+             s2Split, sfaInfo_->bSize, static_cast<uint32_t>(sfaInfo_->gSize), aicNum_);
+@@ -1096,7 +1100,7 @@ ge::graphStatus MPSTilingCheck::CheckTopkShape()
+         OP_LOGE(opName_, "slot_out should be 2-D {B, TOPK}, but got dimNum: %zu.", dimNum),
+         return ge::GRAPH_FAILED);
+     OP_CHECK_IF(static_cast<uint32_t>(topkShapeCmp_.GetDim(1)) !=
+-                    sparseBlockCount_ * asu_kv_core::MTP_FACTOR,
++                    sparseBlockCount_,
+         OP_LOGE(opName_, "slot_out last dim(%ld) should equal sparseBlockCount(%u) * mtp_factor(%u).",
+                 topkShapeCmp_.GetDim(1), sparseBlockCount_, asu_kv_core::MTP_FACTOR),
+         return ge::GRAPH_FAILED);
+@@ -1757,8 +1761,8 @@ void MPSInfoParser::GetInputParaInfo()
+     opParamInfo_.value.desc = context_->GetInputDesc(VALUE_INPUT_INDEX);
+     opParamInfo_.value.shape = context_->GetInputShape(VALUE_INPUT_INDEX);
+     if (fusedMode_) {
+-        opParamInfo_.slotOut.desc = context_->GetInputDesc(FUSED_QUERY_INDEX_INPUT_INDEX);
+-        opParamInfo_.slotOut.shape = context_->GetInputShape(FUSED_QUERY_INDEX_INPUT_INDEX);
++        opParamInfo_.slotOut.desc = context_->GetInputDesc(OFFLOAD_QUERY_INPUT_INDEX);
++        opParamInfo_.slotOut.shape = context_->GetInputShape(OFFLOAD_QUERY_INPUT_INDEX);
+     } else {
+         opParamInfo_.slotOut.desc = context_->GetInputDesc(SLOT_OUT_INPUT_INDEX);
+         opParamInfo_.slotOut.shape = context_->GetInputShape(SLOT_OUT_INPUT_INDEX);
+@@ -1941,7 +1945,7 @@ ge::graphStatus MPSInfoParser::GetSparseBlockCount()
+         return ge::GRAPH_FAILED;
+     }
+     const uint32_t lastDim = static_cast<uint32_t>(slotOutShape_.GetDim(slotDimNum - 1U));
+-    sparseBlockCount_ = fusedMode_ ? (lastDim / asu_kv_core::MTP_FACTOR) : lastDim;
++    sparseBlockCount_ = lastDim;
+ 
+     return ge::GRAPH_SUCCESS;
+ }
+diff --git a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_def.cpp b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_def.cpp
+index 43b0776..65335ac 100644
+--- a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_def.cpp
++++ b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_def.cpp
+@@ -12,106 +12,106 @@ public:
+     {
+         this->Input("query")
+             .ParamType(REQUIRED)
+-            .DataType({ge::DT_FLOAT16})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("key")
+             .ParamType(REQUIRED)
+ #if ASU_KVQ_ENABLE
+-            .DataType({ge::DT_FLOAT8_E4M3FN})
++            .DataType({ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN})
+ #else
+-            .DataType({ge::DT_FLOAT16})
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+ #endif
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("value")
+             .ParamType(REQUIRED)
+ #if ASU_KVQ_ENABLE
+-            .DataType({ge::DT_FLOAT8_E4M3FN})
++            .DataType({ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN})
+ #else
+-            .DataType({ge::DT_FLOAT16})
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+ #endif
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("sparse_indices")
+             .ParamType(REQUIRED)
+-            .DataType({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("key_dequant_scale")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_FLOAT})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("value_dequant_scale")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_FLOAT})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("block_table")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("actual_seq_lengths_query")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("actual_seq_lengths_kv")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("offload_query")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("offload_membership")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT16})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT16, ge::DT_INT16})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("host_block_table")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+         this->Input("stable_prefix_lens")
+             .ParamType(OPTIONAL)
+-            .DataTypeList({ge::DT_INT32})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND})
++            .DataType({ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+             .AutoContiguous();
+ 
+         this->Output("attention_out")
+             .ParamType(REQUIRED)
+-            .DataType({ge::DT_FLOAT16})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND});
++            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+         this->Output("softmax_max")
+             .ParamType(REQUIRED)
+-            .DataType({ge::DT_FLOAT})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND});
++            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+         this->Output("softmax_sum")
+             .ParamType(REQUIRED)
+-            .DataType({ge::DT_FLOAT})
+-            .FormatList({ge::FORMAT_ND})
+-            .UnknownShapeFormat({ge::FORMAT_ND});
++            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+ 
+         this->Attr("scale_value").AttrType(REQUIRED).Float(1.0);
+         this->Attr("key_quant_mode").AttrType(OPTIONAL).Int(1);
+diff --git a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.cpp b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.cpp
+index e406a99..3d15190 100644
+--- a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.cpp
++++ b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.cpp
+@@ -191,9 +191,10 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
+                return ge::GRAPH_FAILED);
+ 
+ #if ASU_KVQ_ENABLE
+-    OPS_ERR_IF(RecordElemCount(destination_kv_storage) != ASU_KVQ_DST_ROW_BYTES,
++    OPS_ERR_IF((RecordElemCount(destination_kv_storage) != ASU_KVQ_DST_ROW_BYTES &&
++                RecordElemCount(destination_kv_storage) != ASU_SRC_ROW_BYTES),
+                OPS_LOG_E(context->GetNodeName(),
+-                         "Internal destination combine record must be 672B."),
++                         "Destination combine record must be 656B or 672B."),
+                return ge::GRAPH_FAILED);
+ #endif
+ 
+@@ -242,7 +243,7 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
+     const uint64_t kv_record_bytes =
+         RecordElemCount(destination_kv_storage) *
+         GetDataTypeSize(kv_dtype);
+-    OPS_ERR_IF(kv_record_bytes % 32U != 0U,
++    OPS_ERR_IF(kv_record_bytes % 32U != 0U && kv_record_bytes != ASU_SRC_ROW_BYTES,
+                OPS_LOG_E(context->GetNodeName(),
+                          "KV record must be 32-byte aligned."),
+                return ge::GRAPH_FAILED);
+@@ -275,6 +276,8 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
+                return ge::GRAPH_FAILED);
+ 
+     SfaOffloadOptTilingData tiling;
++    tiling.set_offDestinationRowBytes(static_cast<uint32_t>(kv_record_bytes));
++    tiling.set_offDestinationRows(static_cast<uint64_t>(destination_kv_storage.GetDim(0)) * block_size);
+ 
+     context->SetBlockDim(totalClusterNum);
+ 
+diff --git a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.h b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.h
+index f2c62c2..1634d8e 100644
+--- a/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.h
++++ b/csrc/attention/sfa_offload_opt/op_host/sfa_offload_opt_tiling.h
+@@ -85,7 +85,7 @@ BEGIN_TILING_DATA_DEF(SfaOffloadOptTilingData)
+     TILING_DATA_FIELD_DEF(uint32_t, offMembershipControlOffset);
+     TILING_DATA_FIELD_DEF(uint32_t, offMembershipRowStride);
+         TILING_DATA_FIELD_DEF(uint32_t, offKvCacheBlockSize);
+-    TILING_DATA_FIELD_DEF(uint32_t, offDstPad0);
++    TILING_DATA_FIELD_DEF(uint32_t, offDestinationRowBytes);
+ 
+     TILING_DATA_FIELD_DEF(uint32_t, b1BatchSize);
+     TILING_DATA_FIELD_DEF(uint32_t, b1SeqSize);
+@@ -121,7 +121,7 @@ TILING_DATA_FIELD_DEF(uint32_t, b1IsActualLenDimsNull);
+ 
+     TILING_DATA_FIELD_DEF(uint64_t, offHostKvAddress);
+     TILING_DATA_FIELD_DEF(uint64_t, offHostBlockCount);
+-    TILING_DATA_FIELD_DEF(uint64_t, offDstPad1);
++    TILING_DATA_FIELD_DEF(uint64_t, offDestinationRows);
+     END_TILING_DATA_DEF;
+ 
+ REGISTER_TILING_DATA_CLASS(SfaOffloadOpt, SfaOffloadOptTilingData)
+diff --git a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h
+index f1faa85..06e7127 100644
+--- a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h
++++ b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h
+@@ -47,9 +47,9 @@ public:
+     {
+         vecBlock.AsuSetSource(srcKey, srcRope, srcBt, tokPos, srcTblW);
+     }
+-    __aicore__ inline void AsuSetOffloadRoute(int64_t memberStride, int64_t ctrlOff, int64_t segLen)
++    __aicore__ inline void AsuSetOffloadRoute(int64_t memberStride, int64_t ctrlOff, int64_t segLen, int64_t destinationRowBytes, int64_t destinationRows)
+     {
+-        vecBlock.AsuSetOffloadRoute(memberStride, ctrlOff, segLen);
++        vecBlock.AsuSetOffloadRoute(memberStride, ctrlOff, segLen, destinationRowBytes, destinationRows);
+     }
+     __aicore__ inline void AsuSetHostKv(int64_t hostKvAddr, int64_t hostBlocks, int64_t tblCols,
+                                         int64_t blockSz, int64_t rows, bool primary)
+@@ -105,16 +105,9 @@ private:
+ 
+             return 1U;
+         }
+-        const uint32_t gNum = (ci.gSize > 64) ? 2U : 1U;
+-        const uint32_t tasks = (ci.bSize == 0U) ? 1U : static_cast<uint32_t>(ci.bSize);
+-        uint32_t n = static_cast<uint32_t>(GetBlockNum()) / (tasks * gNum);
+-        if (n == 0U) {
+-            n = 1U;
+-        }
+-        if (n > S2_SPLIT_MAX) {
+-            n = S2_SPLIT_MAX;
+-        }
+-        return n;
++        // Honor the host policy; never derive a second policy from launch size.
++        const uint32_t n = static_cast<uint32_t>(tilingData->splitKVParams.s2);
++        return n == 0U ? 1U : n;
+     }
+     int64_t segIdx_ = 0;
+     int64_t gIdx_ = 0;
+@@ -167,6 +160,7 @@ template <typename CubeBlockType, typename VecBlockType>
+ {
+     fa_base_matmul::idCounterNum = 0;
+     constInfo.subBlockIdx = GetSubBlockIdx();
++    this->tilingData = tiling; // Used by the host-selected S2 policy on both core types.
+     if ASCEND_IS_AIC {
+         this->aicIdx = GetBlockIdx();
+         constInfo.aivIdx = 0;
+diff --git a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h
+index 60707e3..4001ee2 100644
+--- a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h
++++ b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h
+@@ -192,7 +192,7 @@ private:
+ public:
+     __aicore__ inline void AsuSetSource(__gm__ uint8_t *srcKey, __gm__ uint8_t *srcRope,
+         __gm__ uint8_t *srcBt, __gm__ uint8_t *tokPos, int64_t srcTblW);
+-    __aicore__ inline void AsuSetOffloadRoute(int64_t memberStride, int64_t ctrlOff, int64_t segLen);
++    __aicore__ inline void AsuSetOffloadRoute(int64_t memberStride, int64_t ctrlOff, int64_t segLen, int64_t destinationRowBytes, int64_t destinationRows);
+     __aicore__ inline void AsuSetHostKv(int64_t hostKvAddr, int64_t hostBlocks, int64_t tblCols,
+                                         int64_t blockSz, int64_t rows, bool primary);
+     __aicore__ inline void AsuPreloadSlotMissRow(uint32_t bIdx, int64_t rowAnchor);
+@@ -203,6 +203,7 @@ public:
+                                             int32_t &slot0, int32_t &slot1);
+ private:
+     __aicore__ inline void AsuEncodeRouteRow(uint32_t bIdx);
++    __aicore__ inline void AsuSelectPool(uint32_t bIdx);
+     __aicore__ inline void AsuCommitCurrentKv(uint32_t row);
+     __aicore__ inline int32_t AsuSrcOffsetFromRow(int32_t rowIdx, const RunInfo &runInfo);
+     __aicore__ inline void GetRealCmpS2Idx(int32_t &token0Idx, int32_t &token1Idx,
+@@ -250,6 +251,8 @@ private:
+     GlobalTensor<int16_t> asuSlotOutGm_;
+     GlobalTensor<int8_t>  asuHostKvGm_;
+     int64_t asuHitSegBase_ = 0;
++    int64_t asuDestinationRowBytes_ = kVkRowBytes;
++    int64_t asuDestinationRows_ = 0;
+     __aicore__ inline uint32_t ParticipatingAivNum() const
+     {
+         const uint32_t clusters = static_cast<uint32_t>(this->tilingData->singleCoreParams.usedCoreNum);
+@@ -261,16 +264,8 @@ private:
+         if constexpr (IS_SPLIT_G) {
+             return 1U;
+         }
+-        const uint32_t gNum = (ci.gSize > 64) ? 2U : 1U;
+-        const uint32_t tasks = (ci.bSize == 0U) ? 1U : static_cast<uint32_t>(ci.bSize);
+-        uint32_t n = static_cast<uint32_t>(GetBlockNum()) / (tasks * gNum);
+-        if (n == 0U) {
+-            n = 1U;
+-        }
+-        if (n > SFA_S2_SPLIT) {
+-            n = SFA_S2_SPLIT;
+-        }
+-        return n;
++        const uint32_t n = static_cast<uint32_t>(this->tilingData->splitKVParams.s2);
++        return n == 0U ? 1U : n;
+     }
+ 
+     int64_t asuHitSegLen_  = 0;
+@@ -490,8 +485,10 @@ SFAVectorService<TEMPLATE_ARGS>::AsuSetSource(__gm__ uint8_t *srcKey, __gm__ uin
+ 
+ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+ SFAVectorService<TEMPLATE_ARGS>::AsuSetOffloadRoute(int64_t memberStride, int64_t ctrlOff,
+-                                                   int64_t segLen)
++                                                   int64_t segLen, int64_t destinationRowBytes, int64_t destinationRows)
+ {
++    asuDestinationRowBytes_ = destinationRowBytes;
++    asuDestinationRows_ = destinationRows;
+     asuMemberStride_ = memberStride;
+     asuCtrlOff_      = ctrlOff;
+     asuSegLen_       = segLen;
+@@ -568,7 +565,7 @@ SFAVectorService<TEMPLATE_ARGS>::AsuCommitCurrentKv(uint32_t row)
+     pp.leftPadding  = 0;
+     pp.rightPadding = 0;
+     pp.paddingValue = 0;
+-    DataCopyPad(asuCommitUb_, keyGm.template ReinterpretCast<int8_t>()[srcRow * kVkRowElm], cp, pp);
++    DataCopyPad(asuCommitUb_, keyGm.template ReinterpretCast<int8_t>()[srcRow * asuDestinationRowBytes_], cp, pp);
+     SetFlag<AscendC::HardEvent::MTE2_MTE3>(asuCommitM2M3_);
+     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(asuCommitM2M3_);
+     DataCopyPad(asuHostKvGm_[hostRow * ASU_HOST_ROW_BYTES], asuCommitUb_, cp);
+@@ -576,6 +573,25 @@ SFAVectorService<TEMPLATE_ARGS>::AsuCommitCurrentKv(uint32_t row)
+     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(asuCommitM3M2_);
+ }
+ 
++TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
++SFAVectorService<TEMPLATE_ARGS>::AsuSelectPool(uint32_t bIdx)
++{
++    asuHitSegLen_ = static_cast<int64_t>(maxBlockNumPerBatch) * static_cast<int64_t>(blockSize);
++    int64_t pool = static_cast<int64_t>(bIdx) / static_cast<int64_t>(asu_kv_core::MTP_FACTOR);
++    if (asuRouteOn_) {
++        const int64_t ctrl = static_cast<int64_t>(bIdx) * asuMemberStride_ + asuCtrlOff_;
++        pool = static_cast<int64_t>(asuSlotOutGm_.GetValue(ctrl + 4));
++        asuHitSegLen_ = static_cast<int64_t>(asuSlotOutGm_.GetValue(ctrl + 6));
++        if (pool < 0 || asuHitSegLen_ <= 0 || asuHitSegLen_ > 32766 ||
++            (pool + 1) * asuHitSegLen_ > asuDestinationRows_) {
++            AscendC::Trap();
++            return;
++        }
++        asuSegLen_ = asuHitSegLen_;
++    }
++    asuHitSegBase_ = pool * asuHitSegLen_;
++}
++
+ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+ SFAVectorService<TEMPLATE_ARGS>::AsuEncodeRouteRow(uint32_t bIdx)
+ {
+@@ -625,7 +641,8 @@ SFAVectorService<TEMPLATE_ARGS>::AsuPreloadSlotMissRow(uint32_t bIdx, int64_t ro
+ 
+         DataCopy(asuSrcTokRowUb_, asuTokPosGm_[static_cast<uint64_t>(bIdx) * 2048U], 2048U);
+         if (asuSrcTblW_ <= static_cast<int64_t>(ASU_SRC_BLK_ROW_MAX_ELEMS)) {
+-            const uint32_t pool = bIdx / static_cast<uint32_t>(asu_kv_core::MTP_FACTOR);
++            const uint32_t pool = asuRouteOn_ ? bIdx :
++                bIdx / static_cast<uint32_t>(asu_kv_core::MTP_FACTOR);
+             DataCopyExtParams blkRowParams;
+             blkRowParams.blockCount = 1;
+             blkRowParams.srcStride  = 0;
+@@ -642,6 +659,7 @@ SFAVectorService<TEMPLATE_ARGS>::AsuPreloadSlotMissRow(uint32_t bIdx, int64_t ro
+     SetFlag<AscendC::HardEvent::MTE2_S>(asuMte2ToS_);
+     WaitFlag<AscendC::HardEvent::MTE2_S>(asuMte2ToS_);
+     if (asuRouteOn_) {
++        AsuSelectPool(bIdx);
+         AsuEncodeRouteRow(bIdx);
+     }
+ }
+@@ -670,8 +688,9 @@ SFAVectorService<TEMPLATE_ARGS>::AsuSrcOffsetFromRow(int32_t rowIdx, const RunIn
+     }
+     const int32_t off = tok - blk * bs;
+     int32_t physBlock;
+-    const uint32_t pool = static_cast<uint32_t>(runInfo.boIdx) /
+-                          static_cast<uint32_t>(asu_kv_core::MTP_FACTOR);
++    const uint32_t pool = asuRouteOn_ ? static_cast<uint32_t>(runInfo.boIdx) :
++        static_cast<uint32_t>(runInfo.boIdx) /
++            static_cast<uint32_t>(asu_kv_core::MTP_FACTOR);
+     if (asuBlkRowPreloaded_ && asuAuxOn_ &&
+         static_cast<uint32_t>(runInfo.boIdx) == asuAuxBIdx_) {
+         physBlock = asuSrcBlkRowUb_.GetValue(static_cast<uint32_t>(blk));
+@@ -801,7 +820,13 @@ SFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KVInT> kvInUb, int64
+         DataCopyPad(kvInUb[startRow * kVkRowElm], asuSrcKeyGm_[srcOff * kVkSrcRowElm],
+                     asuKvSrcCopyParams_, asuKvSrcPadParams_);
+     } else {
+-        DataCopy(kvInUb[startRow * kVkRowElm], keyGm[keyOffset * kVkRowElm], asuKvCopyParams_);
++        if (asuDestinationRowBytes_ == kVkRowBytes) {
++            DataCopy(kvInUb[startRow * kVkRowElm], keyGm[keyOffset * kVkRowElm], asuKvCopyParams_);
++        } else {
++            DataCopyPad(kvInUb[startRow * kVkRowElm],
++                        keyGm[keyOffset * asuDestinationRowBytes_],
++                        asuKvSrcCopyParams_, asuKvSrcPadParams_);
++        }
+     }
+     return;
+ #endif
+@@ -875,15 +900,15 @@ SFAVectorService<TEMPLATE_ARGS>::AsuWriteBackMiss(const LocalTensor<KVInT> &kvUb
+     p.blockLen   = static_cast<uint16_t>(kVkRowBytes);
+     p.srcStride  = 0U;
+     p.dstStride  = 0U;
+-    DataCopy(keyGm[(asuHitSegBase_ + static_cast<int64_t>(slot)) * kVkRowElm],
++    DataCopy(keyGm[(asuHitSegBase_ + static_cast<int64_t>(slot)) * asuDestinationRowBytes_],
+              kvUb[startRow * kVkRowElm], p);
+ #else
+     DataCopyExtParams p;
+     p.blockCount = 1U;
+-    p.blockLen   = static_cast<uint32_t>(kVkRowBytes);
++    p.blockLen   = static_cast<uint32_t>(asuDestinationRowBytes_);
+     p.srcStride  = 0;
+     p.dstStride  = 0;
+-    DataCopyPad(keyGm[(asuHitSegBase_ + static_cast<int64_t>(slot)) * kVkRowElm],
++    DataCopyPad(keyGm[(asuHitSegBase_ + static_cast<int64_t>(slot)) * asuDestinationRowBytes_],
+                 kvUb[startRow * kVkRowElm], p);
+ #endif
+ #else
+@@ -1130,7 +1155,8 @@ static constexpr MicroAPI::CastTrait kvqTrWiden = {MicroAPI::RegLayout::ZERO, Mi
+ static constexpr MicroAPI::CastTrait kvqTrNarrow = {MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::NO_SAT,
+                                                     MicroAPI::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+ 
+-__simd_vf__ inline void KvQuantDequantNzVf(__ubuf__ half *nzUb, __ubuf__ uint8_t *srcUb, uint32_t rows)
++template <typename ComputeT>
++__simd_vf__ inline void KvQuantDequantNzVf(__ubuf__ ComputeT *nzUb, __ubuf__ uint8_t *srcUb, uint32_t rows)
+ {
+     using namespace MicroAPI;
+     constexpr uint32_t kInRow    = KVQ_IN_ROW_BYTES;
+@@ -1138,7 +1164,7 @@ __simd_vf__ inline void KvQuantDequantNzVf(__ubuf__ half *nzUb, __ubuf__ uint8_t
+     constexpr uint32_t kScaleOff = KVQ_SCALE_OFF;
+     constexpr uint32_t kChunkElm = 16U * 16U;
+     MaskReg mF32 = CreateMask<float, MaskPattern::ALL>();
+-    MaskReg mH   = CreateMask<half, MaskPattern::ALL>();
++    MaskReg mH   = CreateMask<ComputeT, MaskPattern::ALL>();
+     MaskReg mH64;
+     {
+         uint32_t cntH64 = 64U;
+@@ -1152,10 +1178,10 @@ __simd_vf__ inline void KvQuantDequantNzVf(__ubuf__ half *nzUb, __ubuf__ uint8_t
+             RegTensor<float> f0;
+             RegTensor<float> f1;
+             RegTensor<float> vs;
+-            RegTensor<half> h0;
+-            RegTensor<half> h1;
+-            RegTensor<half> pk0;
+-            RegTensor<half> pk1;
++            RegTensor<ComputeT> h0;
++            RegTensor<ComputeT> h1;
++            RegTensor<ComputeT> pk0;
++            RegTensor<ComputeT> pk1;
+             __ubuf__ int8_t *p0 = (__ubuf__ int8_t *)(row + j * kGroup);
+             __ubuf__ int8_t *p1 = p0 + 64;
+             LoadAlign<int8_t, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_UNPACK4_B8>(
+@@ -1167,21 +1193,22 @@ __simd_vf__ inline void KvQuantDequantNzVf(__ubuf__ half *nzUb, __ubuf__ uint8_t
+             Cast<float, fp8_e4m3fn_t, kvqTrWiden>(f1, v1, mF32);
+             Mul<float, MaskMergeMode::ZEROING>(f0, f0, vs, mF32);
+             Mul<float, MaskMergeMode::ZEROING>(f1, f1, vs, mF32);
+-            Cast<half, float, kvqTrNarrow>(h0, f0, mF32);
+-            Cast<half, float, kvqTrNarrow>(h1, f1, mF32);
++            Cast<ComputeT, float, kvqTrNarrow>(h0, f0, mF32);
++            Cast<ComputeT, float, kvqTrNarrow>(h1, f1, mF32);
+             DeInterleave(pk0, pk1, h0, h1);
+-            StoreAlign<half, DataCopyMode::DATA_BLOCK_COPY>(
++            StoreAlign<ComputeT, DataCopyMode::DATA_BLOCK_COPY>(
+                 nzUb + (j * 8U) * kChunkElm + n * 16U, pk0, 16U, mH);
+         }
+-        RegTensor<half> vr;
+-        LoadAlign<half, DataCopyMode::DATA_BLOCK_COPY>(vr, (__ubuf__ half *)(row + KVQ_NOPE_BYTES), 1U, mH64);
+-        StoreAlign<half, DataCopyMode::DATA_BLOCK_COPY>(
++        RegTensor<ComputeT> vr;
++        LoadAlign<ComputeT, DataCopyMode::DATA_BLOCK_COPY>(vr, (__ubuf__ ComputeT *)(row + KVQ_NOPE_BYTES), 1U, mH64);
++        StoreAlign<ComputeT, DataCopyMode::DATA_BLOCK_COPY>(
+             nzUb + (KVQ_NOPE_BYTES / 16U) * kChunkElm + n * 16U, vr, 16U, mH64);
+     }
+ }
+ static_assert(KVQ_IN_ROW_BYTES * KVNZ_VF_RING_ROWS == 10U * 1024U + 512U, "16 行 combine = 10,752B");
+ 
+-__simd_vf__ inline void KvQuantDequantNdVf(__ubuf__ half *dstUb, __ubuf__ uint8_t *srcUb, uint32_t rows)
++template <typename ComputeT>
++__simd_vf__ inline void KvQuantDequantNdVf(__ubuf__ ComputeT *dstUb, __ubuf__ uint8_t *srcUb, uint32_t rows)
+ {
+     using namespace MicroAPI;
+     constexpr uint32_t kInRow    = KVQ_IN_ROW_BYTES;
+@@ -1189,7 +1216,7 @@ __simd_vf__ inline void KvQuantDequantNdVf(__ubuf__ half *dstUb, __ubuf__ uint8_
+     constexpr uint32_t kScaleOff = KVQ_SCALE_OFF;
+     constexpr uint32_t kOutRow   = KVQ_REC_ELM;
+     MaskReg mF32 = CreateMask<float, MaskPattern::ALL>();
+-    MaskReg mH   = CreateMask<half, MaskPattern::ALL>();
++    MaskReg mH   = CreateMask<ComputeT, MaskPattern::ALL>();
+     MaskReg mH64;
+     {
+         uint32_t cntH64 = 64U;
+@@ -1203,10 +1230,10 @@ __simd_vf__ inline void KvQuantDequantNdVf(__ubuf__ half *dstUb, __ubuf__ uint8_
+             RegTensor<float> f0;
+             RegTensor<float> f1;
+             RegTensor<float> vs;
+-            RegTensor<half> h0;
+-            RegTensor<half> h1;
+-            RegTensor<half> pk0;
+-            RegTensor<half> pk1;
++            RegTensor<ComputeT> h0;
++            RegTensor<ComputeT> h1;
++            RegTensor<ComputeT> pk0;
++            RegTensor<ComputeT> pk1;
+             __ubuf__ int8_t *p0 = (__ubuf__ int8_t *)(row + j * kGroup);
+             __ubuf__ int8_t *p1 = p0 + 64;
+             LoadAlign<int8_t, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_UNPACK4_B8>(
+@@ -1218,14 +1245,14 @@ __simd_vf__ inline void KvQuantDequantNdVf(__ubuf__ half *dstUb, __ubuf__ uint8_
+             Cast<float, fp8_e4m3fn_t, kvqTrWiden>(f1, v1, mF32);
+             Mul<float, MaskMergeMode::ZEROING>(f0, f0, vs, mF32);
+             Mul<float, MaskMergeMode::ZEROING>(f1, f1, vs, mF32);
+-            Cast<half, float, kvqTrNarrow>(h0, f0, mF32);
+-            Cast<half, float, kvqTrNarrow>(h1, f1, mF32);
++            Cast<ComputeT, float, kvqTrNarrow>(h0, f0, mF32);
++            Cast<ComputeT, float, kvqTrNarrow>(h1, f1, mF32);
+             DeInterleave(pk0, pk1, h0, h1);
+-            StoreAlign<half, StoreDist::DIST_NORM_B16>(dstUb + n * kOutRow + j * kGroup, pk0, mH);
++            StoreAlign<ComputeT, StoreDist::DIST_NORM_B16>(dstUb + n * kOutRow + j * kGroup, pk0, mH);
+         }
+-        RegTensor<half> vr;
+-        LoadAlign<half, DataCopyMode::DATA_BLOCK_COPY>(vr, (__ubuf__ half *)(row + KVQ_NOPE_BYTES), 1U, mH64);
+-        StoreAlign<half, StoreDist::DIST_NORM_B16>(dstUb + n * kOutRow + KVQ_NOPE_BYTES, vr, mH64);
++        RegTensor<ComputeT> vr;
++        LoadAlign<ComputeT, DataCopyMode::DATA_BLOCK_COPY>(vr, (__ubuf__ ComputeT *)(row + KVQ_NOPE_BYTES), 1U, mH64);
++        StoreAlign<ComputeT, StoreDist::DIST_NORM_B16>(dstUb + n * kOutRow + KVQ_NOPE_BYTES, vr, mH64);
+     }
+ }
+ 
+@@ -1259,7 +1286,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
+     LocalTensor<Q_T> &nzUb, LocalTensor<KVInT> &srcUb, uint32_t rows)
+ {
+ #if KVQ_ENABLE
+-    KvQuantDequantNzVf((__ubuf__ half *)nzUb.GetPhyAddr(), (__ubuf__ uint8_t *)srcUb.GetPhyAddr(), rows);
++    KvQuantDequantNzVf((__ubuf__ Q_T *)nzUb.GetPhyAddr(), (__ubuf__ uint8_t *)srcUb.GetPhyAddr(), rows);
+ #else
+     KvNd2NzVf<Q_T>((__ubuf__ Q_T *)nzUb.GetPhyAddr(), (__ubuf__ Q_T *)srcUb.GetPhyAddr(), rows);
+ #endif
+@@ -1383,7 +1410,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
+         LocalTensor<uint8_t> srcB = kvOutUb.template ReinterpretCast<uint8_t>();
+         KvqFillPattern(srcB, KVNZ_GATHER_ROWS);
+         PipeBarrier<PIPE_ALL>();
+-        KvQuantDequantNzVf((__ubuf__ half *)nzUb.GetPhyAddr(), (__ubuf__ uint8_t *)srcB.GetPhyAddr(),
++        KvQuantDequantNzVf((__ubuf__ Q_T *)nzUb.GetPhyAddr(), (__ubuf__ uint8_t *)srcB.GetPhyAddr(),
+                            KVNZ_GATHER_ROWS);
+         PipeBarrier<PIPE_ALL>();
+         DataCopy(g[16], srcB.template ReinterpretCast<uint16_t>(), 5376U);
+@@ -1596,9 +1623,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
+         return;
+     }
+ 
+-    asuHitSegLen_ = static_cast<int64_t>(maxBlockNumPerBatch) * static_cast<int64_t>(blockSize);
+-    asuHitSegBase_ = (static_cast<int64_t>(runInfo.boIdx) /
+-                      static_cast<int64_t>(asu_kv_core::MTP_FACTOR)) * asuHitSegLen_;
++    AsuSelectPool(static_cast<uint32_t>(runInfo.boIdx));
+     bool meetEnd = false;
+     int64_t s2Start = sparseS2Start;
+     int64_t s2 = sparseS2Start;
+@@ -1699,11 +1724,11 @@ __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2Gm(
+     if (runInfo.boIdx >= 1) {
+         Duplicate(stage, static_cast<Q_T>(1.0f), static_cast<int32_t>(dealRow * 576));
+     } else {
+-        KvQuantDequantNdVf((__ubuf__ half *)stage.GetPhyAddr(), (__ubuf__ uint8_t *)kvOutUb.GetPhyAddr(),
++        KvQuantDequantNdVf((__ubuf__ Q_T *)stage.GetPhyAddr(), (__ubuf__ uint8_t *)kvOutUb.GetPhyAddr(),
+                            static_cast<uint32_t>(dealRow));
+     }
+ #else
+-    KvQuantDequantNdVf((__ubuf__ half *)stage.GetPhyAddr(), (__ubuf__ uint8_t *)kvOutUb.GetPhyAddr(),
++    KvQuantDequantNdVf((__ubuf__ Q_T *)stage.GetPhyAddr(), (__ubuf__ uint8_t *)kvOutUb.GetPhyAddr(),
+                        static_cast<uint32_t>(dealRow));
+ #endif
+     SetFlag<HardEvent::V_MTE3>(this->kvNzVToMte3);
+@@ -1784,9 +1809,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
+         return;
+     }
+ 
+-    asuHitSegLen_ = static_cast<int64_t>(maxBlockNumPerBatch) * static_cast<int64_t>(blockSize);
+-    asuHitSegBase_ = (static_cast<int64_t>(runInfo.boIdx) /
+-                      static_cast<int64_t>(asu_kv_core::MTP_FACTOR)) * asuHitSegLen_;
++    AsuSelectPool(static_cast<uint32_t>(runInfo.boIdx));
+     bool meetEnd = false;
+     int64_t s2Start = sparseS2Start;
+     int64_t s2 = sparseS2Start;
+@@ -2601,7 +2624,7 @@ public:
+     __aicore__ inline void AsuZeroPartialStat(ConstInfo &) {}
+     __aicore__ inline void AsuSetSource(__gm__ uint8_t *, __gm__ uint8_t *, __gm__ uint8_t *,
+                                         __gm__ uint8_t *, int64_t) {}
+-    __aicore__ inline void AsuSetOffloadRoute(int64_t, int64_t, int64_t) {}
++    __aicore__ inline void AsuSetOffloadRoute(int64_t, int64_t, int64_t, int64_t, int64_t) {}
+     __aicore__ inline void AsuSetHostKv(int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
+     __aicore__ inline void AsuPreloadSlotMissRow(uint32_t, int64_t) {}
+     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *key, __gm__ uint8_t *value,
+diff --git a/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt.cpp b/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt.cpp
+index 9c44b9c..faa8ae6 100644
+--- a/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt.cpp
++++ b/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt.cpp
+@@ -63,7 +63,9 @@ using SfaOffloadOptB1SfaType =
+         phaseB1.AsuSetOffloadRoute(static_cast<int64_t>(td->offMembershipRowStride),                        \
+                                    static_cast<int64_t>(td->offMembershipControlOffset),                     \
+                                    static_cast<int64_t>(td->b1MaxBlockNumPerBatch) *                         \
+-                                       static_cast<int64_t>(td->b1BlockSize));                               \
++                                       static_cast<int64_t>(td->b1BlockSize),                                \
++                                   static_cast<int64_t>(td->offDestinationRowBytes),                         \
++                                   static_cast<int64_t>(td->offDestinationRows));                            \
+         phaseB1.AsuSetHostKv(static_cast<int64_t>(td->offHostKvAddress),                                     \
+                              static_cast<int64_t>(td->offHostBlockCount),                                    \
+                              static_cast<int64_t>(td->b1SourceTableWidth),                                   \
+@@ -201,11 +203,11 @@ extern "C" __global__ __aicore__ void sfa_offload_opt(
+         const bool isSplitGByKey = (((sfaTilingKey >> 14) & 1ULL) != 0ULL);
+         const bool isSplitG = isSplitGByKey || (td->b1NNumOfQInOneGroup >= 128U);
+         if (isSplitG) {
+-            ASU_B1_OP_IMPL_A35(half, half, float, half, false, true,
++            ASU_B1_OP_IMPL_A35(DTYPE_QUERY, DTYPE_QUERY, float, DTYPE_QUERY, false, true,
+                                SFA_LAYOUT::TND, SFA_LAYOUT::PA_BSND,
+                                SFATemplateMode::CFA_TEMPLATE_MODE, true);
+         } else {
+-            ASU_B1_OP_IMPL_A35(half, half, float, half, false, true,
++            ASU_B1_OP_IMPL_A35(DTYPE_QUERY, DTYPE_QUERY, float, DTYPE_QUERY, false, true,
+                                SFA_LAYOUT::TND, SFA_LAYOUT::PA_BSND,
+                                SFATemplateMode::CFA_TEMPLATE_MODE, false);
+         }
+diff --git a/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt_tiling_data.h b/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt_tiling_data.h
+index 441143c..6dd7896 100644
+--- a/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt_tiling_data.h
++++ b/csrc/attention/sfa_offload_opt/op_kernel/sfa_offload_opt_tiling_data.h
+@@ -28,7 +28,7 @@ struct alignas(8) SfaOffloadOptTilingData {
+     uint32_t offMembershipControlOffset;
+     uint32_t offMembershipRowStride;
+     uint32_t offKvCacheBlockSize;
+-    uint32_t offDstPad0;
++    uint32_t offDestinationRowBytes;
+ 
+     uint32_t b1BatchSize;
+     uint32_t b1SeqSize;
+@@ -64,7 +64,7 @@ struct alignas(8) SfaOffloadOptTilingData {
+ 
+     uint64_t offHostKvAddress;
+     uint64_t offHostBlockCount;
+-    uint64_t offDstPad1;
++    uint64_t offDestinationRows;
+ };
+ 
+ static_assert(sizeof(SfaOffloadOptTilingData) == 256,

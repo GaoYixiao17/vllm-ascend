@@ -1,0 +1,2 @@
+# Unified patches contain mandatory context prefixes, including on blank lines.
+*.patch -whitespace

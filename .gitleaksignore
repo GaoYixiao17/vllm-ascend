@@ -1,0 +1,5 @@
+# Public SHA256 of the replay tokenize.json fixture, not an API credential.
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/cases/node100/experiment.json:generic-api-key:11
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/cases/node112/experiment.json:generic-api-key:11
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/results/artifact-parity.json:generic-api-key:12
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/results/artifact-parity.json:generic-api-key:48

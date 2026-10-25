@@ -506,3 +506,13 @@ all eight; the selected optimization additionally tests eager/graph
 `update_only` commits without changing free lists. These tests supplement the
 64K/512-token GLM-5.2 MXFP4 replay; synthetic operator tests do not establish
 end-to-end model accuracy or throughput.
+
+## 2026-10-26：SfaOffloadOpt 全切换与有效 16 卡计时
+
+完整代码、独立 csrc 修复补丁、Torch binding、FP8 replay runner、双节点参数模板、测试和复现步骤见 [A5 SfaOffloadOpt 复现目录](benchmarks/sparse_kv_offload/a5/sfa_offload_opt/README.md)。默认生产后端没有改变，实验 bootstrap 显式启用新融合路径。
+
+GLM-5.2 MXFP4，TP1/DP16/EP16，BS12/rank，64K真实KV+2048输出，MTP3，Lookup+异步Maintain，两种预取关闭：三轮有效计时 TPOT 中位数 **14.5206 ms**，总吞吐 **13447.15 token/s**，平均 **840.45 token/s/卡**。共同稳态窗口21.921–22.314秒，窗口内全部rank采样保持BS12；接收延迟p99为0.269–0.345ms。
+
+修正包括真实pool/stride及token-row页表、656B C8与BF16/FP8接线、小形状host统一S2Split=1、AIC/AIV tiling指针初始化、无效与padding输出清零。真实10组形状数值/Graph通过，16卡profiling的rank0/rank8各1293次SfaOffloadOpt、0次旧SFA。计时客户端改为16进程接收、接收前置单调时钟、全局接收完成后解析落盘，与同主机API发送时间戳交叉校验，按实际MTP token计数。
+
+已有8卡BS12、64K+512历史结果为15.7749ms、6092.47token/s，和新16卡输出长度/计时不同，不直接比较扩展效率。2048输出仅前512token对照已有HBM参考，完整输出通过请求间/rank间/三轮一致性；缺少完整2048 HBM对照和同配置HBM性能，暂不报告HBM加速比。BS16/24/32扩容尚无有效结果，脚本与已知主机池分配问题一并记录。

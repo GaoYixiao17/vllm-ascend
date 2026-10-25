@@ -1,0 +1,40 @@
+{
+  "phase": "passed",
+  "formal_rounds": 3,
+  "client_median_tpot_ms": 14.520597331243016,
+  "server_median_tpot_ms": 14.522248362152013,
+  "client_median_global_tps": 13447.148619026138,
+  "average_tps_per_card": 840.4467886891337,
+  "rank0_full_output_sha256": {
+    "bs12-timed-2048-r1": "574b4f3c968e19f7d8a19980459210644b1b843ab2c9eed8bc871a810c03230d",
+    "bs12-timed-2048-r2": "574b4f3c968e19f7d8a19980459210644b1b843ab2c9eed8bc871a810c03230d",
+    "bs12-timed-2048-r3": "574b4f3c968e19f7d8a19980459210644b1b843ab2c9eed8bc871a810c03230d"
+  },
+  "artifacts": {
+    "benchmark_emit_stamp.py": "b0ae9e5cced74938de79e19ec4731af63e011bac087c38ab75e80620f81993cf",
+    "bs12-timed-2048-r0-client.log": "3857d980c8275075e6960c53fd13b16bf646c0867424728460e05cd102d4ef74",
+    "bs12-timed-2048-r1-client.log": "469c70fc0e9f28bce9fc17514157b339ce06f35e66e84af63486793109b657b1",
+    "bs12-timed-2048-r2-client.log": "a74226128b3d0b76b638cd18cce554678a087c8cb87934d3dd3ff7d8be09932c",
+    "bs12-timed-2048-r3-client.log": "46c0ecbf351b3144580822da0b044739977b98659ca72be2a8846e30a9ce7051",
+    "bs12-timed-512-r0-client.log": "58842f2ac2b597c6ffc9944a7867b89ac109a54525e7757ae6634e3701b9f161",
+    "bs12-timed-512-r1-client.log": "c068e3bcd9fc01396889abae9bafca639192afcc42a347fe201e48b5164f9386",
+    "client_timed_mp.py": "8d4f43d6fe882f74cd8cb78e54752b1858e8fdacee84894c49d8a08192782302",
+    "clone_timed_v2.py": "1601e7b01daf5e795f658978006cc6101d335fc2e87914bb7460109ff364b1c8",
+    "coord_server.py": "0a54074b6c034accd57ce06ebed97bf1cd53ae81c8058066ea7b2e49304ec8df",
+    "finalize_report.py": "1edc4a21954532842427776214d488ffe1032c747f81340eeb64561265a70fc4",
+    "http-integration-test.log": "e39ee20da83c217951024dba9cf14260f346397317b1b3e10ae5b1030f9c2c29",
+    "npu-after-stop-node100.log": "6c514eed19a99843eda9be43227ea372d96b6d8f5f3c25f5abade5dc82f63235",
+    "npu-after-stop-node112.log": "92933413415d601a117d8d84ee935c70f78272d030ca51040ebb9bc7c834815a",
+    "prepare_timed_case.py": "ba1e0df40f56f89fdf58bfef3319d9685fb1f31d79935b3e1eec39a1b887a14d",
+    "run_timed_stages_v2.py": "225b267700867e514f6b146bf248c3ce4e3b2f96ed977c30f762184dc64e35d5",
+    "start_opt_coord.py": "544e33c447eae5f51b7597a81a16e33724330a3bfdac49324d5656a7d2b452d8",
+    "stop_server.py": "be39f1030ce840babd340890bb83b05b2a88922f5f32c903d9dee419249cf8e0",
+    "supervise.py": "6e631d50bbedd91a377235ef819b881c2d4a1ea93d6d2044ca49ac486b936ec0",
+    "test_client_timed_mp.py": "d27f5d4b6ad2eb4c70d27e1bf636278dc9b8eb467a9aebca09dfc96b079a16f9",
+    "test_timed_http.py": "6d663794026e8cbd59c4e8a4cba2eb9cc427fc96c9d1ebe57abb56019ac739c7",
+    "timed-stage-driver-v2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "timed-stage-status-v2.json": "e3f1384963bc164408fdc9bf7796fe543f28714977821eb374b788da609866e7",
+    "timing-node100-20261026.tar.gz": "29a55b701b3dcb8c93f4dac46bb30db3591b7c76e6f86ce78ca4e7bbdfa3cad1",
+    "timing-node112-20261026.tar.gz": "5ef66c2812dbb6b97d5c15118bedc350b4df1cd19ad2b1355f6760e84256c015"
+  }
+}

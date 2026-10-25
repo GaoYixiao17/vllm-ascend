@@ -1,0 +1,20 @@
+--- runner/source_overrides/vllm_ascend.attention.sfa_kv_offload.py
++++ runner/source_overrides/vllm_ascend.attention.sfa_kv_offload.py
+@@ -15,6 +15,8 @@
+ 
+ import torch
+ import torch_npu
++from benchmark_paths import SFA_OPT_BINDING
++torch.ops.load_library(str(SFA_OPT_BINDING))
+ from vllm.config import CUDAGraphMode, VllmConfig
+ from vllm.forward_context import (
+     get_forward_context,
+@@ -543,6 +545,8 @@
+         return None
+ 
+     def _require_custom_op(self, op_name: str):
++        if op_name == "sfa_offload":
++            return torch.ops._C_ascend.sfa_offload_opt
+         op = self._get_optional_custom_op(op_name)
+         if op is None:
+             raise RuntimeError(

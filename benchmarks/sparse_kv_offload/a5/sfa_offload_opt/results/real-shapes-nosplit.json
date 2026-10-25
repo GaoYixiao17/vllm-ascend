@@ -1,0 +1,102 @@
+[
+  {
+    "T": 12,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 12,
+    "pad": 48,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 24,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 48,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 8,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 6,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 4,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 3,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 2,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  },
+  {
+    "T": 1,
+    "pad": 0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "eager_graph_bitwise": true,
+    "baseline_bitwise": true,
+    "finite": true,
+    "pad_zero": true
+  }
+]

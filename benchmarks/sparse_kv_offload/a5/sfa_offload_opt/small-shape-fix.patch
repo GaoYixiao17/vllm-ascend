@@ -1,0 +1,66 @@
+--- a/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h
++++ b/csrc/attention/sfa_offload_opt/op_host/asu_miss_pack_sfa_tiling_impl.h
+@@ -398,8 +398,10 @@
+         tilingData_.splitKVParams.set_s2(0);
+     }
+ 
+-    const uint32_t s2Split = CalcS2SplitNum(aicNum_, sfaInfo_->bSize,
+-                                            static_cast<uint32_t>(sfaInfo_->gSize));
++    // Native C8 TND uses one S2 reduction per query. The experimental
++    // split-S2 merge changes BF16 rounding and adds a device-wide barrier
++    // that is unsafe under multi-stream graph replay. Keep TND unsplit.
++    const uint32_t s2Split = 1U;
+     tilingData_.splitKVParams.set_s2(s2Split);
+     OP_LOGI(sfaInfo_->opName, "SFA s2SplitNum=%u (bSize(B')=%u gSize=%u aicNum=%u).",
+             s2Split, sfaInfo_->bSize, static_cast<uint32_t>(sfaInfo_->gSize), aicNum_);
+--- a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h
++++ b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_kernel_mla.h
+@@ -105,16 +105,9 @@
+ 
+             return 1U;
+         }
+-        const uint32_t gNum = (ci.gSize > 64) ? 2U : 1U;
+-        const uint32_t tasks = (ci.bSize == 0U) ? 1U : static_cast<uint32_t>(ci.bSize);
+-        uint32_t n = static_cast<uint32_t>(GetBlockNum()) / (tasks * gNum);
+-        if (n == 0U) {
+-            n = 1U;
+-        }
+-        if (n > S2_SPLIT_MAX) {
+-            n = S2_SPLIT_MAX;
+-        }
+-        return n;
++        // Honor the host policy; never derive a second policy from launch size.
++        const uint32_t n = static_cast<uint32_t>(tilingData->splitKVParams.s2);
++        return n == 0U ? 1U : n;
+     }
+     int64_t segIdx_ = 0;
+     int64_t gIdx_ = 0;
+@@ -167,6 +160,7 @@
+ {
+     fa_base_matmul::idCounterNum = 0;
+     constInfo.subBlockIdx = GetSubBlockIdx();
++    this->tilingData = tiling; // Used by the host-selected S2 policy on both core types.
+     if ASCEND_IS_AIC {
+         this->aicIdx = GetBlockIdx();
+         constInfo.aivIdx = 0;
+--- a/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h
++++ b/csrc/attention/sfa_offload_opt/op_kernel/arch35/sparse_flash_attention_service_vector_mla.h
+@@ -264,16 +264,8 @@
+         if constexpr (IS_SPLIT_G) {
+             return 1U;
+         }
+-        const uint32_t gNum = (ci.gSize > 64) ? 2U : 1U;
+-        const uint32_t tasks = (ci.bSize == 0U) ? 1U : static_cast<uint32_t>(ci.bSize);
+-        uint32_t n = static_cast<uint32_t>(GetBlockNum()) / (tasks * gNum);
+-        if (n == 0U) {
+-            n = 1U;
+-        }
+-        if (n > SFA_S2_SPLIT) {
+-            n = SFA_S2_SPLIT;
+-        }
+-        return n;
++        const uint32_t n = static_cast<uint32_t>(this->tilingData->splitKVParams.s2);
++        return n == 0U ? 1U : n;
+     }
+ 
+     int64_t asuHitSegLen_  = 0;

@@ -1,0 +1,32 @@
+2026-10-26 submission validation
+
+ruff check..................................................................Passed
+ruff format.................................................................Passed
+codespell...................................................................Passed
+typos.......................................................................Passed
+clang-format................................................................Passed
+markdownlint................................................................Passed
+Lint GitHub Actions workflow files..........................................Passed
+Gitleaks Secret Scan(Local Binary)..........................................Passed
+Lint shell scripts..........................................................Passed
+Lint PNG exports from excalidraw............................................Passed
+Check for spaces in all filenames...........................................Passed
+Enforce __init__.py in Python packages......................................Passed
+Forbid init_logger(__name__) in vllm_ascend modules.........................Passed
+Check for forbidden imports.................................................Passed
+Check for boolean ops in with-statements....................................Passed
+Check that new functions over 100 lines have comments.......................Passed
+Check symbolic shapes in meta kernels.......................................Passed
+Suggestion..................................................................Passed
+- hook id: suggestion
+- duration: 0s
+
+To bypass pre-commit hooks, add --no-verify to git commit.
+
+
+Kernel source git diff --check: PASS
+Kernel patch git apply --check against 83cf49e8: PASS (8 files)
+Timing unit tests: PASS (4 tests)
+Multiprocess HTTP/SSE integration: PASS (~6.27 ms/token for paced 6.25-ms stream)
+Historical NPU numerical, Graph, full-network and profiling validation: see README and results JSON.
+No new BS16/24/32 performance result is claimed.
