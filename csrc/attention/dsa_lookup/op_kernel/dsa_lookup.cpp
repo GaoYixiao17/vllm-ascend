@@ -1705,34 +1705,43 @@ extern "C" __global__ __aicore__ void dsa_lookup(
         SyncAll();
         DataSyncBarrier<MemDsbT::ALL>();
     }
-    asc_vf_call<AscendC::DsaLookupSimt::Run>(
-        dim3(AscendC::DsaLookupSimt::THREADS),
-        reinterpret_cast<__gm__ int32_t*>(tokenPositionToResidentSlot),
-        reinterpret_cast<__gm__ int32_t*>(residentSlotToTokenPosition),
-        reinterpret_cast<__gm__ int32_t*>(freeResidentSlots),
-        reinterpret_cast<__gm__ int32_t*>(freeListState),
-        reinterpret_cast<__gm__ int32_t*>(requestPoolIndices),
-        reinterpret_cast<__gm__ int32_t*>(topkTokenPositions),
-        reinterpret_cast<__gm__ int32_t*>(requestModes),
-        reinterpret_cast<__gm__ int32_t*>(sequenceTailBlockStarts),
-        reinterpret_cast<__gm__ int32_t*>(residentTailBlockStarts),
-        reinterpret_cast<__gm__ int32_t*>(planRows),
-        reinterpret_cast<__gm__ int32_t*>(residentSlots),
-        reinterpret_cast<__gm__ int32_t*>(missMask),
-        reinterpret_cast<__gm__ int32_t*>(attentionSlots),
-        reinterpret_cast<__gm__ int16_t*>(planMembership),
-        reinterpret_cast<__gm__ int32_t*>(planIndices),
-        reinterpret_cast<__gm__ int32_t*>(planTable),
-        reinterpret_cast<__gm__ int32_t*>(planLengths),
-        reinterpret_cast<__gm__ int32_t*>(planStatus),
-        simtScratch,
-        tilingData.numRequests, tilingData.poolCapacity, tilingData.indexWidth,
-        tilingData.rowsPerRequest, tilingData.slotCount,
-        tilingData.freeSlotCount, tilingData.freeHeadStride,
-        tilingData.planTokens, tilingData.cacheStride,
-        tilingData.prepareMode, tilingData.writeHost, leaderMembership,
-        GetBlockIdx(), GetBlockNum());
-    Barrier();
+    // A second NORMAL job in one VF invocation can corrupt the miss scan
+    // prefix and allocate the same slot to different tokens. Keep each VF
+    // invocation to one job; preserve the original prediction/reconcile path.
+    const bool normal_phase = ((tilingData.prepareMode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK) == LOOKUP_PHASE_NORMAL;
+    const uint32_t jobs = tilingData.numRequests * 2U;
+    const uint32_t vf_waves = normal_phase ? (jobs + GetBlockNum() - 1U) / GetBlockNum() : 1U;
+    for (uint32_t wave = 0U; wave < vf_waves; ++wave) {
+        asc_vf_call<AscendC::DsaLookupSimt::Run>(
+            dim3(AscendC::DsaLookupSimt::THREADS),
+            reinterpret_cast<__gm__ int32_t*>(tokenPositionToResidentSlot),
+            reinterpret_cast<__gm__ int32_t*>(residentSlotToTokenPosition),
+            reinterpret_cast<__gm__ int32_t*>(freeResidentSlots),
+            reinterpret_cast<__gm__ int32_t*>(freeListState),
+            reinterpret_cast<__gm__ int32_t*>(requestPoolIndices),
+            reinterpret_cast<__gm__ int32_t*>(topkTokenPositions),
+            reinterpret_cast<__gm__ int32_t*>(requestModes),
+            reinterpret_cast<__gm__ int32_t*>(sequenceTailBlockStarts),
+            reinterpret_cast<__gm__ int32_t*>(residentTailBlockStarts),
+            reinterpret_cast<__gm__ int32_t*>(planRows),
+            reinterpret_cast<__gm__ int32_t*>(residentSlots),
+            reinterpret_cast<__gm__ int32_t*>(missMask),
+            reinterpret_cast<__gm__ int32_t*>(attentionSlots),
+            reinterpret_cast<__gm__ int16_t*>(planMembership),
+            reinterpret_cast<__gm__ int32_t*>(planIndices),
+            reinterpret_cast<__gm__ int32_t*>(planTable),
+            reinterpret_cast<__gm__ int32_t*>(planLengths),
+            reinterpret_cast<__gm__ int32_t*>(planStatus),
+            simtScratch,
+            tilingData.numRequests, tilingData.poolCapacity, tilingData.indexWidth,
+            tilingData.rowsPerRequest, tilingData.slotCount,
+            tilingData.freeSlotCount, tilingData.freeHeadStride,
+            tilingData.planTokens, tilingData.cacheStride,
+            tilingData.prepareMode, tilingData.writeHost, leaderMembership,
+            GetBlockIdx() + (normal_phase ? wave * GetBlockNum() : 0U),
+            normal_phase ? jobs : GetBlockNum());
+        Barrier();
+    }
     GlobalTensor<int32_t> headGm;
     headGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(freeListState),
                            static_cast<uint64_t>(tilingData.poolCapacity) * tilingData.freeHeadStride);
