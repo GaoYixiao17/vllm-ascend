@@ -1,0 +1,48 @@
+{
+  "root": "/home/bob/sfa-offload-opt-bs-sweep-20261026",
+  "archives": [
+    {
+      "file": "hbm-reference-node100.tgz",
+      "bytes": 44769804,
+      "sha256": "ed6216cbeda385b9b567ce37ed6d928c18248889b2fa359e00d3a5376616f627"
+    },
+    {
+      "file": "hbm-reference-node112.tgz",
+      "bytes": 132612,
+      "sha256": "9e2e289d3a3f75f961564ba0198fe96a7f7a5b0fe48b33cf3dd373b3c909e729"
+    },
+    {
+      "file": "independent-node100.tgz",
+      "bytes": 52760520,
+      "sha256": "f977404cd4f5984dc280e52a3be57a2f53cdfa6b3febe3ec2ff271ce068c82af"
+    },
+    {
+      "file": "independent-node112.tgz",
+      "bytes": 126155,
+      "sha256": "f67588862ba3a11f46d22a1e9ef47bc70d0e1d63007a182865d4c687604db3a8"
+    },
+    {
+      "file": "matched-hot-node100.tgz",
+      "bytes": 452358647,
+      "sha256": "9bdfa6cda87eab045382f608dfd7937b1383e8a0a89e82af8f4606cf28129621"
+    },
+    {
+      "file": "matched-hot-node112.tgz",
+      "bytes": 533560,
+      "sha256": "f39b96ec701ad866ae653936af3258b6501078211565ad6eca95c0ecc9781bfa"
+    },
+    {
+      "file": "prefix-exploratory-node100.tgz",
+      "bytes": 186218132,
+      "sha256": "bd5090c92afb71abd77824670c68dc56c3cbf2141883750eef165ac9587abdf0"
+    },
+    {
+      "file": "prefix-exploratory-node112.tgz",
+      "bytes": 182496,
+      "sha256": "55d4cb3370124e16ca723e934e8ef3c11a2ff46eafe114d422177f1aee57e41c"
+    }
+  ],
+  "external_model": "/mnt/sfs_turbo/models/GLM-5.2-w4a4c8-mxfp4",
+  "case": "replay-sfa-opt-matched-hot-dp16-20261026",
+  "model_and_kv_snapshot_embedded": false
+}

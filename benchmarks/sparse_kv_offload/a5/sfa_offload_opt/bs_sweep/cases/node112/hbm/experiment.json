@@ -1,0 +1,53 @@
+{
+  "source_commit": "a521df6c9451b6a2bbf1fec4df03eaeacb2a12c6",
+  "node": "112",
+  "local_bs": 12,
+  "global_bs": 192,
+  "mode": "full_hbm_reference_capture",
+  "input": "/previous/mxfp4-offload/input",
+  "snapshot": "/previous/mxfp4-offload/snapshot",
+  "manifest_sha256": "a141ff405941b3928119d48c075bc2ae99fe33683a9f4d0f2af62a215443ebfd",
+  "prompt_sha256": "870a6298750be1ddf5ebda9e53e966f471a7a3a90b7f9f28a34a63e2ba1da933",
+  "tokenize_sha256": "c95cee9582f783c87bd50ef104951ecda2a2d91190cdb170d8337f36f92f7150",
+  "overlays": {
+    "vllm_ascend.ops.triton.sparse_offload_plan.py": "57ec57c2c7565363ad85c9eac32854e0a235bd7576008a62802c0e2f31b53e91",
+    "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager.py": "5cc30bc77ca6eab7c60bb8708a536ab05fe4da850ab05ec623151da196a0a6ff",
+    "vllm_ascend.attention.sfa_kv_offload.py": "c18f47ac2757e628e1a960788eb5e04bc7a05f67a3c353d3a7416a1b7c2f5039",
+    "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend.py": "91136a437b0c601e33bbb6d39cad018f593172f86d81d8500f144f749f9bd1ed"
+  },
+  "native_operator": "SfaOffloadOpt",
+  "kernel_source_commit": "83cf49e8 + page/pool/656/BF16 fixes",
+  "runner": "/experiment/runner16-opt",
+  "binding_sha256": "8b7a66fe3d8040d2296a88594d8e46be26549c3486e5ca27bd701dd51a3ec6aa",
+  "integration_overlays": {
+    "vllm_ascend.ops.triton.sparse_offload_plan.py": "57ec57c2c7565363ad85c9eac32854e0a235bd7576008a62802c0e2f31b53e91",
+    "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager.py": "5cc30bc77ca6eab7c60bb8708a536ab05fe4da850ab05ec623151da196a0a6ff",
+    "vllm_ascend.attention.sfa_kv_offload.py": "22e37e62294dc1de44bb9e579b8642f45a0b17827c8e5c7a2bf83b351d9136cb",
+    "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend.py": "91136a437b0c601e33bbb6d39cad018f593172f86d81d8500f144f749f9bd1ed"
+  },
+  "kernel_hashes": {
+    "/experiment/sfa-opt-opp-nosplit-v2/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend950/sfa_offload_opt/SfaOffloadOpt_f40cb94f0d16499284bf143a6eec6d8b.o": "849d3c5a714284a346d9ac56bd196afee1846215df9d0bded9610ee038d5bd68",
+    "/experiment/sfa-opt-opp-nosplit-v2/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend950/sfa_offload_opt/SfaOffloadOpt_169811381f71bdb08f33d548aca66349.o": "b6b3595e163fe64a6c0320dcffe622dab9ffd25097e8bb2cb1f5a4d1fd8c3afb",
+    "/experiment/sfa-opt-opp-nosplit-v2/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend950/sfa_offload_opt/SfaOffloadOpt_169811381f71bdb08f33d548aca66349_relocatable.o": "396b3b223bf8f1b9e5af93d27d533b11f27576a2b642efc1f239ce217d261304",
+    "/experiment/sfa-opt-opp-nosplit-v2/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend950/sfa_offload_opt/SfaOffloadOpt_f40cb94f0d16499284bf143a6eec6d8b_relocatable.o": "e095056ae919c9d8ec0c2bda8901ae11a0d9db6cf96f8b1831a39d38d5769b68"
+  },
+  "case": "replay-prefix-hbm-reference-dp16-v2-20261026",
+  "sfa_mode": "all shapes sfa_offload_opt; host-selected unsplit TND; no oldSFA fallback",
+  "measurement": "16 receive processes; stamp before SSE send; parse/write only after all streams received",
+  "max_model_len": 69632,
+  "num_blocks": 2048,
+  "cpu_pool_gib": 16,
+  "maximum_local_bs": 32,
+  "prefix_sharing": true,
+  "graph_sizes": [
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+    96,
+    128
+  ],
+  "sparse_offload_enabled": false
+}

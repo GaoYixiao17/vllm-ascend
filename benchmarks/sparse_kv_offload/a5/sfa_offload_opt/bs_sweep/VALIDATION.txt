@@ -1,0 +1,21 @@
+2026-10-26 documentation/reproduction export validation
+
+Historical NPU measurements: see recorded matched-hot-status.json and RESULTS.md.
+No new model performance run was performed while packaging this reproduction.
+
+- test_reproduction.py: 2 tests passed; both-node fresh case staging,
+  unique coordinator labels, overwrite refusal, full/short/mismatched HBM refs.
+- test_client_timed_mp.py: 4 timing regression tests passed.
+- test_timed_http.py: multiprocess SSE integration passed.
+- The same fake SSE service was additionally run against each new client:
+  matched-HBM validation passed; HBM capture generated references without an
+  existing legacy reference file. Temporary smoke scripts are in /tmp on112.
+- validate_snapshot.py checked actual79-layer payload SHA256 and input pairing;
+  3,586,654,208 payload bytes; 54,728 bytes/token. Capacity is estimated,
+  not an executed no-prefix concurrency validation.
+- summarize.py reproduced all three medians and throughput ranges.
+- bash format.sh ci passed using the existing temporary lint environment.
+
+Snapshot construction/capture and the staged fresh-run orchestration were not
+rerun on NPUs during this documentation export. Frozen node100/node112 templates
+come from the completed run; staging and full-reference validation have CPU tests.

@@ -1,0 +1,11 @@
+{
+  "bs": 16,
+  "formal_rounds": 3,
+  "median_tpot_ms": 15.603649489621562,
+  "median_global_tps": 17000.00413320824,
+  "shared_prefix": false,
+  "bs12_baseline_tpot_ms": 14.520597331243016,
+  "bs12_baseline_global_tps": 13447.148619026138,
+  "tpot_increase_pct": 7.458730062352292,
+  "throughput_increase_pct": 26.420883823320196
+}

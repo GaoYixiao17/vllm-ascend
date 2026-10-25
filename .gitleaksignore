@@ -3,3 +3,8 @@ benchmarks/sparse_kv_offload/a5/sfa_offload_opt/cases/node100/experiment.json:ge
 benchmarks/sparse_kv_offload/a5/sfa_offload_opt/cases/node112/experiment.json:generic-api-key:11
 benchmarks/sparse_kv_offload/a5/sfa_offload_opt/results/artifact-parity.json:generic-api-key:12
 benchmarks/sparse_kv_offload/a5/sfa_offload_opt/results/artifact-parity.json:generic-api-key:48
+# The same public replay tokenize.json SHA256 in the frozen BS sweep templates.
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/bs_sweep/cases/node100/hbm/experiment.json:generic-api-key:11
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/bs_sweep/cases/node100/offload/experiment.json:generic-api-key:11
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/bs_sweep/cases/node112/hbm/experiment.json:generic-api-key:11
+benchmarks/sparse_kv_offload/a5/sfa_offload_opt/bs_sweep/cases/node112/offload/experiment.json:generic-api-key:11

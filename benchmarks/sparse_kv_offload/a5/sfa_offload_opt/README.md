@@ -13,7 +13,7 @@
 
 8 卡与 16 卡的输出长度和计时方法不同，不能直接据此计算扩展效率。16 卡三轮 TPOT 为 14.4398 / 14.5544 / 14.5206 ms；吞吐为 13564.47 / 13409.91 / 13447.15 token/s。共同稳态窗口 21.921–22.314 秒，所有 16 rank 在窗口内采样保持 BS12，每请求至少 1505 个计时 token，接收延迟 p99 为 0.269–0.345 ms。没有同配置全 HBM 长输出性能对照，不报告相对 HBM 加速比。
 
-16 卡 2048 输出的前 512 token 与已有 HBM 参考逐 token 相同，完整输出在 rank 内、rank 间一致，三轮完整输出哈希一致。完整 2048-token HBM 对照尚未完成。BS16/24/32 扩容实验尚无有效性能数据；脚本已保存，初次 BS16 的主机池分配失败不计入性能结果。
+16 卡 2048 输出的前 512 token 与已有 HBM 参考逐 token 相同，完整输出在 rank 内、rank 间一致，三轮完整输出哈希一致。上述历史BS12计时记录的HBM对照长度为512。后续BS16/24/32已完成共享前缀扩容及同BS完整2048-token HBM校验，见仓库根 [RESULTS.md](../../../../RESULTS.md)。
 
 详细定义、阈值和逐轮结果：`results/timing-results.md`、`results/timed-stage-status-v2.json`。原始大数据保留在 112 节点 `/home/bob/sfa-offload-opt-timing-20261026`、`/home/bob/sfa-offload-opt-fullswitch-20261025`，包括两端请求/SSE、metrics 和 rank0/rank8 profiling。
 
@@ -88,10 +88,18 @@ python test_timed_http.py
 
 前者4项单元回归检查 MTP 计数、占用下降、接收积压和短窗口；后者独立假SSE服务覆盖多进程真实接收。`test_real_shapes_nosplit.py`、`eval_distinct_pages.py` 为NPU/真实输入回归，依赖已保存的真实输入 `.pt`，不能在缺少该数据时宣称运行通过。回归证据在 results/。
 
-## BS16 → BS24 → BS32 实验状态
+## BS16 → BS24 → BS32 最新结果
 
-`prepare_bs_sweep.py` 与 `run_bs_sweep.py` 保存进行中的扩容实验，每档预热一轮、正式三轮，正确性和计时阈值不放宽。blocks=552×BS，CPU池上限=4×BS GiB/rank，Graph=[BS,4×BS]。总并发分别256/384/512。
+完整过程、64K输入构造、TP8真实KV捕获、同BS全HBM参考生成、两节点命令和逐轮数据见仓库根 [RESULTS.md](../../../../RESULTS.md)。复现模板及脚本位于 `bs_sweep/`。
 
-初次BS16在第8个rank主机池分配失败，`HalMemCreate ret=6`，没有产生有效性能。v2实验在全部rank加载权重后，使用posix_fadvise仅释放该模型的干净文件页，再初始化映射池；已通过16个rank的启动初始化，仍在BS16预热，尚无正确性及正式计时结果。不得把这部分描述为已跑通BS32或已获得吞吐提升。
+共享前缀配置下，TP1/DP16/EP16、64K+2048，三轮中位数：
 
-收尾使用 `stop_server.py CASE` 仅停止本case进程组；协调服务核实cmdline后按PID退出。保留其他用户任务。
+| BS/rank | TPOT ms | 总吞吐 token/s | 平均每卡 token/s |
+|---:|---:|---:|---:|
+| 16 | 15.257 | 17031.0 | 1064.4 |
+| 24 | 19.003 | 20996.7 | 1312.3 |
+| 32 | 22.334 | 24202.4 | 1512.6 |
+
+BS32三轮吞吐为24017.9–28271.4 token/s，吞吐未达到5%以内稳定性；表中使用中位数。全部9472个全长请求匹配同BS全HBM参考，50份节点级共享前缀/私有尾块审计通过。共享65280token，CPU池约13.12GiB/rank，上限16GiB/rank。
+
+旧 `prepare_bs_sweep.py` / `run_bs_sweep.py` 为独立KV实验历史。BS16最终有效结果15.60365ms/17000token/s；独立BS24主机池82.31GiB/rank分配失败。重跑大BS请使用新 `bs_sweep/stage_reproduction.py` 和冻结模板，避免依赖旧case克隆链。

@@ -1,0 +1,154 @@
+{
+  "phase": "passed",
+  "model": "GLM-5.2-w4a4c8-mxfp4",
+  "topology": "TP1 DP16 EP16",
+  "prompt_tokens": 65536,
+  "output_tokens": 2048,
+  "warmup_rounds_per_bs": 5,
+  "stability_rule": "Last three formal rounds TPOT max/min <=1.05 AND global MTP acceptance max-min <=0.02; max six formal attempts. Preserve all attempts.",
+  "shared_prefix_tokens": 65280,
+  "shared_blocks": 510,
+  "private_prompt_tail_tokens": 256,
+  "cpu_pool_gib_per_rank": 13.12,
+  "cpu_pool_cap_gib_per_rank": 16,
+  "blocks": 2048,
+  "rows": [
+    {
+      "bs_per_rank": 16,
+      "global_requests": 256,
+      "stable": true,
+      "formal_attempts": 4,
+      "selected_rounds": [
+        "bs16-matched-formal-r2",
+        "bs16-matched-formal-r3",
+        "bs16-matched-formal-r4"
+      ],
+      "all_formal_tpot_ms": [
+        57.92265985339553,
+        15.635872805834232,
+        15.228055140458995,
+        15.257160074727249
+      ],
+      "all_formal_mtp_acceptance": [
+        0.031019280413877783,
+        0.9291108028972107,
+        0.9291108028972107,
+        0.9291108028972107
+      ],
+      "tpot_delta_vs_previous_ms": 0,
+      "throughput_change_vs_previous_pct": 0,
+      "selected_tpot_range_ms": [
+        15.228055140458995,
+        15.635872805834232
+      ],
+      "selected_tps_range": [
+        16841.930696374475,
+        17302.043768486423
+      ],
+      "tpot_ms": 15.257160074727249,
+      "global_tps": 17031.03658065543,
+      "average_per_card_tps": 1064.4397862909643,
+      "tpot_change_vs_bs16_pct": 0.0,
+      "throughput_change_vs_bs16_pct": 0.0,
+      "mtp_acceptance_range": [
+        0.9291108028972107,
+        0.9291108028972107
+      ],
+      "minimum_window_seconds": 21.725063526,
+      "minimum_timed_tokens": 1411,
+      "throughput_max_min_ratio": 1.027319496820575,
+      "throughput_within_5pct": true
+    },
+    {
+      "bs_per_rank": 24,
+      "global_requests": 384,
+      "stable": true,
+      "formal_attempts": 3,
+      "selected_rounds": [
+        "bs24-matched-formal-r1",
+        "bs24-matched-formal-r2",
+        "bs24-matched-formal-r3"
+      ],
+      "all_formal_tpot_ms": [
+        19.00265942777595,
+        18.975931288234893,
+        19.029870404845223
+      ],
+      "all_formal_mtp_acceptance": [
+        0.8883503591579052,
+        0.8883503591579052,
+        0.8883503591579052
+      ],
+      "tpot_delta_vs_previous_ms": 3.7454993530487,
+      "throughput_change_vs_previous_pct": 23.284757445513105,
+      "selected_tpot_range_ms": [
+        18.975931288234893,
+        19.029870404845223
+      ],
+      "selected_tps_range": [
+        20686.387557534927,
+        21033.492606649135
+      ],
+      "tpot_ms": 19.00265942777595,
+      "global_tps": 20996.672138917653,
+      "average_per_card_tps": 1312.2920086823533,
+      "tpot_change_vs_bs16_pct": 24.549125359528333,
+      "throughput_change_vs_bs16_pct": 23.284757445513105,
+      "mtp_acceptance_range": [
+        0.8883503591579052,
+        0.8883503591579052
+      ],
+      "minimum_window_seconds": 25.269887885,
+      "minimum_timed_tokens": 1288,
+      "throughput_max_min_ratio": 1.016779394089413,
+      "throughput_within_5pct": true
+    },
+    {
+      "bs_per_rank": 32,
+      "global_requests": 512,
+      "stable": true,
+      "formal_attempts": 3,
+      "selected_rounds": [
+        "bs32-matched-formal-r1",
+        "bs32-matched-formal-r2",
+        "bs32-matched-formal-r3"
+      ],
+      "all_formal_tpot_ms": [
+        22.334445988391185,
+        21.757792694062687,
+        22.354700652876918
+      ],
+      "all_formal_mtp_acceptance": [
+        0.8845444493997845,
+        0.8845363195450998,
+        0.8845444493997845
+      ],
+      "tpot_delta_vs_previous_ms": 3.3317865606152353,
+      "throughput_change_vs_previous_pct": 15.26772572772439,
+      "selected_tpot_range_ms": [
+        21.757792694062687,
+        22.354700652876918
+      ],
+      "selected_tps_range": [
+        24017.896642290532,
+        28271.415558293524
+      ],
+      "tpot_ms": 22.334445988391185,
+      "global_tps": 24202.38645303712,
+      "average_per_card_tps": 1512.64915331482,
+      "tpot_change_vs_bs16_pct": 46.38665307960635,
+      "throughput_change_vs_bs16_pct": 42.107536076384314,
+      "mtp_acceptance_range": [
+        0.8845363195450998,
+        0.8845444493997845
+      ],
+      "minimum_window_seconds": 27.951706387,
+      "minimum_timed_tokens": 1193,
+      "throughput_max_min_ratio": 1.17709789409758,
+      "throughput_within_5pct": false
+    }
+  ],
+  "correctness": "Every offload request compares full2048 tokens against same-BS full-HBM reference. Main/indexer shared-prefix and disjoint-private-tail layout audited on all16 ranks each round.",
+  "scope": "Repeated identical-prefix snapshot replay after explicit warmups; not cold requests or general prompt workload. No formal full-HBM throughput baseline in this matrix.",
+  "throughput_stability_note": "The predefined stability criterion constrains TPOT and whole-round MTP acceptance, not throughput. BS32 throughput spread is reported explicitly; no claim of throughput within5%."
+}

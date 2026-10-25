@@ -1,0 +1,33 @@
+{
+  "validated": true,
+  "layers": 79,
+  "components_bytes": {
+    "k": 3396337664,
+    "indexer": 184549376,
+    "scale": 5767168
+  },
+  "kv_payload_bytes": 3586654208,
+  "bytes_per_token": 54728.0,
+  "kv_budget_gib": 38.19,
+  "capacity_estimates": [
+    {
+      "input_tokens": 65536,
+      "output_tokens": 0,
+      "kv_payload_gib": 3.34033203125,
+      "payload_only_upper_bound_per_rank": 11
+    },
+    {
+      "input_tokens": 65536,
+      "output_tokens": 2048,
+      "kv_payload_gib": 3.4447174072265625,
+      "payload_only_upper_bound_per_rank": 11
+    },
+    {
+      "input_tokens": 65536,
+      "output_tokens": 4096,
+      "kv_payload_gib": 3.549102783203125,
+      "payload_only_upper_bound_per_rank": 10
+    }
+  ],
+  "limit": "Payload-only estimates; exclude allocator padding, null/lookahead blocks and extra runtime memory. Not a no-prefix concurrency test."
+}
