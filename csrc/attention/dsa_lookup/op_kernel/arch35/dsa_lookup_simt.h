@@ -17,13 +17,23 @@ constexpr uint32_t WARP_SIZE = 32;
 constexpr uint32_t WARPS = THREADS / WARP_SIZE;
 constexpr uint32_t QUERY_HALF = 1024;
 constexpr uint32_t QUERY_WIDTH = 2048;
-constexpr uint32_t LANES = QUERY_HALF / THREADS;
+// 2 路（一个 block 吃满整条 half）与 4 路（两个 block 均分 half）的每线程 lane 数。
+// **必须是编译期常量**：运行期长度的每线程数组会被赶进 UB 局部内存，
+// 与 AIV 壳的 scratch 互踩（见 turbo_flatten_mtp_dsa_lookup_simt.h 同款注释）。
+constexpr uint32_t LANES_2WAY = QUERY_HALF / THREADS;                       // 4
+constexpr uint32_t LANES_4WAY = QUERY_HALF / THREADS / 2U;                  // 2
 constexpr uint32_t TOTALS_OFFSET = 256;
 constexpr uint32_t RECONCILE_SCRATCH_OFFSET = TOTALS_OFFSET + WARPS + 256;
 constexpr uint32_t SCRATCH_WORDS = RECONCILE_SCRATCH_OFFSET + 4U * QUERY_HALF;
 constexpr uint32_t FREE_PER_ROW = 2048;
 constexpr uint32_t FREE_PER_HALF = 1024;
 constexpr uint32_t HEAD_SEGMENT = 16;
+// 4 路下每个 (row,half) 的 1024 条 free 由两个 block 分吃：sub0 用 [0,512)、
+// sub1 用 [512,1024)。段头（16 int32 = 64B）也按 sub 分成两个 32B 子段，
+// 各写自己的 4 字节游标（偏移 +0 / +8），CLOCK 游标（+6/+7）落在 sub0 的 32B 内，
+// maintain 只在本核内读写，不需要 RMW。布局由 maintain 的 split 填段保证
+// （RebuildFreeListHalf：低组槽号 < 8 对齐边界 B < 高组槽号）。
+constexpr uint32_t FREE_HEAD_SUB_STRIDE = 8U;
 constexpr uint32_t PREDICTION_START_OFFSET = 1U;
 constexpr uint32_t RECONCILE_REQUIRED_OFFSET = 2U;
 constexpr uint32_t PLAN_STORAGE = 16400;
@@ -70,6 +80,12 @@ __simt_callee__ inline int32_t ExclusiveScan(int32_t value, __ubuf__ int32_t* to
     return (warp == 0 ? 0 : totals[warp - 1]) + inclusive - value;
 }
 
+// RESET_DESCRIPTOR=false 只用于 4 路 NORMAL：同一个 (row,half) 的两个 sub 是两个
+// block，谁先谁后没有保证。descriptor 的 16B 复位若留在每个 block 的入口，就会出
+// 「sub0 复位 → sub0 原子加 → sub1 复位（清零）」的竞态，故 4 路的复位统一挪到
+// Prepare 阶段（末尾已有 grid SyncAll），这里只跳过复位，body/control/status/table
+// 的初始化保留（两个 sub 写相同值，幂等）。
+template <bool RESET_DESCRIPTOR = true>
 __simt_callee__ inline void InitializePlan(
     __gm__ int16_t* membership, __gm__ int32_t* indices,
     __gm__ int32_t* table, __gm__ int32_t* lengths, __gm__ int32_t* status,
@@ -94,12 +110,18 @@ __simt_callee__ inline void InitializePlan(
             if (!compact) { indices[row_base + i] = INVALID; }
         }
     }
-    if (tid == 0) {
+    if (RESET_DESCRIPTOR && tid == 0) {
         membership[membership_base + plan_descriptor + half * 16] = 0;
         membership[membership_base + plan_descriptor + half * 16 + 1] = PLAN_MISS_READY;
         membership[membership_base + plan_descriptor + half * 16 + 2] = 0;
         membership[membership_base + plan_descriptor + half * 16 + 3] = 0;
         membership[membership_base + plan_descriptor + half * 16 + 4] = 0;
+        // 2 路没有 Prepare 预载，descriptor 的 [5..15] 此前从未写过，会给
+        // membership（at::empty）留下未初始化内容 —— 图模式 replay 下实测是脏值，
+        // eager 只是碰巧为零。整块 16 字都要复位，产物才与 4 路/2 路可比特。
+        for (uint32_t w = 5U; w < 16U; ++w) {
+            membership[membership_base + plan_descriptor + half * 16 + w] = 0;
+        }
     }
     if (half != 0) {
         return;
@@ -138,8 +160,10 @@ __simt_callee__ inline void InitializePlan(
     }
 }
 
-// One block owns a flattened query half. The forward index is read-only:
-// repeated misses allocate different slots from disjoint free-list segments.
+// One block owns a flattened query half (2-way, LANES=4) or a half-sub
+// (4-way, LANES=2). The forward index is read-only: repeated misses allocate
+// different slots from disjoint free-list segments.
+template <uint32_t LANES>
 __simt_callee__ inline void ProcessSegment(
     __gm__ int32_t* index, __gm__ int32_t* reverse,
     __gm__ int32_t* free_slots, __gm__ int32_t* free_head,
@@ -150,7 +174,7 @@ __simt_callee__ inline void ProcessSegment(
     __gm__ int32_t* attention_slots, __gm__ int16_t* membership,
     __gm__ int32_t* plan_indices, __gm__ int32_t* plan_table,
     __gm__ int32_t* plan_lengths, __gm__ int32_t* plan_status,
-    __ubuf__ int32_t* scratch, uint32_t row, uint32_t half,
+    __ubuf__ int32_t* scratch, uint32_t row, uint32_t half, uint32_t sub,
     uint32_t pool_capacity, uint32_t index_width,
     uint32_t rows_per_request, uint32_t slot_count,
     uint32_t free_slot_count, uint32_t head_stride,
@@ -158,6 +182,9 @@ __simt_callee__ inline void ProcessSegment(
     uint32_t write_host, const __ubuf__ int32_t* prediction_observed = nullptr,
     __gm__ int16_t* leader_membership = nullptr)
 {
+    constexpr uint32_t QUERY_SUB = LANES * THREADS;                    // 1024 / 512
+    constexpr uint32_t SUB_COUNT = QUERY_HALF / QUERY_SUB;             // 1 / 2
+    constexpr uint32_t FREE_SLOT_SUB = FREE_PER_HALF / SUB_COUNT;      // 1024 / 512
     const bool compact = (prepare_mode & 4U) != 0U;
     const uint32_t lookup_phase = (prepare_mode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK;
     const uint32_t plan_storage = compact ? 2096U : PLAN_STORAGE;
@@ -165,7 +192,7 @@ __simt_callee__ inline void ProcessSegment(
     const uint32_t plan_descriptor = compact ? 0U : PLAN_MISS_DESCRIPTOR;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t row_in_request = row % rows_per_request;
-    const uint32_t lane_begin = half * QUERY_HALF + tid * LANES;
+    const uint32_t lane_begin = half * QUERY_HALF + sub * QUERY_SUB + tid * LANES;
     const uint64_t row_base = static_cast<uint64_t>(row) * QUERY_WIDTH;
     const int32_t pool = pool_indices[row];
     const int32_t mode = modes[row];
@@ -182,13 +209,13 @@ __simt_callee__ inline void ProcessSegment(
         ((current_position / page_size) % 2U) * 2U * page_size + current_position % page_size :
         slot_count + row_in_request;
     if (has_plan) {
-        InitializePlan(membership, plan_indices, plan_table, plan_lengths, plan_status,
+        InitializePlan<SUB_COUNT == 1U>(membership, plan_indices, plan_table, plan_lengths, plan_status,
             static_cast<uint32_t>(plan_token), pool, half, cache_stride,
             tail_starts[row] + static_cast<int32_t>(row_in_request),
             current_slot, write_host != 0U && sparse,
             !sparse && mode != DENSE_ROW_MODE, compact);
         if (leader_membership != nullptr) {
-            InitializePlan(leader_membership, plan_indices, plan_table, plan_lengths, plan_status,
+            InitializePlan<true>(leader_membership, plan_indices, plan_table, plan_lengths, plan_status,
                 static_cast<uint32_t>(plan_token), pool, half, cache_stride,
                 tail_starts[row] + static_cast<int32_t>(row_in_request),
                 current_slot, write_host != 0U && sparse,
@@ -223,9 +250,9 @@ __simt_callee__ inline void ProcessSegment(
     const uint64_t index_base = static_cast<uint64_t>(pool) * index_width;
     const uint64_t reverse_base = static_cast<uint64_t>(pool) * slot_count;
     const uint64_t free_base = static_cast<uint64_t>(pool) * free_slot_count +
-        row_in_request * FREE_PER_ROW + half * FREE_PER_HALF;
+        row_in_request * FREE_PER_ROW + half * FREE_PER_HALF + sub * FREE_SLOT_SUB;
     const uint64_t head_offset = static_cast<uint64_t>(pool) * head_stride +
-        (row_in_request * 2U + half) * HEAD_SEGMENT;
+        (row_in_request * 2U + half) * HEAD_SEGMENT + sub * FREE_HEAD_SUB_STRIDE;
     int32_t query[LANES], observed[LANES], eligible[LANES];
     bool leader_ready[LANES];
     int32_t predicted_count = 0;
@@ -235,7 +262,7 @@ __simt_callee__ inline void ProcessSegment(
         query[j] = token;
         const bool history = token >= 0 && static_cast<uint32_t>(token) < index_width && token < tail;
         observed[j] = prediction_observed != nullptr
-            ? prediction_observed[tid * LANES + j]
+            ? prediction_observed[sub * QUERY_SUB + tid * LANES + j]
             : (history ? index[index_base + static_cast<uint32_t>(token)] : INVALID);
         const uint32_t observed_state = static_cast<uint32_t>(observed[j]);
         if (lookup_phase != LOOKUP_PHASE_NORMAL &&
@@ -257,8 +284,8 @@ __simt_callee__ inline void ProcessSegment(
     const int32_t prefix = ExclusiveScan(count, totals);
     const int32_t total = totals[WARPS - 1U];
     const int32_t head = free_head[head_offset];
-    const int32_t available = head >= 0 && head < static_cast<int32_t>(FREE_PER_HALF)
-        ? static_cast<int32_t>(FREE_PER_HALF) - head : 0;
+    const int32_t available = head >= 0 && head < static_cast<int32_t>(FREE_SLOT_SUB)
+        ? static_cast<int32_t>(FREE_SLOT_SUB) - head : 0;
     const int32_t budget = total < available ? total : available;
     int32_t ordinal = prefix;
     for (uint32_t j = 0; j < LANES; ++j) {
@@ -318,7 +345,7 @@ __simt_callee__ inline void ProcessSegment(
             const uint64_t descriptor = static_cast<uint64_t>(plan_token) * plan_storage +
                 plan_descriptor + half * 16U;
             const bool safe = prepare_mode != 0U && head >= 0 &&
-                head <= static_cast<int32_t>(FREE_PER_HALF) && budget == total;
+                head <= static_cast<int32_t>(FREE_SLOT_SUB) && budget == total;
             if (leader_membership != nullptr) {
                 leader_membership[descriptor] = static_cast<int16_t>(budget);
                 leader_membership[descriptor + 1U] = safe ? PLAN_MISS_READY : 0;
@@ -326,11 +353,37 @@ __simt_callee__ inline void ProcessSegment(
                 leader_membership[descriptor + 3U] = 0;
                 leader_membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
             }
-            membership[descriptor] = static_cast<int16_t>(budget + predicted_total);
-            membership[descriptor + 1U] = safe ? PLAN_MISS_READY : 0;
-            membership[descriptor + 2U] = 0;
-            membership[descriptor + 3U] = 0;
-            membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
+            if constexpr (SUB_COUNT == 1U) {
+                membership[descriptor] = static_cast<int16_t>(budget + predicted_total);
+                membership[descriptor + 1U] = safe ? PLAN_MISS_READY : 0;
+                membership[descriptor + 2U] = 0;
+                membership[descriptor + 3U] = 0;
+                membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
+            } else {
+                // 4 路：descriptor 的前 4 字节当成一个 int32（低 16 = 计数、
+                // 高 16 = 状态）。复位已由 Prepare 完成（它末尾有 grid SyncAll，
+                // 且此时全部 block 常驻）。
+                //
+                // 计数与状态必须放进**同一次**原子加：若计数走原子加、状态走普通
+                // 写，后者的字节可能正好落在前者 RMW 的读-写窗口里被丢弃（两个 sub
+                // 是并发 block），不安全 sub 的清零就白写了，C8 的 allHits 会误判。
+                //   计数：+budget（<=512，两 sub 相加 <=1024，不进位到高 16 位）
+                //   状态：安全加 0；不安全加 -READY，把高 16 位 READY 变成 0
+                //         （两 sub 都不安全时再减一次变负，仍 != READY）。
+                // 低 16 位与高 16 位各自独立，结果与先后顺序无关，READY 只降不升。
+                int32_t delta = budget;
+                if (!safe) {
+                    delta -= static_cast<int32_t>(
+                        static_cast<uint32_t>(PLAN_MISS_READY) << 16);
+                }
+                if (delta != 0) {
+                    asc_atomic_add(reinterpret_cast<__gm__ int32_t*>(
+                        membership + descriptor), delta);
+                }
+                membership[descriptor + 2U] = 0;
+                membership[descriptor + 3U] = 0;
+                membership[descriptor + 4U] = PLAN_SHARED_PREFETCH_READY;
+            }
         }
     }
 }
@@ -554,10 +607,13 @@ __simt_vf__ __launch_bounds__(THREADS) inline void Run(
     uint32_t rows_per_request, uint32_t slot_count,
     uint32_t free_slot_count, uint32_t head_stride,
     uint32_t plan_tokens, uint32_t cache_stride, uint32_t prepare_mode,
-    uint32_t write_host, __gm__ int16_t* leader_membership, uint32_t core_index, uint32_t core_count)
+    uint32_t write_host, __gm__ int16_t* leader_membership,
+    uint32_t sub_count, uint32_t core_index, uint32_t core_count)
 {
     if (((prepare_mode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK) ==
         LOOKUP_PHASE_PREDICT) {
+        // 4 路只在 NORMAL 下启用（host tiling 保证），PREDICT 恒 2 路：
+        // 预测要逐 request 快照（本函数下面的分支），且快照数量按整 half 计。
         // Match A3's request-local snapshot: every row probes a half before
         // any row publishes that half's pending entries. Half one then sees
         // half zero's canonical reservations. A flattened job loop can split
@@ -586,12 +642,12 @@ __simt_vf__ __launch_bounds__(THREADS) inline void Run(
                 }
                 asc_syncthreads();
                 for (uint32_t q = 0U; q < rows_per_request; ++q) {
-                    ProcessSegment(index, reverse, free_slots, free_head,
+                    ProcessSegment<LANES_2WAY>(index, reverse, free_slots, free_head,
                         pool_indices, topk, modes, tail_starts,
                         resident_tail_starts, plan_rows, resident_slots,
                         miss_mask, attention_slots, membership, plan_indices,
                         plan_table, plan_lengths, plan_status, scratch,
-                        group * rows_per_request + q, half, pool_capacity,
+                        group * rows_per_request + q, half, 0U, pool_capacity,
                         index_width, rows_per_request, slot_count,
                         free_slot_count, head_stride, plan_tokens, cache_stride,
                         prepare_mode, write_host, observed + q * QUERY_HALF);
@@ -602,14 +658,32 @@ __simt_vf__ __launch_bounds__(THREADS) inline void Run(
         }
         return;
     }
-    for (uint32_t job = core_index; job < num_rows * 2U; job += core_count) {
-        ProcessSegment(index, reverse, free_slots, free_head, pool_indices, topk,
-            modes, tail_starts, resident_tail_starts, plan_rows, resident_slots,
-            miss_mask, attention_slots, membership, plan_indices, plan_table,
-            plan_lengths, plan_status, scratch, job / 2U, job % 2U,
-            pool_capacity, index_width, rows_per_request, slot_count,
-            free_slot_count, head_stride, plan_tokens, cache_stride,
-            prepare_mode, write_host, nullptr, leader_membership);
+    // NORMAL：2 路时一个 block 吃一条 half；4 路时 (row,half) 的两个 sub 各一个
+    // block，free 段与段头子段互不相交（见 FREE_HEAD_SUB_STRIDE 的注释）。
+    const uint32_t core_split = sub_count * 2U;
+    for (uint32_t job = core_index; job < num_rows * core_split; job += core_count) {
+        const uint32_t row = job / core_split;
+        const uint32_t half = (job % core_split) / sub_count;
+        const uint32_t sub = job % sub_count;
+        // LANES 必须是编译期参数（每线程数组进寄存器），运行期的 sub_count
+        // 在这里选一个编译期实例。sub_count 对整个 launch 一致。
+        if (sub_count == 1U) {
+            ProcessSegment<LANES_2WAY>(index, reverse, free_slots, free_head, pool_indices, topk,
+                modes, tail_starts, resident_tail_starts, plan_rows, resident_slots,
+                miss_mask, attention_slots, membership, plan_indices, plan_table,
+                plan_lengths, plan_status, scratch, row, half, 0U,
+                pool_capacity, index_width, rows_per_request, slot_count,
+                free_slot_count, head_stride, plan_tokens, cache_stride,
+                prepare_mode, write_host, nullptr, leader_membership);
+        } else {
+            ProcessSegment<LANES_4WAY>(index, reverse, free_slots, free_head, pool_indices, topk,
+                modes, tail_starts, resident_tail_starts, plan_rows, resident_slots,
+                miss_mask, attention_slots, membership, plan_indices, plan_table,
+                plan_lengths, plan_status, scratch, row, half, sub,
+                pool_capacity, index_width, rows_per_request, slot_count,
+                free_slot_count, head_stride, plan_tokens, cache_stride,
+                prepare_mode, write_host, nullptr, leader_membership);
+        }
     }
 }
 

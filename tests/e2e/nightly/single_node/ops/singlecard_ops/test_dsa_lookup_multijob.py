@@ -120,3 +120,55 @@ def test_dynamic_lookup_multijob_misses(batch, graph_mode, async_maintain):
     finally:
         if graph is not None:
             graph.reset()
+
+
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_dsa_maintain_update_only_preserves_free_lists(graph_mode):
+    if not hasattr(torch.ops._C_ascend, "dsa_maintain"):
+        if not enable_custom_op():
+            pytest.skip("custom ops are unavailable")
+    torch.npu.set_device(0)
+    options = {"dtype": torch.int32, "device": "npu"}
+    slots = RESIDENT_SLOTS + QUERY_ROWS * TOPK
+    index = torch.full((1, INDEX_WIDTH), -1, **options)
+    reverse = torch.full((1, slots), -1, **options)
+    free = (
+        torch.arange(QUERY_ROWS, **options)[:, None, None] * HALF_TOPK
+        + torch.arange(2, **options)[None, :, None] * (slots // 2)
+        + torch.arange(HALF_TOPK, **options)[None, None, :]
+        + RESIDENT_SLOTS // 2
+    ).flatten()[None]
+    heads = torch.zeros((1, QUERY_ROWS * 2 * FREE_HEAD_STRIDE), **options)
+    allocated_slot, token = RESIDENT_SLOTS // 2, 123
+    reverse[0, allocated_slot] = token
+    heads[0, 0] = 1
+    pools = torch.zeros(QUERY_ROWS, **options)
+    resident = torch.full((QUERY_ROWS, TOPK), -1, **options)
+    resident[0, 0] = allocated_slot
+    modes = torch.zeros(QUERY_ROWS, **options)
+    modes[0] = 3  # Metadata-only consumer: payload ownership stays with SFA.
+    saved_free, saved_heads = free.clone(), heads.clone()
+
+    def commit():
+        torch.ops._C_ascend.dsa_maintain(
+            index, reverse, free, heads, pools, resident, modes, QUERY_ROWS, 0, QUERY_ROWS - 1, True
+        )
+
+    graph = None
+    try:
+        if graph_mode:
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                commit()
+            for _ in range(3):
+                graph.replay()
+        else:
+            commit()
+        torch.npu.synchronize()
+        assert int(index[0, token].cpu()) == allocated_slot
+        assert int(reverse[0, allocated_slot].cpu()) == token
+        torch.testing.assert_close(free, saved_free, rtol=0, atol=0)
+        torch.testing.assert_close(heads, saved_heads, rtol=0, atol=0)
+    finally:
+        if graph is not None:
+            graph.reset()

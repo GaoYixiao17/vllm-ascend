@@ -19,6 +19,7 @@ aclnnDsaMaintainGetWorkspaceSize(
     int64_t numRequests,
     int64_t evictionSeed,
     int64_t mtp,
+    int64_t updateOnly,
     aclTensor* tokenPositionToResidentSlotOut,
     aclTensor* residentSlotToTokenPositionOut,
     aclTensor* freeResidentSlotsOut,

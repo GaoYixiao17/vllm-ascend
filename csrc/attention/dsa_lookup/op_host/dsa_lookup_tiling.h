@@ -10,6 +10,7 @@ TILING_DATA_FIELD_DEF(uint32_t, poolCapacity);
 TILING_DATA_FIELD_DEF(uint32_t, indexWidth);
 TILING_DATA_FIELD_DEF(uint32_t, rowsPerRequest);
 TILING_DATA_FIELD_DEF(uint32_t, rowsPerGroup);
+TILING_DATA_FIELD_DEF(uint32_t, subCount);
 TILING_DATA_FIELD_DEF(uint32_t, slotCount);
 TILING_DATA_FIELD_DEF(uint32_t, freeSlotCount);
 TILING_DATA_FIELD_DEF(uint32_t, freeHeadStride);

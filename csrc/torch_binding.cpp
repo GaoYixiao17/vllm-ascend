@@ -3217,7 +3217,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "             Tensor(b!) resident_slot_to_token_position,"
         "             Tensor(c!) free_resident_slots, Tensor(d!) free_list_state,"
         "             Tensor request_pool_indices, Tensor resident_slots,"
-        "             Tensor request_modes, int num_requests, int eviction_seed, int mtp)"
+        "             Tensor request_modes, int num_requests, int eviction_seed, int mtp,"
+        "             bool update_only=False)"
         " -> (Tensor(a!), Tensor(b!), Tensor(c!), Tensor(d!))"
     );
     ops.impl("dsa_maintain", torch::kPrivateUse1, &vllm_ascend::dsa_maintain);
@@ -3227,7 +3228,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                        Tensor resident_slot_to_token_position,"
         "                        Tensor free_resident_slots, Tensor free_list_state,"
         "                        Tensor request_pool_indices, Tensor resident_slots,"
-        "                        Tensor request_modes, int num_requests, int eviction_seed, int mtp)"
+        "                        Tensor request_modes, int num_requests, int eviction_seed, int mtp,"
+        "                        bool update_only=False)"
         " -> (Tensor, Tensor, Tensor, Tensor)"
     );
     ops.impl("dsa_maintain_functional", torch::kPrivateUse1, &vllm_ascend::dsa_maintain_functional);

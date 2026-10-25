@@ -1441,3 +1441,141 @@ def test_last_accepted_token_commits_full_block_without_another_decode(dtype, in
     initial[127].fill_(85)
     torch.testing.assert_close(host[3], initial, rtol=0, atol=0)
     assert dirty.cpu().tolist() == [[0, 0]]
+
+
+def _normal_turbo_lookup_state(query_rows, batch, hits_per_half):
+    """Build deterministic input for both four-way and grouped vector Lookup."""
+    assert enable_custom_op()
+    torch.npu.set_device(0)
+    width, half, resident = 2048, 1024, 8192
+    slots = resident + query_rows * width
+    options = {"dtype": torch.int32, "device": "npu"}
+    index = torch.full((batch, 131072), -1, **options)
+    reverse = torch.full((batch, slots), -1, **options)
+    free = (
+        (
+            torch.arange(query_rows, **options)[:, None, None] * half
+            + torch.arange(2, **options)[None, :, None] * (slots // 2)
+            + torch.arange(half, **options)[None, None, :]
+            + resident // 2
+        )
+        .flatten()[None]
+        .repeat(batch, 1)
+    )
+    heads = torch.zeros((batch, query_rows * 32), **options)
+    if hits_per_half:
+        tokens = torch.arange(resident, **options)
+        locations = torch.cat((tokens[: resident // 2], tokens[resident // 2 :] + query_rows * half))
+        index[:, :resident] = locations
+        reverse[:, locations.long()] = tokens
+    queries = torch.empty((batch * query_rows, width), dtype=torch.int32)
+    for request in range(batch):
+        for row in range(query_rows):
+            for part in range(2):
+                values = torch.arange(half, dtype=torch.int32) + 20000 + row * width + part * half + request * 100
+                values[:hits_per_half] = (torch.arange(hits_per_half) + row * 607) % (resident // 2) + part * (
+                    resident // 2
+                )
+                queries[request * query_rows + row, part * half : (part + 1) * half] = values
+    queries = queries.npu()
+    ids = torch.arange(1, batch + 1, dtype=torch.int64, device="npu").flip(0).contiguous()
+    lengths = torch.full((batch,), 65536, **options)
+    cumulative = torch.arange(1, batch + 1, **options) * query_rows
+    table = torch.arange(528, **options)[None].repeat(batch, 1)
+    state = (index, reverse, free, heads)
+
+    def lookup():
+        return torch.ops._C_ascend.dsa_lookup_prepare_plan(
+            *state, queries, ids, lengths, cumulative, table, query_rows - 1, slots + 384, False, False, True, 0
+        )
+
+    return SimpleNamespace(
+        state=state,
+        queries=queries,
+        ids=ids,
+        lookup=lookup,
+        rows=batch * query_rows,
+        slots=slots,
+        query_rows=query_rows,
+    )
+
+
+def _assert_normal_turbo_plan(state, output):
+    slots, membership, packed = [tensor.cpu() for tensor in output]
+    reverse = state.state[1].cpu()
+    queries = state.queries.cpu()
+    pools = packed[state.rows * 2048 : state.rows * 2048 + state.rows]
+    for row, pool in enumerate(pools.tolist()):
+        body = membership[row, 32:2080].int()
+        if pool < 0:
+            assert not bool(body.any())
+            continue
+        assert bool(((slots[row] >= 0) & (slots[row] < state.slots)).all())
+        torch.testing.assert_close(body.abs() - 1, slots[row], rtol=0, atol=0)
+        torch.testing.assert_close(reverse[pool, slots[row].long()] & ((1 << 30) - 1), queries[row], rtol=0, atol=0)
+        for half in range(2):
+            assert int(membership[row, half * 16]) == int((body[half * 1024 : (half + 1) * 1024] < 0).sum())
+
+
+def _maintain_normal_turbo_plan(state, output):
+    offset = state.rows * 2048
+    pools = output[2][offset : offset + state.rows]
+    modes = output[2][offset + state.rows * 5 : offset + state.rows * 6]
+    torch.ops._C_ascend.dsa_maintain(*state.state, pools, output[0], modes, state.rows, 0, state.query_rows - 1)
+
+
+@pytest.mark.parametrize("query_rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("batch", [1, 3, 12, 32])
+@pytest.mark.parametrize("hits_per_half", [0, 921, 1024])
+def test_normal_turbo_lookup_lane_slices(query_rows, batch, hits_per_half):
+    """History masks and miss scratch must survive both 512- and 1024-lane paths."""
+    state = _normal_turbo_lookup_state(query_rows, batch, hits_per_half)
+    original_index = state.state[0].clone()
+    output = state.lookup()
+    torch.npu.synchronize()
+    _assert_normal_turbo_plan(state, output)
+    torch.testing.assert_close(state.state[0], original_index, rtol=0, atol=0)
+    if query_rows > 1 and batch == 1 and hits_per_half == 0:
+        # These small requests must actually exercise both four-way sub heads.
+        assert bool((state.state[3][:, 8::16].cpu() == 512).all())
+    _maintain_normal_turbo_plan(state, output)
+    torch.npu.synchronize()
+    index, reverse, free, _ = [tensor.cpu() for tensor in state.state]
+    for pool in range(batch):
+        tokens = torch.where(index[pool] >= 0)[0]
+        torch.testing.assert_close(
+            reverse[pool, index[pool, tokens].long()] & ((1 << 30) - 1), tokens.int(), rtol=0, atol=0
+        )
+        assert free[pool].unique().numel() == free.shape[1]
+        assert bool((reverse[pool, free[pool].long()] == -1).all())
+
+
+@pytest.mark.parametrize("query_rows", [1, 2, 3, 4])
+def test_normal_turbo_lookup_changed_input_graph(query_rows):
+    state = _normal_turbo_lookup_state(query_rows, 2, 0)
+    initial = [tensor.clone() for tensor in state.state]
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = state.lookup()
+        _maintain_normal_turbo_plan(state, output)
+    torch.npu.synchronize()
+    for tensor, original in zip(state.state, initial):
+        tensor.copy_(original)
+    for _ in range(4):
+        state.queries.add_(2048)
+        graph.replay()
+        torch.npu.synchronize()
+        _assert_normal_turbo_plan(state, output)
+    state.ids.zero_()
+    previous = [tensor.cpu().clone() for tensor in state.state]
+    graph.replay()
+    torch.npu.synchronize()
+    for tensor, original in zip(state.state, previous):
+        torch.testing.assert_close(tensor.cpu(), original, rtol=0, atol=0)
+    state.ids.copy_(torch.tensor([2, 1], dtype=torch.int64, device="npu"))
+    for tensor, original in zip(state.state, initial):
+        tensor.copy_(original)
+    graph.replay()
+    torch.npu.synchronize()
+    _assert_normal_turbo_plan(state, output)
+    graph.reset()

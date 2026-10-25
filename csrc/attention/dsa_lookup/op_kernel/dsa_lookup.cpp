@@ -21,6 +21,10 @@ constexpr uint32_t INDEX_TILE_LEN = 1U << INDEX_TILE_BITS;
 constexpr uint32_t MAX_QUERY_ROWS = 4U;
 constexpr uint32_t MAX_METADATA_ROWS = 512U;
 constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B cache line（16 int32）
+// 4 路：同一 (row,half) 的两个 sub 各占 8 int32 = 32B 子段，sub0 写 +0、sub1 写 +8。
+// 与 maintain 的 RebuildFreeListHalf 写 sub1 计数（head + 8）是同一个常数。
+// CLOCK 游标在 +6/+7，落在 sub0 的 32B 内（maintain 专用，lookup 只 RMW 不改）。
+constexpr uint32_t FREE_HEAD_SUB_STRIDE = 8U;
 constexpr uint32_t PREDICTION_START_OFFSET = 1U;
 constexpr uint32_t RECONCILE_REQUIRED_OFFSET = 2U;
 constexpr uint32_t PLAN_STORAGE = 16400U;
@@ -78,6 +82,7 @@ public:
                                 uint32_t slotCount,
                                 uint32_t freeSlotCount,
                                 uint32_t freeHeadStride,
+                                uint32_t subCount,
                                 TPipe* pipe)
     {
         planTokens_ = planTokens;
@@ -98,6 +103,9 @@ public:
         slotCount_ = slotCount;
         freeSlotCount_ = freeSlotCount;
         freeHeadStride_ = freeHeadStride;
+        // 每个 (row,half) 由几个 block 分摊：1 = 2 路（A3 全部、A5 的 plain/大
+        // batch），2 = 4 路（仅 A5 且 prepare_mode != 0、NORMAL、Q>=2）。
+        subCount_ = subCount;
 
         tokenPositionToResidentSlotGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tokenPositionToResidentSlot),
             static_cast<uint64_t>(poolCapacity_) * indexWidth_);
@@ -416,6 +424,39 @@ public:
                 DrainOutputs();
             }
         }
+        if (subCount_ == 2U && lookupPhase_ == LOOKUP_PHASE_NORMAL && planTokens_ != 0U) {
+            // 4 路 NORMAL：同一个 (row,half) 的两个 sub 是两个 block，descriptor
+            // 的 16B 复位若留在各自入口会产生「sub0 复位→sub0 原子加→sub1 复位」
+            // 的竞态。这里在预载阶段统一复位，末尾的 grid SyncAll 保证它一定排在
+            // 所有 sub 的 asc_atomic_add 之前。PREDICT/RECONCILE 不能走这里：
+            // 它们的 descriptor 语义不同（PREDICT 的 budget+predicted_total、
+            // RECONCILE 的 leader membership）。
+            auto packed = planBuf_.Get<int16_t>();
+            Duplicate(packed, static_cast<int16_t>(0), QUERY_HALF);
+            // Duplicate 走 V 流水，下面的 SetValue 走标量流水：不隔开的话标量写
+            // 会被随后完成的向量清零覆盖（实测量产表现为 descriptor[1] 丢失、
+            // 4 路合并判成 not-ready）。
+            SyncPipelines<HardEvent::V_S>();
+            packed.SetValue(1, PLAN_MISS_READY);
+            // [3] 是 4 路 sub1 的 safe 字（[2]=count1 的搭档）。复位成 READY 是让
+            // 「两个 sub 都不写 descriptor」的空行（padding / 无效 pool）在合并时被判为
+            // safe；真正 unsafe 的 sub 会把它写成 0。
+            packed.SetValue(3, PLAN_MISS_READY);
+            // [4] 与 2 路 WritePlan、A5 SIMT 4 路保持同一编码，合并后 descriptor 与
+            // 2 路逐位可比（它是 C8 SFA 的共享预取就绪字，与路数无关）。
+            packed.SetValue(4, PLAN_SHARED_PREFETCH_READY);
+            // S→MTE3 管标量写，V→MTE3 管 Duplicate 的清零；两个都要，DataCopy
+            // 才读得到完整的 16 字模板。
+            SyncPipelines<HardEvent::S_MTE3>();
+            SyncPipelines<HardEvent::V_MTE3>();
+            for (uint32_t token = GetBlockIdx(); token < planTokens_; token += GetBlockNum()) {
+                const uint64_t base = static_cast<uint64_t>(token) * planStorage_ +
+                    planMissDescriptor_;
+                DataCopy(planMembershipGm_[base], packed, 16U);
+                DataCopy(planMembershipGm_[base + 16U], packed, 16U);
+            }
+            DrainOutputs();
+        }
         PipeBarrier<PIPE_ALL>();
         // Lookup reads other cores' prepared rows and the invalidated state.
         // Every block reaches this once, including blocks without active rows.
@@ -485,6 +526,13 @@ public:
                                              rowsPerGroup_, job / groupCount, allocated);
                 }
             }
+        } else if (subCount_ == 2U) {
+            // 4 路：一个 (row,half) 由两个 block 均分（各 512 lane / 512 条 free 段）。
+            // 前提由 tiling 保证：rowsPerGroup_ == 1，故行号即 job / 4。
+            for (uint32_t job = GetBlockIdx(); job < numRequests_ * 4U; job += GetBlockNum()) {
+                int32_t allocated[MAX_QUERY_ROWS] = {0};
+                ProcessHalf<false>(job / 4U, 1U, (job % 4U) / 2U, allocated, job % 2U);
+            }
         } else {
             // Two vector workers share the request index read, one per physical
             // half. Half ranges and free-list segments never overlap.
@@ -492,6 +540,9 @@ public:
                 int32_t allocated[MAX_QUERY_ROWS] = {0};
                 ProcessHalf<false>(job / 2U * rowsPerGroup_, rowsPerGroup_, job % 2U, allocated);
             }
+        }
+        if (subCount_ == 2U && lookupPhase_ == LOOKUP_PHASE_NORMAL && planTokens_ != 0U) {
+            MergePlanDescriptors();
         }
         PublishScalarState();
     }
@@ -944,17 +995,32 @@ private:
         DrainOutputs();
     }
 
+    // history 里的位置都 < sequenceTail，故 >= ceil(seqTail/16K) 的 tile 不可能被命中。
+    __aicore__ inline uint32_t BoundTileCount(int32_t sequenceTail) const {
+        if (sequenceTail <= 0) { return 1U; }
+        const uint32_t needed =
+            (static_cast<uint32_t>(sequenceTail) + INDEX_TILE_LEN - 1U) >> INDEX_TILE_BITS;
+        return needed < indexTileCount_ ? needed : indexTileCount_;
+    }
+
+    // 4 路把一条 half 的 1024 个 lane 分给两个 sub，lane/lanes 是拼接后的切片。
+    // 调用方保证 lane != 0 时 queryCount == 1（切片跨行不连续）。
+    // tileCount 为 NORMAL 的扫表上界（= 0 表示整表）。
     template <bool DECODE_PENDING>
-    __aicore__ inline void LookupRows(uint32_t firstQuery, uint32_t queryCount, int32_t pool) {
+    __aicore__ inline void LookupRows(uint32_t firstQuery, uint32_t queryCount, int32_t pool,
+                                      uint32_t lane = 0U, uint32_t lanes = QUERY_HALF,
+                                      uint32_t tileCount = 0U) {
         auto indexTile = tokenPositionToResidentSlotBufA_.Get<int32_t>();
         auto indexFloat = indexTile.ReinterpretCast<float>();
-        auto histories = mappedTailBuf_.Get<int32_t>()[firstQuery * QUERY_HALF];
-        auto outputs = outBuf_.Get<int32_t>()[firstQuery * QUERY_HALF];
-        auto delta = deltaBuf_.Get<int32_t>()[firstQuery * QUERY_HALF];
-        auto clamp = clampBuf_.Get<int32_t>()[firstQuery * QUERY_HALF];
-        auto helper = helperBuf_.Get<int32_t>()[firstQuery * QUERY_HALF];
-        auto mask = maskBuf_.Get<uint8_t>()[firstQuery * QUERY_HALF];
-        const uint32_t count = queryCount * QUERY_HALF;
+        auto histories = mappedTailBuf_.Get<int32_t>()[firstQuery * QUERY_HALF + lane];
+        auto outputs = outBuf_.Get<int32_t>()[firstQuery * QUERY_HALF + lane];
+        auto delta = deltaBuf_.Get<int32_t>()[firstQuery * QUERY_HALF + lane];
+        auto clamp = clampBuf_.Get<int32_t>()[firstQuery * QUERY_HALF + lane];
+        auto helper = helperBuf_.Get<int32_t>()[firstQuery * QUERY_HALF + lane];
+        auto mask = maskBuf_.Get<uint8_t>()[firstQuery * QUERY_HALF + lane];
+        const uint32_t count = queryCount * lanes;
+        const uint32_t tiles = tileCount == 0U || tileCount > indexTileCount_
+            ? indexTileCount_ : tileCount;
         const uint64_t indexBase = static_cast<uint64_t>(pool) * indexWidth_;
         // A 16K tile is a power of two. Keep its ID and byte offset in UB
         // across the loop instead of clamping every query for every tile.
@@ -962,13 +1028,17 @@ private:
                    INDEX_TILE_BITS, count);
         ShiftLeft(clamp.ReinterpretCast<uint32_t>(), histories.ReinterpretCast<uint32_t>(),
                   32U - INDEX_TILE_BITS, count);
+        // Short sub-tiles need explicit vector dependencies too.
+        PipeBarrier<PIPE_V>();
         ShiftRight(clamp.ReinterpretCast<uint32_t>(), clamp.ReinterpretCast<uint32_t>(),
                    32U - INDEX_TILE_BITS - 2U, count);
-        for (uint32_t t = 0; t < indexTileCount_; ++t) {
+        PipeBarrier<PIPE_V>();
+        for (uint32_t t = 0; t < tiles; ++t) {
             DataCopy(indexTile, tokenPositionToResidentSlotGm_[indexBase + t * INDEX_TILE_LEN], INDEX_TILE_LEN);
             SyncPipelines<HardEvent::MTE2_V>();
             CompareScalar(mask, helper, static_cast<int32_t>(t), CMPMODE::EQ, count);
             Gather(delta.ReinterpretCast<float>(), indexFloat, clamp.ReinterpretCast<uint32_t>(), 0, count);
+            PipeBarrier<PIPE_V>();
             Select(outputs.ReinterpretCast<float>(), mask, delta.ReinterpretCast<float>(),
                    outputs.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, count);
             PipeBarrier<PIPE_V>();
@@ -995,17 +1065,25 @@ private:
     template <bool PREDICT, bool REUSE_PROBE>
     __aicore__ inline void ProcessMissRows(uint32_t firstRow, uint32_t rowCount, uint32_t half,
         const bool (&active)[MAX_QUERY_ROWS], const int32_t (&rowPools)[MAX_QUERY_ROWS],
-        const int32_t (&tailOffsets)[MAX_QUERY_ROWS], int32_t (&allocatedCounts)[MAX_QUERY_ROWS]) {
+        const int32_t (&tailOffsets)[MAX_QUERY_ROWS], int32_t (&allocatedCounts)[MAX_QUERY_ROWS],
+        uint32_t sub = 0U) {
         auto queries = queryBuf_.Get<int32_t>();
         auto outputs = outBuf_.Get<int32_t>();
         auto histories = mappedTailBuf_.Get<int32_t>();
         auto historyMasks = historyMaskBuf_.Get<uint8_t>();
         auto indexTile = tokenPositionToResidentSlotBufA_.Get<int32_t>();
         auto freeSlots = freeResidentSlotsBuf_.Get<int32_t>();
-        auto misses = missBuf_.Get<int32_t>();
+        auto missBuf = missBuf_.Get<int32_t>();
         auto compactRanks = deltaBuf_.Get<int32_t>();
         auto helper = helperBuf_.Get<int32_t>();
         auto mask = maskBuf_.Get<uint8_t>();
+        // 4 路：本 sub 只吃 (row,half,sub) 的 512 个 lane 与 512 条 free 段；2 路时
+        // lanes == QUERY_HALF、freeSlotSub == FREE_SLOT_HALF，全部偏移退化为 0。
+        const uint32_t lanes = QUERY_HALF / subCount_;
+        const uint32_t freeSlotSub = FREE_SLOT_HALF / subCount_;
+        const uint32_t lane = sub * lanes;
+        const uint32_t freeLocal = sub * freeSlotSub;
+        const uint32_t headSubOffset = sub * FREE_HEAD_SUB_STRIDE;
         int32_t loadedPool = NOT_FOUND;
 
         for (uint32_t q = 0; q < rowCount; ++q) {
@@ -1028,17 +1106,18 @@ private:
             const uint64_t queryBase = static_cast<uint64_t>(row) * QUERY_COUNT + half * QUERY_HALF;
             const uint32_t rowInRequest = row % rowsPerRequest_;
             const uint64_t freeBase = static_cast<uint64_t>(pool) * freeSlotCount_
-                + rowInRequest * FREE_SLOT_PER_ROW + half * FREE_SLOT_HALF;
+                + rowInRequest * FREE_SLOT_PER_ROW + half * FREE_SLOT_HALF + freeLocal;
             const uint64_t headOffset = static_cast<uint64_t>(pool) * freeHeadStride_
-                + (rowInRequest * 2U + half) * FREE_HEAD_SEG_STRIDE;
+                + (rowInRequest * 2U + half) * FREE_HEAD_SEG_STRIDE + headSubOffset;
             int32_t freeHead = freeListStateGm_.GetValue(headOffset);
             const int32_t originalFreeHead = freeHead;
-            int32_t minSlot = static_cast<int32_t>(slotCount_);
-            int32_t maxSlot = NOT_FOUND;
-            auto query = queries[q * QUERY_HALF];
-            auto output = outputs[q * QUERY_HALF];
-            auto history = histories[q * QUERY_HALF];
-            auto historyMask = historyMasks[q * QUERY_HALF];
+            auto query = queries[q * QUERY_HALF + lane];
+            auto output = outputs[q * QUERY_HALF + lane];
+            auto history = histories[q * QUERY_HALF + lane];
+            auto historyMask = historyMasks[q * QUERY_HALF + lane];
+            // Misses are consumed before the next row; this scratch buffer
+            // contains one half, unlike the persistent per-row query buffers.
+            auto misses = missBuf[lane];
             if constexpr (REUSE_PROBE) {
                 // Wrong-half pending slots are usable if the other half also
                 // referenced their canonical payload. Resolve from the local
@@ -1082,7 +1161,7 @@ private:
                 PipeBarrier<PIPE_V>();
             }
             int32_t predictedCount = 0;
-            Duplicate(misses, static_cast<int32_t>(0), QUERY_HALF);
+            Duplicate(misses, static_cast<int32_t>(0), lanes);
             if constexpr (REUSE_PROBE) {
                 const int32_t planToken = planRowsGm_.GetValue(row);
                 if (planToken >= 0 && static_cast<uint32_t>(planToken) < planTokens_) {
@@ -1111,13 +1190,13 @@ private:
                     predictedCount = static_cast<int32_t>(count);
                 }
             }
-            DataCopy(freeSlots, freeResidentSlotsGm_[freeBase], FREE_SLOT_HALF);
+            DataCopy(freeSlots, freeResidentSlotsGm_[freeBase], freeSlotSub);
             SyncPipelines<HardEvent::MTE2_S>();
             SyncPipelines<HardEvent::V_S>();
             uint64_t missCount = 0;
             uint32_t validMissCount = 0U;
-            CreateVecIndex(helper, static_cast<int32_t>(0), QUERY_HALF);
-            CompareScalar(mask, output, NOT_FOUND, CMPMODE::EQ, QUERY_HALF);
+            CreateVecIndex(helper, static_cast<int32_t>(0), lanes);
+            CompareScalar(mask, output, NOT_FOUND, CMPMODE::EQ, lanes);
             PipeBarrier<PIPE_V>();
             GatherMaskParams gatherParams;
             gatherParams.repeatTimes = 1;
@@ -1125,18 +1204,16 @@ private:
             gatherParams.src0RepeatStride = 8;
             gatherParams.src1RepeatStride = 0;
             GatherMask(compactRanks.ReinterpretCast<float>(), helper.ReinterpretCast<float>(),
-                       mask.ReinterpretCast<uint32_t>(), true, QUERY_HALF, gatherParams, missCount);
+                       mask.ReinterpretCast<uint32_t>(), true, lanes, gatherParams, missCount);
             SyncPipelines<HardEvent::V_S>();
             uint32_t missOrdinal = 0U;
-            if (freeHead >= 0 && freeHead < static_cast<int32_t>(FREE_SLOT_HALF)) {
+            if (freeHead >= 0 && freeHead < static_cast<int32_t>(freeSlotSub)) {
                 for (; missOrdinal < static_cast<uint32_t>(missCount); ++missOrdinal) {
                     const uint32_t rank = static_cast<uint32_t>(compactRanks.GetValue(missOrdinal));
                     const int32_t indexId = history.GetValue(rank);
                     if (indexId < 0 || static_cast<uint32_t>(indexId) >= indexWidth_) { continue; }
                     ++validMissCount;
                     const int32_t slot = freeSlots.GetValue(static_cast<uint32_t>(freeHead));
-                    minSlot = slot < minSlot ? slot : minSlot;
-                    maxSlot = slot > maxSlot ? slot : maxSlot;
                     if constexpr (PREDICT) {
                         indexTile.SetValue(static_cast<uint32_t>(slot),
                                            EncodePendingReverse(indexId));
@@ -1157,7 +1234,7 @@ private:
                     ++freeHead;
                     misses.SetValue(rank, static_cast<int32_t>(1));
                     output.SetValue(rank, slot);
-                    if (freeHead >= static_cast<int32_t>(FREE_SLOT_HALF)) {
+                    if (freeHead >= static_cast<int32_t>(freeSlotSub)) {
                         ++missOrdinal;
                         break;
                     }
@@ -1176,42 +1253,71 @@ private:
             }
             SyncPipelines<HardEvent::S_MTE3>();
             if (freeHead != originalFreeHead) {
-                WriteAllocatedSlots(slotBase, static_cast<uint32_t>(minSlot),
-                                    static_cast<uint32_t>(maxSlot) + 1U, indexTile, freeSlots);
+                // 按 free 段的「组」逐段回写 slot->token，不能再用 [minSlot, maxSlot] 凸包。
+                //
+                // maintain 的 free 段按槽号空间二分填：idx ∈ [0,512) 是本 (row,half) 的低位
+                // 空洞、[512,1024) 是高位。两组的槽号被**别的行**的槽隔开，凸包会扫过那些行
+                // 本步刚分配的槽，用本核 UB 底稿把它们打回旧值（实测整片 1024 槽错成 −1、
+                // 且随核的写序漂移）。按 512 组切开后每组是自己的连续槽号区间，与其它核
+                // 的区间两两不相交。
+                //
+                // 512 与 maintain 的 sub_span = FREE_SLOT_HALF/2 是同一个常数，与路数无关：
+                // 2 路时本核可能横跨两组，故这里必须循环；rows==1 的 rank 填段同样满足
+                // 「组内槽号升序」的不变量（空洞按槽号升序扫描、按 rank 落位）。
+                const uint32_t groupSpan = FREE_SLOT_HALF / 2U;   // 512，同 maintain 的 sub_span
+                uint32_t cursor = static_cast<uint32_t>(originalFreeHead);
+                const uint32_t consumedEnd = static_cast<uint32_t>(freeHead);
+                while (cursor < consumedEnd) {
+                    uint32_t groupEnd = (cursor / groupSpan + 1U) * groupSpan;
+                    if (groupEnd > consumedEnd) { groupEnd = consumedEnd; }
+                    const uint32_t lo = static_cast<uint32_t>(freeSlots.GetValue(cursor));
+                    const uint32_t end = static_cast<uint32_t>(
+                        freeSlots.GetValue(groupEnd - 1U)) + 1U;   // 右开
+                    if (end > lo) {
+                        // 残块暂存用 compactRanks（deltaBuf_）：它在本 q 的 miss rank 扫描后
+                        // 已经死掉，下一轮会被 GatherMask 重新填满；不能拿 freeSlots 兼作
+                        // 暂存，否则会覆盖后面组还要读的 free 条目。
+                        WriteAllocatedSlots(slotBase, lo, end, indexTile, compactRanks);
+                    }
+                    // 各组共用一个暂存区：等 MTE3 把上一组的残块读完再写下一组。
+                    DrainOutputs();
+                    cursor = groupEnd;
+                }
             }
             SyncPipelines<HardEvent::S_V>();
             const uint32_t page = TailPageSize();
             if (page != 0U) {
-                Duplicate(compactRanks, static_cast<int32_t>(2U * page - 1U), QUERY_HALF);
+                Duplicate(compactRanks, static_cast<int32_t>(2U * page - 1U), lanes);
                 PipeBarrier<PIPE_V>();
                 And(helper.ReinterpretCast<uint16_t>(), query.ReinterpretCast<uint16_t>(),
-                    compactRanks.ReinterpretCast<uint16_t>(), QUERY_HALF * 2U);
-                Duplicate(compactRanks, static_cast<int32_t>(page), QUERY_HALF);
+                    compactRanks.ReinterpretCast<uint16_t>(), lanes * 2U);
+                Duplicate(compactRanks, static_cast<int32_t>(page), lanes);
                 PipeBarrier<PIPE_V>();
                 And(compactRanks.ReinterpretCast<uint16_t>(), query.ReinterpretCast<uint16_t>(),
-                    compactRanks.ReinterpretCast<uint16_t>(), QUERY_HALF * 2U);
+                    compactRanks.ReinterpretCast<uint16_t>(), lanes * 2U);
                 PipeBarrier<PIPE_V>();
-                Add(helper, helper, compactRanks, QUERY_HALF);
+                Add(helper, helper, compactRanks, lanes);
                 PipeBarrier<PIPE_V>();
-                Adds(helper, helper, static_cast<int32_t>(slotCount_), QUERY_HALF);
+                Adds(helper, helper, static_cast<int32_t>(slotCount_), lanes);
             } else {
-                Adds(helper, query, tailOffsets[q], QUERY_HALF);
+                Adds(helper, query, tailOffsets[q], lanes);
             }
             PipeBarrier<PIPE_V>();
             Select(history.ReinterpretCast<float>(), historyMask,
                    output.ReinterpretCast<float>(), helper.ReinterpretCast<float>(),
-                   SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+                   SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
             allocatedCounts[q] = freeHead - originalFreeHead;
             if (planTokens_ != 0U) {
                 WritePlan(row, half, query, history, misses, allocatedCounts[q],
                     prepareMode_ != 0U && originalFreeHead >= 0 &&
-                        originalFreeHead <= static_cast<int32_t>(FREE_SLOT_HALF) &&
-                        static_cast<uint32_t>(allocatedCounts[q]) == validMissCount, predictedCount);
+                        originalFreeHead <= static_cast<int32_t>(freeSlotSub) &&
+                        static_cast<uint32_t>(allocatedCounts[q]) == validMissCount, predictedCount,
+                    lane, lanes, sub);
             }
             SyncPipelines<HardEvent::V_MTE3>();
-            DataCopy(residentSlotsGm_[queryBase], output, QUERY_HALF);
-            if (!compactPlan_) { DataCopy(missMaskGm_[queryBase], misses, QUERY_HALF); }
-            if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryBase], history, QUERY_HALF); }
+            DataCopy(residentSlotsGm_[queryBase + lane], output, lanes);
+            if (!compactPlan_) { DataCopy(missMaskGm_[queryBase + lane], misses, lanes); }
+            if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryBase + lane], history, lanes); }
             if constexpr (PREDICT) {
                 if (freeHead != originalFreeHead &&
                     freeListStateGm_.GetValue(
@@ -1221,47 +1327,73 @@ private:
                         -originalFreeHead - 1);
                 }
             }
-            freeListStateGm_.SetValue(headOffset, freeHead);
+            if (subCount_ == 2U) {
+                // 4 路：同一 (row,half) 的 64B head line 由两个 sub 共享，各写自己的 32B。
+                // 标量 SetValue 的脏行是整条 64B，两个核会把对方刚写的半条打回旧值；
+                // MTE3 的 GM 写只落在寻址到的字节上，这里 RMW 本 sub 的 32B（尾槽计数），
+                // 其它字（含 CLOCK 游标 +6/+7）原样带回。
+                if (freeHead != originalFreeHead) {
+                    DrainOutputs();
+                    DataCopy(helper, freeListStateGm_[headOffset], FREE_HEAD_SUB_STRIDE);
+                    SyncPipelines<HardEvent::MTE2_S>();
+                    helper.SetValue(0, freeHead);
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopy(freeListStateGm_[headOffset], helper, FREE_HEAD_SUB_STRIDE);
+                    SyncPipelines<HardEvent::MTE3_V>();
+                }
+            } else {
+                freeListStateGm_.SetValue(headOffset, freeHead);
+            }
         }
     }
 
+    // sub = 4 路下的子块编号（0/1）。2 路时恒 0，lane=0、lanes=QUERY_HALF，行为与改造前逐位一致。
+    // 4 路只在 NORMAL 生效，且要求 rowsPerGroup_ == 1，因此 lane 偏移只与单行查询拼接。
     template <bool PREDICT, bool REUSE_PROBE = false>
     __aicore__ inline void ProcessHalf(uint32_t firstRow, uint32_t rowCount, uint32_t half,
-                                      int32_t (&allocatedCounts)[MAX_QUERY_ROWS]) {
+                                      int32_t (&allocatedCounts)[MAX_QUERY_ROWS],
+                                      uint32_t sub = 0U) {
         DrainOutputs();
+        const uint32_t lanes = QUERY_HALF / subCount_;
+        const uint32_t lane = sub * lanes;
         auto queries = queryBuf_.Get<int32_t>();
         auto outputs = outBuf_.Get<int32_t>();
         auto histories = mappedTailBuf_.Get<int32_t>();
         auto historyMasks = historyMaskBuf_.Get<uint8_t>();
         auto helper = helperBuf_.Get<int32_t>();
-        auto misses = missBuf_.Get<int32_t>();
+        auto misses = missBuf_.Get<int32_t>()[lane];
         auto mask = maskBuf_.Get<uint8_t>();
         bool active[MAX_QUERY_ROWS] = {false};
         int32_t rowPools[MAX_QUERY_ROWS] = {NOT_FOUND, NOT_FOUND, NOT_FOUND, NOT_FOUND};
         int32_t tailOffsets[MAX_QUERY_ROWS] = {0};
+        int32_t seqTails[MAX_QUERY_ROWS] = {0};
         int32_t commonPool = NOT_FOUND;
         bool sharedPool = true;
 
         for (uint32_t q = 0; q < rowCount; ++q) {
             const uint32_t row = firstRow + q;
             const uint64_t queryBase = static_cast<uint64_t>(row) * QUERY_COUNT + half * QUERY_HALF;
-            auto query = queries[q * QUERY_HALF];
-            auto output = outputs[q * QUERY_HALF];
-            auto history = histories[q * QUERY_HALF];
-            auto historyMask = historyMasks[q * QUERY_HALF];
-            Duplicate(history, NOT_FOUND, QUERY_HALF);
+            auto query = queries[q * QUERY_HALF + lane];
+            auto output = outputs[q * QUERY_HALF + lane];
+            auto history = histories[q * QUERY_HALF + lane];
+            auto historyMask = historyMasks[q * QUERY_HALF + lane];
+            Duplicate(history, NOT_FOUND, lanes);
             const int32_t mode = ReadMetadata(requestModesGm_, 0U, row);
             const int32_t pool = ReadMetadata(requestPoolIndicesGm_, 1U, row);
             const bool writesPlanBody = mode == DENSE_ROW_MODE ||
                 (mode == SPARSE_ROW_MODE && pool >= 0 && static_cast<uint32_t>(pool) < poolCapacity_);
+            // 4 路下同一 (row,half) 的两个 sub 都调用这里；非 sparse/dense 行写的是全零空体，
+            // 两个 sub 的写入完全相同且该行不再产生 payload，重复清体是幂等的。descriptor 的
+            // 复位在 InitializeTokenPlan 里按 4 路跳过（改由 Prepare 统一复位）。
             if (planTokens_ != 0U) { InitializePlan(row, half, pool, !writesPlanBody); }
             if (mode != SPARSE_ROW_MODE) {
-                WriteNonSparseRow(queryBase, mode, query, output, misses, history);
+                WriteNonSparseRow(queryBase, mode, query, output, misses,
+                                   history, lane, lanes, sub);
                 DrainOutputs();
                 continue;
             }
             if (pool < 0 || static_cast<uint32_t>(pool) >= poolCapacity_) {
-                WriteInactiveRow(queryBase, output, misses, history);
+                WriteInactiveRow(queryBase, output, misses, history, lane, lanes);
                 DrainOutputs();
                 continue;
             }
@@ -1270,34 +1402,56 @@ private:
             if (commonPool == NOT_FOUND) { commonPool = pool; }
             else if (commonPool != pool) { sharedPool = false; }
             const int32_t sequenceTail = HistoryBoundary(row);
+            seqTails[q] = sequenceTail;
             tailOffsets[q] = ReadMetadata(residentTailBlockStartsGm_, 3U, row) - sequenceTail;
-            DataCopy(query, topkTokenPositionsGm_[queryBase], QUERY_HALF);
+            DataCopy(query, topkTokenPositionsGm_[queryBase + lane], lanes);
             if constexpr (REUSE_PROBE) {
-                DataCopy(output, residentSlotsGm_[queryBase], QUERY_HALF);
+                DataCopy(output, residentSlotsGm_[queryBase + lane], lanes);
             }
             SyncPipelines<HardEvent::MTE2_V>();
-            Adds(helper, query, static_cast<int32_t>(1) - sequenceTail, QUERY_HALF);
-            Relu(helper, helper, QUERY_HALF);
-            CompareScalar(historyMask, helper, static_cast<int32_t>(0), CMPMODE::EQ, QUERY_HALF);
+            // Keep the history mask independent of vector instruction latency.
+            Adds(helper, query, static_cast<int32_t>(1) - sequenceTail, lanes);
             PipeBarrier<PIPE_V>();
-            Duplicate(helper, NOT_FOUND, QUERY_HALF);
+            Relu(helper, helper, lanes);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(historyMask, helper, static_cast<int32_t>(0), CMPMODE::EQ, lanes);
+            PipeBarrier<PIPE_V>();
+            Duplicate(helper, NOT_FOUND, lanes);
+            PipeBarrier<PIPE_V>();
             Select(history.ReinterpretCast<float>(), historyMask, query.ReinterpretCast<float>(),
-                   helper.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
-            if constexpr (!REUSE_PROBE) { Duplicate(output, NOT_FOUND, QUERY_HALF); }
+                   helper.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
+            if constexpr (!REUSE_PROBE) { Duplicate(output, NOT_FOUND, lanes); }
             PipeBarrier<PIPE_V>();
         }
         if (commonPool != NOT_FOUND && !REUSE_PROBE) {
+            // NORMAL 的 history 只含 < sequenceTail 的位置，扫表上界因此可以收紧到
+            // ceil(seqTail / INDEX_TILE_LEN)：更深的 tile 不可能命中，所有 lane 的
+            // tile id 都 >= tileCount。PREDICT/RECONCILE 保留整表上界。
+            uint32_t sharedTiles = indexTileCount_;
+            if constexpr (!PREDICT && !REUSE_PROBE) {
+                int32_t maxTail = 0;
+                for (uint32_t q = 0; q < rowCount; ++q) {
+                    if (active[q] && seqTails[q] > maxTail) { maxTail = seqTails[q]; }
+                }
+                sharedTiles = BoundTileCount(maxTail);
+            }
             if (sharedPool) {
-                LookupRows<PREDICT>(0U, rowCount, commonPool);
+                LookupRows<PREDICT>(0U, rowCount, commonPool, lane, lanes, sharedTiles);
             } else {
                 for (uint32_t q = 0; q < rowCount; ++q) {
-                    if (active[q]) { LookupRows<PREDICT>(q, 1U, rowPools[q]); }
+                    if (active[q]) {
+                        uint32_t tiles = indexTileCount_;
+                        if constexpr (!PREDICT && !REUSE_PROBE) {
+                            tiles = BoundTileCount(seqTails[q]);
+                        }
+                        LookupRows<PREDICT>(q, 1U, rowPools[q], lane, lanes, tiles);
+                    }
                 }
             }
         }
         SyncPipelines<HardEvent::V_S>();
         ProcessMissRows<PREDICT, REUSE_PROBE>(firstRow, rowCount, half, active, rowPools,
-                                 tailOffsets, allocatedCounts);
+                                 tailOffsets, allocatedCounts, sub);
     }
 
     // Each expanded row maps to at most one compact query. The two halves
@@ -1337,15 +1491,21 @@ private:
         } else {
             SyncPipelines<HardEvent::V_S>();
         }
-        packed.SetValue(0, 0);
-        packed.SetValue(1, PLAN_MISS_READY);
-        packed.SetValue(2, static_cast<int16_t>(0));
-        SyncPipelines<HardEvent::S_MTE3>();
-        DataCopy(planMembershipGm_[base + planMissDescriptor_ + half * 16U], packed, 16U);
-        if (lookupPhase_ == LOOKUP_PHASE_RECONCILE) {
-            DataCopy(leaderPlanGm_[base + planMissDescriptor_ + half * 16U], packed, 16U);
+        // 4 路 NORMAL：同一 (row,half) 的两个 sub 都会进到这里，16B 复位一旦各自执行，
+        // 就会和另一个 sub 在 WritePlan 里的计数写交错（实测丢写）。复位统一由
+        // Prepare() 的 plan-token 预载完成，并依赖其末尾的 grid SyncAll 排在所有
+        // sub 的写之前；这里两路都跳过。
+        if (!(subCount_ == 2U && lookupPhase_ == LOOKUP_PHASE_NORMAL)) {
+            packed.SetValue(0, 0);
+            packed.SetValue(1, PLAN_MISS_READY);
+            packed.SetValue(2, static_cast<int16_t>(0));
+            SyncPipelines<HardEvent::S_MTE3>();
+            DataCopy(planMembershipGm_[base + planMissDescriptor_ + half * 16U], packed, 16U);
+            if (lookupPhase_ == LOOKUP_PHASE_RECONCILE) {
+                DataCopy(leaderPlanGm_[base + planMissDescriptor_ + half * 16U], packed, 16U);
+            }
+            DrainOutputs();
         }
-        DrainOutputs();
         if (half != 0U) { return; }
         // Compact payloads and the reserved prefix are consumed only up to
         // the counts published in the descriptors. Resetting the descriptor
@@ -1398,35 +1558,36 @@ private:
 
     __aicore__ inline void WritePlan(uint32_t row, uint32_t half,
         LocalTensor<int32_t>& query, LocalTensor<int32_t>& slots, LocalTensor<int32_t>& misses,
-        int32_t missCount = 0, bool safe = false, int32_t predictedCount = 0) {
+        int32_t missCount = 0, bool safe = false, int32_t predictedCount = 0,
+        uint32_t lane = 0U, uint32_t lanes = QUERY_HALF, uint32_t sub = 0U) {
         const int32_t token = planRowsGm_.GetValue(row);
         if (token < 0 || static_cast<uint32_t>(token) >= planTokens_) { return; }
         auto encoded = helperBuf_.Get<int32_t>();
         auto negative = deltaBuf_.Get<int32_t>();
         auto mask = maskBuf_.Get<uint8_t>();
         auto packed = planBuf_.Get<int16_t>();
-        Adds(encoded, slots, static_cast<int32_t>(1), QUERY_HALF);
+        Adds(encoded, slots, static_cast<int32_t>(1), lanes);
         PipeBarrier<PIPE_V>();
-        Muls(negative, encoded, static_cast<int32_t>(-1), QUERY_HALF);
-        CompareScalar(mask, misses, static_cast<int32_t>(1), CMPMODE::EQ, QUERY_HALF);
+        Muls(negative, encoded, static_cast<int32_t>(-1), lanes);
+        CompareScalar(mask, misses, static_cast<int32_t>(1), CMPMODE::EQ, lanes);
         PipeBarrier<PIPE_V>();
         auto ef = encoded.ReinterpretCast<float>();
         auto nf = negative.ReinterpretCast<float>();
-        Select(ef, mask, nf, ef, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+        Select(ef, mask, nf, ef, SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
         if (!compactPlan_) {
-            CompareScalar(mask, query, NOT_FOUND, CMPMODE::EQ, QUERY_HALF);
-            Duplicate(negative, static_cast<int32_t>(0), QUERY_HALF);
+            CompareScalar(mask, query, NOT_FOUND, CMPMODE::EQ, lanes);
+            Duplicate(negative, static_cast<int32_t>(0), lanes);
             PipeBarrier<PIPE_V>();
-            Select(ef, mask, nf, ef, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+            Select(ef, mask, nf, ef, SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
             PipeBarrier<PIPE_V>();
         }
         PipeBarrier<PIPE_V>();
-        Cast(packed, encoded, RoundMode::CAST_NONE, QUERY_HALF);
+        Cast(packed, encoded, RoundMode::CAST_NONE, lanes);
         if (!compactPlan_) {
-            Duplicate(negative, NOT_FOUND, QUERY_HALF);
+            Duplicate(negative, NOT_FOUND, lanes);
             PipeBarrier<PIPE_V>();
             auto sf = slots.ReinterpretCast<float>();
-            Select(ef, mask, nf, sf, SELMODE::VSEL_TENSOR_TENSOR_MODE, QUERY_HALF);
+            Select(ef, mask, nf, sf, SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
         }
         SyncPipelines<HardEvent::V_MTE3>();
         if (lookupPhase_ == LOOKUP_PHASE_RECONCILE) {
@@ -1439,27 +1600,99 @@ private:
             Cast(packed, encoded, RoundMode::CAST_NONE, QUERY_HALF);
             SyncPipelines<HardEvent::V_MTE3>();
         }
-        DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * planStorage_ + planBegin_ + half * QUERY_HALF], packed, QUERY_HALF);
-        if (!compactPlan_) { DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT + half * QUERY_HALF], encoded, QUERY_HALF); }
+        // 4 路下每个 sub 只写自己那 lanes 个 lane 的 membership / indices 片段。
+        DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * planStorage_ + planBegin_ +
+                                   half * QUERY_HALF + lane], packed, lanes);
+        if (!compactPlan_) {
+            DataCopy(planIndicesGm_[static_cast<uint64_t>(token) * QUERY_COUNT +
+                                    half * QUERY_HALF + lane], encoded, lanes);
+        }
         DrainOutputs();
         // Prepared queries are range checked. With free capacity remaining,
         // every valid historical miss was allocated; tails already have slots.
-        packed.SetValue(0, static_cast<int16_t>(missCount));
-        packed.SetValue(1, safe ? PLAN_MISS_READY : 0);
-        packed.SetValue(2, static_cast<int16_t>(0));
-        packed.SetValue(3, static_cast<int16_t>(0));
-        packed.SetValue(4, PLAN_SHARED_PREFETCH_READY);
-        SyncPipelines<HardEvent::S_MTE3>();
-        if (lookupPhase_ == LOOKUP_PHASE_RECONCILE) {
-            DataCopy(leaderPlanGm_[static_cast<uint64_t>(token) * planStorage_ +
-                    planMissDescriptor_ + half * 16U], packed, 16U);
-            DrainOutputs();
-            packed.SetValue(0, static_cast<int16_t>(missCount + predictedCount));
+        const uint64_t descriptor = static_cast<uint64_t>(token) * planStorage_ +
+            planMissDescriptor_ + half * 16U;
+        if (subCount_ == 2U) {
+            // 4 路：两个 sub 共享同一 32B (int16) descriptor，各自只写自己那个 4B 字对，
+            // 合并由 Process() 末尾的 MergePlanDescriptors 在 grid SyncAll 之后做：
+            //   sub0 → [0]=count0, [1]=safe0?READY:0
+            //   sub1 → [2]=count1, [3]=safe1?READY:0
+            // 不能用 16B DataCopy/标量整行写：两条路径都会把对方刚写的字打回旧值
+            // （标量脏行是整条 64B；16B DataCopy 覆盖 [0..3]）。DataCopyPad 只落寻址
+            // 到的 4B，两个 sub 的字节区间不相交。
+            packed.SetValue(0, static_cast<int16_t>(missCount));
+            packed.SetValue(1, safe ? PLAN_MISS_READY : 0);
             SyncPipelines<HardEvent::S_MTE3>();
+            DataCopyExtParams params{1U, 2U * static_cast<uint32_t>(sizeof(int16_t)), 0U, 0U, 0U};
+            DataCopyPad(planMembershipGm_[descriptor + sub * 2U], packed, params);
+            DrainOutputs();
+        } else {
+            // descriptor 是 16 字整块，DataCopy 会把 packed[5..15] 一起写下去；
+            // 这几字没有语义，但 packed 是先前的 Cast 产物，图模式 replay 下实测
+            // 带 UB 残留（eager 只是碰巧为零）。显式清零，保证 2 路/4 路产物可比。
+            for (uint32_t i = 5U; i < 16U; ++i) {
+                packed.SetValue(i, static_cast<int16_t>(0));
+            }
+            packed.SetValue(0, static_cast<int16_t>(missCount));
+            packed.SetValue(1, safe ? PLAN_MISS_READY : 0);
+            packed.SetValue(2, static_cast<int16_t>(0));
+            packed.SetValue(3, static_cast<int16_t>(0));
+            packed.SetValue(4, PLAN_SHARED_PREFETCH_READY);
+            SyncPipelines<HardEvent::S_MTE3>();
+            if (lookupPhase_ == LOOKUP_PHASE_RECONCILE) {
+                DataCopy(leaderPlanGm_[descriptor], packed, 16U);
+                DrainOutputs();
+                packed.SetValue(0, static_cast<int16_t>(missCount + predictedCount));
+                SyncPipelines<HardEvent::S_MTE3>();
+            }
+            DataCopy(planMembershipGm_[descriptor], packed, 16U);
+            DrainOutputs();
         }
-        DataCopy(planMembershipGm_[static_cast<uint64_t>(token) * planStorage_ +
-                    planMissDescriptor_ + half * 16U], packed, 16U);
+    }
+
+    // 4 路 NORMAL 的 descriptor 合并：两个 sub 各写自己的 4B 字对（不相交），这里在
+    // grid SyncAll 之后由单一 block 逐 token 合并，避免跨核 RMW。
+    //   合并前 half h: [0]=count0 [1]=safe0 [2]=count1 [3]=safe1（[4] 已由 Prepare 写 SHARED）
+    //   合并后 half h: [0]=count0+count1 [1]=safe0&&safe1 ? READY : 0 [2]=[3]=0
+    // 两个 half 的 32B descriptor 拼成一条 64B，读取/回写都用 MTE2/MTE3（逐字节精确），
+    // 不用标量整行写。
+    __aicore__ inline void MergePlanDescriptors() {
         DrainOutputs();
+        SyncAll();
+        auto descriptor = planBuf_.Get<int16_t>();
+        for (uint32_t token = GetBlockIdx(); token < planTokens_; token += GetBlockNum()) {
+            const uint64_t base = static_cast<uint64_t>(token) * planStorage_ + planMissDescriptor_;
+            DataCopy(descriptor, planMembershipGm_[base], 32U);
+            SyncPipelines<HardEvent::MTE2_S>();
+            bool changed = false;
+            for (uint32_t h = 0U; h < 2U; ++h) {
+                const uint32_t w = h * 16U;
+                const int16_t count0 = descriptor.GetValue(w);
+                const int16_t safe0 = descriptor.GetValue(w + 1U);
+                const int16_t count1 = descriptor.GetValue(w + 2U);
+                const int16_t safe1 = descriptor.GetValue(w + 3U);
+                const int16_t mergedCount = static_cast<int16_t>(count0 + count1);
+                const int16_t mergedSafe =
+                    safe0 == PLAN_MISS_READY && safe1 == PLAN_MISS_READY
+                        ? PLAN_MISS_READY : static_cast<int16_t>(0);
+                // [2]/[3] 必须清成 0：它们是 4 路的暂存字，2 路 writer 从来不写这两个字
+                // （InitializeTokenPlan 复位即 0），留着 READY 会让 4 路产物与 2 路不可比。
+                if (count0 != mergedCount || safe0 != mergedSafe ||
+                    count1 != 0 || safe1 != 0) {
+                    descriptor.SetValue(w, mergedCount);
+                    descriptor.SetValue(w + 1U, mergedSafe);
+                    descriptor.SetValue(w + 2U, static_cast<int16_t>(0));
+                    descriptor.SetValue(w + 3U, static_cast<int16_t>(0));
+                    changed = true;
+                }
+            }
+            if (changed) {
+                PipeBarrier<PIPE_ALL>();
+                SyncPipelines<HardEvent::S_MTE3>();
+                DataCopy(planMembershipGm_[base], descriptor, 32U);
+                DrainOutputs();
+            }
+        }
     }
 
     __aicore__ inline void WriteAllocatedSlots(uint64_t slotBase, uint32_t begin,
@@ -1498,16 +1731,17 @@ private:
     __aicore__ inline void WriteInactiveRow(uint64_t queryReqBase,
         LocalTensor<int32_t>& outTile,
         LocalTensor<int32_t>& missTile,
-        LocalTensor<int32_t>& attentionSlotTile) {
-        Duplicate(outTile, static_cast<int32_t>(0), QUERY_HALF);
-        Duplicate(missTile, static_cast<int32_t>(0), QUERY_HALF);
-        Duplicate(attentionSlotTile, NOT_FOUND, QUERY_HALF);
+        LocalTensor<int32_t>& attentionSlotTile,
+        uint32_t lane = 0U, uint32_t lanes = QUERY_HALF) {
+        Duplicate(outTile, static_cast<int32_t>(0), lanes);
+        Duplicate(missTile, static_cast<int32_t>(0), lanes);
+        Duplicate(attentionSlotTile, NOT_FOUND, lanes);
         PipeBarrier<PIPE_ALL>();
-        DataCopy(residentSlotsGm_[queryReqBase], outTile, QUERY_HALF);
-        if (!compactPlan_) { DataCopy(missMaskGm_[queryReqBase], missTile, QUERY_HALF); }
-        if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryReqBase],
+        DataCopy(residentSlotsGm_[queryReqBase + lane], outTile, lanes);
+        if (!compactPlan_) { DataCopy(missMaskGm_[queryReqBase + lane], missTile, lanes); }
+        if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryReqBase + lane],
                  attentionSlotTile,
-                 QUERY_HALF); }
+                 lanes); }
         SyncPipelines<HardEvent::MTE3_V>();
     }
 
@@ -1517,24 +1751,25 @@ private:
         LocalTensor<int32_t>& queryTile,
         LocalTensor<int32_t>& outTile,
         LocalTensor<int32_t>& missTile,
-        LocalTensor<int32_t>& attentionSlotTile) {
+        LocalTensor<int32_t>& attentionSlotTile,
+        uint32_t lane = 0U, uint32_t lanes = QUERY_HALF, uint32_t sub = 0U) {
         if (requestMode != DENSE_ROW_MODE) {
             WriteInactiveRow(
-                queryReqBase, outTile, missTile, attentionSlotTile);
+                queryReqBase, outTile, missTile, attentionSlotTile, lane, lanes);
             return;
         }
-        DataCopy(queryTile, topkTokenPositionsGm_[queryReqBase], QUERY_HALF);
-        Duplicate(outTile, static_cast<int32_t>(0), QUERY_HALF);
-        Duplicate(missTile, static_cast<int32_t>(0), QUERY_HALF);
+        DataCopy(queryTile, topkTokenPositionsGm_[queryReqBase + lane], lanes);
+        Duplicate(outTile, static_cast<int32_t>(0), lanes);
+        Duplicate(missTile, static_cast<int32_t>(0), lanes);
         SyncPipelines<HardEvent::MTE2_V>();
         SyncPipelines<HardEvent::V_MTE3>();
-        DataCopy(residentSlotsGm_[queryReqBase], outTile, QUERY_HALF);
-        if (!compactPlan_) { DataCopy(missMaskGm_[queryReqBase], missTile, QUERY_HALF); }
-        if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryReqBase], queryTile, QUERY_HALF); }
+        DataCopy(residentSlotsGm_[queryReqBase + lane], outTile, lanes);
+        if (!compactPlan_) { DataCopy(missMaskGm_[queryReqBase + lane], missTile, lanes); }
+        if (!compactPlan_) { DataCopy(attentionSlotsGm_[queryReqBase + lane], queryTile, lanes); }
         if (planTokens_ != 0U) {
             WritePlan(static_cast<uint32_t>(queryReqBase / QUERY_COUNT),
                       static_cast<uint32_t>(queryReqBase % QUERY_COUNT) / QUERY_HALF,
-                      queryTile, queryTile, missTile);
+                      queryTile, queryTile, missTile, 0, false, 0, lane, lanes, sub);
         }
         SyncPipelines<HardEvent::MTE3_V>();
     }
@@ -1584,6 +1819,7 @@ private:
     GlobalTensor<int32_t> residentSlotsGm_, missMaskGm_, attentionSlotsGm_;
     uint32_t numRequests_, poolCapacity_, indexWidth_, indexTileCount_;
     uint32_t rowsPerRequest_, rowsPerGroup_, slotCount_, freeSlotCount_, freeHeadStride_;
+    uint32_t subCount_ = 1U;
     uint32_t metadataStride_;
     TBuf<TPosition::VECIN> metadataBuf_;
 };
@@ -1608,7 +1844,7 @@ __aicore__ inline void RunVectorLookup(
             tilingData.numRequests, tilingData.poolCapacity,
             tilingData.indexWidth,
             tilingData.rowsPerRequest, tilingData.rowsPerGroup, tilingData.slotCount,
-            tilingData.freeSlotCount, tilingData.freeHeadStride, &pipe);
+            tilingData.freeSlotCount, tilingData.freeHeadStride, tilingData.subCount, &pipe);
     op.InitPreparation(rawTopk, rawIds, rawLengths, rawCumulative, rawTable, prepared,
                        tilingData.prepareMode, tilingData.tableColumns, tilingData.idWordStride, tilingData.writeHost);
 #if (__CCE_AICORE__ == 310)
@@ -1705,11 +1941,11 @@ extern "C" __global__ __aicore__ void dsa_lookup(
         SyncAll();
         DataSyncBarrier<MemDsbT::ALL>();
     }
-    // A second NORMAL job in one VF invocation can corrupt the miss scan
-    // prefix and allocate the same slot to different tokens. Keep each VF
-    // invocation to one job; preserve the original prediction/reconcile path.
+    // Keep each NORMAL VF invocation to one job: a second job in the same
+    // invocation can corrupt the miss prefix scan. Four-way dispatch has two
+    // sub-jobs per half; count those too when scheduling from the AIV shell.
     const bool normal_phase = ((tilingData.prepareMode >> LOOKUP_PHASE_SHIFT) & LOOKUP_PHASE_MASK) == LOOKUP_PHASE_NORMAL;
-    const uint32_t jobs = tilingData.numRequests * 2U;
+    const uint32_t jobs = tilingData.numRequests * 2U * tilingData.subCount;
     const uint32_t vf_waves = normal_phase ? (jobs + GetBlockNum() - 1U) / GetBlockNum() : 1U;
     for (uint32_t wave = 0U; wave < vf_waves; ++wave) {
         asc_vf_call<AscendC::DsaLookupSimt::Run>(
@@ -1738,6 +1974,7 @@ extern "C" __global__ __aicore__ void dsa_lookup(
             tilingData.freeSlotCount, tilingData.freeHeadStride,
             tilingData.planTokens, tilingData.cacheStride,
             tilingData.prepareMode, tilingData.writeHost, leaderMembership,
+            tilingData.subCount,
             GetBlockIdx() + (normal_phase ? wave * GetBlockNum() : 0U),
             normal_phase ? jobs : GetBlockNum());
         Barrier();

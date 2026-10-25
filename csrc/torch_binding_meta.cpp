@@ -794,7 +794,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_meta(
     const at::Tensor& request_modes,
     int64_t num_requests,
     int64_t eviction_seed,
-    int64_t mtp)
+    int64_t mtp,
+    bool update_only = false)
 {
     (void)request_pool_indices;
     (void)resident_slots;
@@ -802,6 +803,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_meta(
     (void)num_requests;
     (void)eviction_seed;
     (void)mtp;
+    (void)update_only;
     return {token_position_to_resident_slot, resident_slot_to_token_position,
             free_resident_slots, free_list_state};
 }
@@ -816,7 +818,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_function
     const at::Tensor& request_modes,
     int64_t num_requests,
     int64_t eviction_seed,
-    int64_t mtp)
+    int64_t mtp,
+    bool update_only = false)
 {
     (void)request_pool_indices;
     (void)resident_slots;
@@ -824,6 +827,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsa_maintain_function
     (void)num_requests;
     (void)eviction_seed;
     (void)mtp;
+    (void)update_only;
     return {at::empty_like(token_position_to_resident_slot),
             at::empty_like(resident_slot_to_token_position),
             at::empty_like(free_resident_slots), at::empty_like(free_list_state)};

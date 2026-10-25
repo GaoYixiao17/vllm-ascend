@@ -15,6 +15,7 @@ const aclTensor* DsaMaintain(
     int64_t numRequests,
     int64_t evictionSeed,
     int64_t mtp,
+    int64_t updateOnly,
     const aclTensor* tokenPositionToResidentSlotOut,
     const aclTensor* residentSlotToTokenPositionOut,
     const aclTensor* freeResidentSlotsOut,

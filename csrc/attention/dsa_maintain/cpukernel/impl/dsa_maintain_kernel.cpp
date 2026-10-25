@@ -45,6 +45,10 @@ bool IsSparseRow(int32_t mode)
 }
 constexpr uint32_t FREE_HEAD_SEG_STRIDE = 16U;  // 每段 head 独占一个 64B cache line（16 int32）
 constexpr uint32_t PREDICTION_START_OFFSET = 1U;
+// 4 路 lookup 下每个 (row,half) 的 1024 条目由两个 sub 核分吃（[0,512) / [512,1024)），
+// 各写自己那 32B 的段头（偏移 +0 / +8）。CLOCK 游标在 +6/+7，落在 sub0 的 32B 内，
+// lookup 侧用 MTE3 RMW 原样回写，不会相互覆盖。
+constexpr uint32_t FREE_HEAD_SUB_STRIDE = 8U;   // 8 int32 = 32B，即一个 sub 的段头
 constexpr uint32_t CLOCK_CURSOR_BASE = 6U;      // CLOCK 游标：head[6+half]（maintain 专用，lookup 不写）
 constexpr uint32_t PROTECTED_WORD_BITS = 64U;
 constexpr uint32_t CACHE_LINE_BYTES = 64U;
@@ -259,7 +263,8 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
                              uint32_t pool_entry,
                              uint32_t req_id,
                              const MaintainGeometry& geo,
-                             bool pending_predictions)
+                             bool pending_predictions,
+                             bool do_protect)
 {
     int32_t* req_token_position_to_resident_slot =
         token_position_to_resident_slot + static_cast<uint64_t>(pool_entry) * geo.index_width;
@@ -306,8 +311,12 @@ uint32_t CommitAndProtectRow(int32_t* token_position_to_resident_slot,
             req_slot_to_index[slot] = NOT_FOUND;
             continue;
         }
-        MarkProtectedSlot(protected_slots, slot);
-        req_slot_to_index[slot] = SetReferenced(slot_state);
+        if (do_protect) {
+            // update_only 跳过保护：reference 位是给 CLOCK 淘汰的第二轮机会，
+            // 本模式不淘汰，置位只会让别的 pool 条目的误报槽多苟一轮。
+            MarkProtectedSlot(protected_slots, slot);
+            req_slot_to_index[slot] = SetReferenced(slot_state);
+        }
     }
     return MAINTAIN_OK;
 }
@@ -406,10 +415,41 @@ uint32_t ClockEvictHalf(int32_t* token_position_to_resident_slot,
             }
         }
         if (!released) {
-            if (metadata_only && !allow_current_eviction) {
-                // Preserve current hits whenever possible. A skewed MTP union
-                // can exceed one half's resident budget; only mode-3 slots
-                // may lose metadata in this fallback. Payloads stay in place.
+            // 保护是「优先」不是「绝不」。
+            //
+            // 可淘汰槽 = 占用 ∩ ¬保护，所以本 half 找得到牺牲者的充要条件是
+            //     |保护 ∩ 占用| = p(本轮命中的常驻槽) + k(本轮新分配的槽) <= 4096
+            // 而每 half 的孔位数是 1024*Q，容忍上限 p_kill = 4097 - 1024*Q：
+            // Q=1:3073 Q=2:2049 Q=3:1025 Q=4:1。Q>=3 时保护集上界 2048*Q 会超过 4096，
+            // 「本轮命中占满半个 half + 再新分配任意一个槽」在几何上完全合法。
+            // Q=4 余量恰好为 0：只要既分配又命中就无解，老实现会报
+            // NO_UNPROTECTED_VICTIM_HALF* 并让整个 AICPU kernel 中止（第三方在 R=12
+            // Q=4 撞到的就是它；Q=3 只需 1025 个命中）。收紧几何解决不了，因为
+            // Q>=3 恒有洞（Q<=2 才可证安全）。
+            //
+            // 所以把保护降级成优先级：先按原语义扫未保护槽，一个都找不到时放宽为
+            // 允许淘汰受保护槽。代价只是命中率：本算子只维护 token→slot 索引
+            // （相当于缓存目录），KV 的物理地址由 block table 决定、KV 字节本算子
+            // 从不触碰，而 lookup/gather/SFA 用的是调用前就已定下的 slot 号，
+            // 所以淘汰「受保护」槽只让这些 token 下一轮变 miss，不会破坏本轮任何读取。
+            //
+            // mode 3 的保护本来就是软的（当轮命中可被挤掉），静默降级；mode 2 的
+            // 降级路径只在「老实现会直接中止」的输入上触发，打一条 WARN 便于观测。
+            if (!allow_current_eviction) {
+                if (!metadata_only) {
+                    KERNEL_LOG_WARN(
+                        "DsaMaintain protection overflow: "
+                        "req_id=%u pool_entry=%u half=%u range=[%u, %u) "
+                        "eviction_count=%u -- no unprotected victim, "
+                        "degrading to evicting protected slots "
+                        "(hit-rate cost only; this op owns only the index)",
+                        req_id,
+                        pool_entry,
+                        half,
+                        slot_range_start,
+                        slot_range_end,
+                        eviction_count);
+                }
                 allow_current_eviction = true;
                 continue;
             }
@@ -443,14 +483,38 @@ uint32_t RebuildFreeListHalf(int32_t* resident_slot_to_token_position,
     const uint32_t slot_range_size = half == 0U ? geo.slot_half0_end : geo.slot_half1_size;
     const uint32_t slot_range_end = slot_range_start + slot_range_size;
 
-    // 把该 half 内的空洞（NOT_FOUND）按升序写回 Q 个 free 段（每段 1024），
-    // 并复位每段 head=0。段分配：hole 0..1023 → row0，1024..2047 → row1，...
+    // 把该 half 内的空洞（NOT_FOUND）按槽号升序写回 Q 个 free 段（每段 1024），并复位段头。
+    //
+    // 4 路（rows>=2）按**槽号空间二分**填段，而不是 rank 填段：
+    //   idx ∈ [0,512)    → 该 row 的 sub0 用，槽号全部落在 8 对齐边界 B 以下
+    //   idx ∈ [512,1024) → 该 row 的 sub1 用，槽号全部落在 B 以上
+    // 于是 lookup 两个 sub 的 [minSlot,maxSlot] 回写区间被 B 天然分开（各自取 8 对齐后仍
+    // 不相交），lookup 侧不需要任何跨核 merge。映射（k = 升序空洞 rank，group_size = rows*512）：
+    //   group = k / group_size ∈ {0,1}；k' = k % group_size
+    //   row = k' / 512；idx = group*512 + k' % 512
+    // 对 row r：低组上界是 rank 512r+511 的空洞、高组下界是 rank group_size+512r 的空洞，
+    // 中间隔了 512*(rows-1) 个空洞 ⇒ 槽号跨度 ≥ 512*(rows-1)+1 ≥ 513（rows>=2），
+    // 任何这样长度的槽号区间必含 8 的倍数 ⇒ B 必然存在。不需要额外淘汰，也不改 resident 不变量。
+    // rows==1（mtp=0）时该间隔退化为 0（该 half 的全部空洞就是这 1024 个，没有挑选余地），
+    // B 不保证存在，故退回 rank 填段，lookup 侧同步退回 2 路（同一判据 rowsPerRequest_>=2）。
     const uint32_t holes_per_half = geo.free_slot_half * geo.rows_per_request;
+    const bool split_free_list = geo.rows_per_request >= 2U;
+    const uint32_t sub_span = geo.free_slot_half / 2U;   // 512
+    const uint32_t group_size = holes_per_half / 2U;     // rows * sub_span
     uint32_t hole_count = 0U;
     for (uint32_t slot = slot_range_start; slot < slot_range_end; ++slot) {
         if (resident_slot_to_token_position[slot] == NOT_FOUND) {
-            const uint32_t row = hole_count / geo.free_slot_half;
-            const uint32_t idx = hole_count % geo.free_slot_half;
+            uint32_t row = 0U;
+            uint32_t idx = 0U;
+            if (split_free_list) {
+                const uint32_t group = hole_count / group_size;
+                const uint32_t k = hole_count % group_size;
+                row = k / sub_span;
+                idx = group * sub_span + (k % sub_span);
+            } else {
+                row = hole_count / geo.free_slot_half;
+                idx = hole_count % geo.free_slot_half;
+            }
             free_resident_slots[row * geo.free_slot_per_row + half * geo.free_slot_half + idx] =
                 static_cast<int32_t>(slot);
             ++hole_count;
@@ -464,9 +528,12 @@ uint32_t RebuildFreeListHalf(int32_t* resident_slot_to_token_position,
     }
     for (uint32_t row = 0U; row < geo.rows_per_request; ++row) {
         const uint32_t head = (row * 2U + half) * FREE_HEAD_SEG_STRIDE;
-        free_list_state[head] = 0;
-        free_list_state[head + 1U] = 0;
-        free_list_state[head + 2U] = 0;
+        free_list_state[head] = 0;                              // sub0 计数
+        free_list_state[head + 1U] = 0;                         // 预测起点（PREDICT）
+        free_list_state[head + 2U] = 0;                         // required（RECONCILE）
+        free_list_state[head + FREE_HEAD_SUB_STRIDE] = 0;       // sub1 计数
+        free_list_state[head + FREE_HEAD_SUB_STRIDE + 1U] = 0;  // 防御：4 路 NORMAL 不写
+        free_list_state[head + FREE_HEAD_SUB_STRIDE + 2U] = 0;
     }
     return MAINTAIN_OK;
 }
@@ -482,6 +549,7 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                             uint32_t num_requests,
                             uint32_t req_id,
                             uint32_t eviction_seed,
+                            uint32_t update_only,
                             const MaintainGeometry& geo)
 {
     if (!IsSparseRow(request_modes[req_id])) {
@@ -545,37 +613,41 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
                 pool_entry,
                 r,
                 geo,
-                pending_predictions);
+                pending_predictions,
+                update_only == 0U);
             if (status != MAINTAIN_OK) {
                 return status;
             }
         }
 
         // Phase 2 + 3：每 half CLOCK 淘汰 + 重建 free-list（2Q 段）
-        for (uint32_t half = 0U; half < 2U; ++half) {
-            uint32_t status = ClockEvictHalf(
-                req_token_position_to_resident_slot,
-                req_slot_to_index,
-                req_free_head,
-                modified_index_lines.data(),
-                protected_slots.data(),
-                has_metadata_only_rows,
-                pool_entry,
-                half,
-                req_id,
-                geo,
-                pending_predictions);
-            if (status != MAINTAIN_OK) {
-                return status;
-            }
-            status = RebuildFreeListHalf(
-                req_slot_to_index,
-                req_free_slots,
-                req_free_head,
-                half,
-                geo);
-            if (status != MAINTAIN_OK) {
-                return status;
+        // update_only（预取侧流）：提交完就走，不淘汰、不动 free-list。
+        if (update_only == 0U) {
+            for (uint32_t half = 0U; half < 2U; ++half) {
+                uint32_t status = ClockEvictHalf(
+                    req_token_position_to_resident_slot,
+                    req_slot_to_index,
+                    req_free_head,
+                    modified_index_lines.data(),
+                    protected_slots.data(),
+                    has_metadata_only_rows,
+                    pool_entry,
+                    half,
+                    req_id,
+                    geo,
+                    pending_predictions);
+                if (status != MAINTAIN_OK) {
+                    return status;
+                }
+                status = RebuildFreeListHalf(
+                    req_slot_to_index,
+                    req_free_slots,
+                    req_free_head,
+                    half,
+                    geo);
+                if (status != MAINTAIN_OK) {
+                    return status;
+                }
             }
         }
 
@@ -589,6 +661,12 @@ uint32_t MaintainOneRequest(int32_t* token_position_to_resident_slot,
     (void)eviction_seed;
     std::atomic_thread_fence(std::memory_order_release);
     FlushDataCacheNoSync(req_slot_to_index, geo.slot_count * sizeof(int32_t));
+    if (update_only != 0U) {
+        // 反向表是唯一被写的状态；free-list / free-head 一个字节都没动（入口只
+        // flush 过），不写回。
+        DataCacheSyncBarrier();
+        return MAINTAIN_OK;
+    }
     FlushDataCacheNoSync(req_free_slots, geo.free_slot_count * sizeof(int32_t));
     FlushDataCacheNoSync(req_free_head, geo.free_head_stride * sizeof(int32_t));
     DataCacheSyncBarrier();
@@ -606,6 +684,7 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
                           uint32_t pool_capacity,
                           uint32_t num_requests,
                           uint32_t eviction_seed,
+                          uint32_t update_only,
                           const MaintainGeometry& geo)
 {
     std::vector<int32_t> pool_modes(pool_capacity, 0);
@@ -649,6 +728,7 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
                                   num_requests,
                                   0U,
                                   eviction_seed,
+                                  update_only,
                                   geo);
     }
 
@@ -696,6 +776,7 @@ uint32_t MaintainEviction(aicpu::CpuKernelContext& ctx,
                     num_requests,
                     request_id,
                     eviction_seed,
+                    update_only,
                     geo);
                 if (invariant_code != MAINTAIN_OK) {
                     uint32_t expected = MAINTAIN_OK;
@@ -723,6 +804,12 @@ uint32_t DsaMaintainCpuKernel::Compute(CpuKernelContext& ctx)
         static_cast<uint32_t>(ctx.GetAttr("eviction_seed")->GetInt());
     const uint32_t mtp =
         static_cast<uint32_t>(ctx.GetAttr("mtp")->GetInt());
+    // 可选属性：老调用方不传即为 0（完整 maintain）。预取侧流传 1，
+    // 只做提交，不做保护 / 淘汰 / free-list 重建。
+    const uint32_t update_only =
+        ctx.GetAttr("update_only") != nullptr
+            ? static_cast<uint32_t>(ctx.GetAttr("update_only")->GetInt())
+            : 0U;
 
     const auto* token_position_to_resident_slot_input =
         reinterpret_cast<const int32_t*>(ctx.Input(TOKEN_POSITION_TO_RESIDENT_SLOT_INPUT)->GetData());
@@ -854,6 +941,7 @@ uint32_t DsaMaintainCpuKernel::Compute(CpuKernelContext& ctx)
                                              pool_capacity,
                                              num_requests,
                                              eviction_seed,
+                                             update_only,
                                              geo);
 
     if (status != 0U) {

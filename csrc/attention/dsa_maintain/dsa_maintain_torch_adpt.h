@@ -30,7 +30,8 @@ dsa_maintain(at::Tensor& token_position_to_resident_slot,
              const at::Tensor& request_modes,
              int64_t num_requests,
              int64_t eviction_seed,
-             int64_t mtp)
+             int64_t mtp,
+             bool update_only = false)
 {
     TORCH_CHECK(token_position_to_resident_slot.scalar_type() == at::kInt,
                 "token_position_to_resident_slot must be int32");
@@ -49,6 +50,8 @@ dsa_maintain(at::Tensor& token_position_to_resident_slot,
     TORCH_CHECK(num_requests > 0, "num_requests must be greater than 0");
     TORCH_CHECK(mtp >= 0, "mtp must be non-negative");
 
+    // EXEC_NPU_CMD 的 ConvertTypes 取非 const 引用，实参必须是左值。
+    int64_t update_only_flag = update_only ? 1 : 0;
     EXEC_NPU_CMD(aclnnDsaMaintain,
                  token_position_to_resident_slot,
                  resident_slot_to_token_position,
@@ -60,6 +63,7 @@ dsa_maintain(at::Tensor& token_position_to_resident_slot,
                  num_requests,
                  eviction_seed,
                  mtp,
+                 update_only_flag,
                  token_position_to_resident_slot,
                  resident_slot_to_token_position,
                  free_resident_slots,
@@ -81,7 +85,8 @@ dsa_maintain_functional(
     const at::Tensor& request_modes,
     int64_t num_requests,
     int64_t eviction_seed,
-    int64_t mtp)
+    int64_t mtp,
+    bool update_only = false)
 {
     at::Tensor token_position_to_resident_slot_out =
         token_position_to_resident_slot.clone();
@@ -99,7 +104,8 @@ dsa_maintain_functional(
         request_modes,
         num_requests,
         eviction_seed,
-        mtp);
+        mtp,
+        update_only);
 }
 
 }  // namespace vllm_ascend

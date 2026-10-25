@@ -471,3 +471,38 @@ MemFabric 扩展另用 `va-main-a5-pd-validation/build-extensions.sh`，源目�
 - 实验起点：[run_decode.py，固定 commit](https://github.com/pengwwang/vllm-ascend/blob/0b2a0230d26579eab955477c111102596c88a7bb/benchmarks/sparse_kv_offload/run_decode.py)。
 - 原始 BS3 说明：[sparse_kv_offload/README.md，固定 commit](https://github.com/pengwwang/vllm-ascend/blob/0b2a0230d26579eab955477c111102596c88a7bb/benchmarks/sparse_kv_offload/README.md)。
 - 模型基线参考：[官方 GLM5.2 文档](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)。该 URL 的 latest 内容可能变化，实际复现实验以本文固定版本和本地 provenance 为准。
+
+## A5 Lookup correctness and selected PR24 native optimization
+
+The A5 NORMAL Lookup dispatcher launches at most one job per VF invocation.
+Multiple jobs in one invocation could corrupt the miss scan on BS12/MTP3 and
+assign the same resident slot to different misses. This fix was committed
+separately before importing the PR24 Lookup/Maintain optimization.
+
+The selected native changes include small-batch four-way Lookup, bounded
+vector index scans, Maintain `update_only`, the matching free-list layout,
+and the subsequent A3 vector dependency/scratch fixes. A5 dispatch counts
+`numRequests * 2 * subCount` jobs, retaining the VF isolation for large batches.
+The preparation phase uses synchronous A5 scheduling before readers consume
+metadata from other cores. Prediction, Rescue and follower-prefetch changes
+are outside this selected import; both existing prefetch switches remain off
+by default.
+
+Rebuild the custom operator package and Torch binding together: the Maintain
+native ABI adds `updateOnly` before output tensors. Do not mix an old binding
+with a newly built operator package. Existing A5 FP8 replay adapters and NZ
+weight conversion stay unchanged.
+
+With a matching operator package enabled, run the device regressions:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_dsa_lookup_multijob.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_kv_offload.py -k normal_turbo_lookup
+```
+
+The first regression reproduces four BS12 failures with the original package
+while its four BS8 boundary cases pass. The standalone correctness fix passes
+all eight; the selected optimization additionally tests eager/graph
+`update_only` commits without changing free lists. These tests supplement the
+64K/512-token GLM-5.2 MXFP4 replay; synthetic operator tests do not establish
+end-to-end model accuracy or throughput.

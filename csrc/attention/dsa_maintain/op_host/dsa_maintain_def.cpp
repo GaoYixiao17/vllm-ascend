@@ -72,6 +72,9 @@ public:
         this->Attr("num_requests").AttrType(REQUIRED).Int();
         this->Attr("eviction_seed").AttrType(REQUIRED).Int();
         this->Attr("mtp").AttrType(REQUIRED).Int();
+        // 预取侧流用：1 = 只提交（回填正向表 + 孤儿回收 + 反向表写回），
+        // 跳过保护 / CLOCK 淘汰 / free-list 重建。缺省 0 = 现行完整 maintain。
+        this->Attr("update_only").AttrType(OPTIONAL).Int(0);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

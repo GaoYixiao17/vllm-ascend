@@ -22,6 +22,7 @@ const aclTensor* DsaMaintain(
     int64_t numRequests,
     int64_t evictionSeed,
     int64_t mtp,
+    int64_t updateOnly,
     const aclTensor* tokenPositionToResidentSlotOut,
     const aclTensor* residentSlotToTokenPositionOut,
     const aclTensor* freeResidentSlotsOut,
@@ -39,6 +40,7 @@ const aclTensor* DsaMaintain(
            numRequests,
            evictionSeed,
            mtp,
+           updateOnly,
            tokenPositionToResidentSlotOut,
            residentSlotToTokenPositionOut,
            freeResidentSlotsOut,
@@ -51,7 +53,7 @@ const aclTensor* DsaMaintain(
     space.SetRef(3);
     auto ret = ADD_TO_LAUNCHER_LIST_AICPU(
         DsaMaintain,
-        OP_ATTR_NAMES({"num_requests", "eviction_seed", "mtp"}),
+        OP_ATTR_NAMES({"num_requests", "eviction_seed", "mtp", "update_only"}),
         OP_INPUT(tokenPositionToResidentSlot,
                  residentSlotToTokenPosition,
                  freeResidentSlots,
@@ -63,7 +65,7 @@ const aclTensor* DsaMaintain(
                   residentSlotToTokenPositionOut,
                   freeResidentSlotsOut,
                   freeListStateOut),
-        OP_ATTR(numRequests, evictionSeed, mtp));
+        OP_ATTR(numRequests, evictionSeed, mtp, updateOnly));
     OP_CHECK(ret == ACLNN_SUCCESS,
              OP_LOGE(ACLNN_ERR_INNER_NULLPTR,
                      "DsaMaintain ADD_TO_LAUNCHER_LIST_AICPU failed."),

@@ -420,11 +420,23 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     }
     tiling.set_rowsPerGroup(rows_per_group);
     const uint64_t group_count = rows / rows_per_group;
+    // 4 路（一个 (row,half) 由两个 block 均分）的硬前提：
+    //   * 必须是预载模式（descriptor 的 16B 复位被挪进 Prepare，依赖它末尾的
+    //     grid SyncAll —— 见 dsa_lookup.cpp 的同段注释）；
+    //   * 只在 NORMAL：PREDICT 要逐 request 快照、RECONCILE 要独占 free 段；
+    //   * Q >= 2：free 段才被 maintain 按「低组/高组」二分（mtp==0 没有 split）；
+    //   * rows*4 <= aiv：大 batch 退回 2 路是纯性能选择（A3 实测强开 4 路 +18.9%）；
+    //   * A3 还要求 rows_per_group == 1（上面 rows*2<=aiv 的档已自动满足），
+    //     避免「行组 × sub」两个维度交叉改 ProcessHalf。
+    const bool four_way = lookup_phase == 0 && preparation != 0 &&
+        rows_per_request >= 2 && rows * 4U <= static_cast<uint64_t>(aiv_num) &&
+        (is_ascend950 || rows_per_group == 1U);
+    tiling.set_subCount(four_way ? 2U : 1U);
     // Prediction/reconciliation retain a single owner for the complete
     // request. A5 retains the existing flattened row/half geometry.
-    const uint64_t jobs = is_ascend950 ? rows * 2U : group_count * 2U;
+    const uint64_t jobs = (is_ascend950 ? rows : group_count) * (four_way ? 4U : 2U);
     context->SetBlockDim(static_cast<uint32_t>(std::min(jobs, static_cast<uint64_t>(aiv_num))));
-    if (is_ascend950 && lookup_phase == 2) {
+    if (is_ascend950 && (preparation != 0 || lookup_phase == 2)) {
         // Reconciliation publishes request-owned metadata before flattened
         // readers on other cores. Its SyncAll requires synchronous scheduling.
         context->SetScheduleMode(1);
