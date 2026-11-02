@@ -400,10 +400,11 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
 @pytest.mark.parametrize("has_prefill", [False, True])
 @pytest.mark.parametrize("exact_prefetch", [False, True])
 def test_npu_backends_share_host_capable_sfa_consumer(
-    lookup_backend, prediction, enable_c8, has_prefill, exact_prefetch
+    lookup_backend, prediction, enable_c8, has_prefill, exact_prefetch, attention_backend="sfa_offload"
 ):
     impl = _make_fused_overlap_impl()
     impl.lookup_backend = lookup_backend
+    impl.offload_attention_backend = attention_backend
     impl.enable_sparse_sfa_c8 = enable_c8
     impl._is_mtp_layer = False
     impl.sfa_qsfa_tile_size = 128
@@ -465,7 +466,7 @@ def test_npu_backends_share_host_capable_sfa_consumer(
     op_inputs = {}
 
     def require_op(name):
-        assert name == "sfa_offload"
+        assert name == attention_backend
 
         def op(**kwargs):
             calls.append("host_capable_sfa")
@@ -578,3 +579,9 @@ def test_offload_reuses_prepared_slots_and_public_rope(backend):
     assert metadata.prolog_slot_mapping.tolist() == [123]
     assert metadata.prolog_slot_mapping.data_ptr() == common.offload_prolog_slot_mapping.data_ptr()
     assert AscendSFAKVOffloadMetadataBuilder._prepare_rope_metadata is AscendSFAMetadataBuilder._prepare_rope_metadata
+
+
+def test_opt_consumes_fused_lookup_plan():
+    test_npu_backends_share_host_capable_sfa_consumer(
+        "fused_lookup_update", False, True, False, False, attention_backend="sfa_offload_opt"
+    )

@@ -775,6 +775,47 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    def test_fused_lookup_accepts_one_million_context_and_rejects_larger(self, _device):
+        vc = SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="int8"),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=1048576),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+            ),
+            kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+            speculative_config=None,
+            use_v2_model_runner=False,
+        )
+        for attention in ("sfa_offload", "sfa_offload_opt"):
+            config = SparseKVOffloadConfig(
+                enabled=True, lookup_backend="fused_lookup_update", attention_backend=attention
+            )
+            vc.model_config.max_model_len = 1048576
+            config._validate_preconditions(vc)
+            vc.model_config.max_model_len += 1
+            with self.assertRaisesRegex(ValueError, "max_model_len <= 1048576"):
+                config._validate_preconditions(vc)
+
+    def test_attention_backend_defaults_to_existing_operator(self):
+        self.assertEqual(SparseKVOffloadConfig().attention_backend, "sfa_offload")
+        with self.assertRaises(ValueError):
+            SparseKVOffloadConfig(attention_backend="unknown")
+
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    def test_opt_attention_requires_fused_lookup_and_int8(self, _device):
+        vc = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16"))
+        for lookup in ("cpu", "turbo_lookup", "fused_lookup_update"):
+            config = SparseKVOffloadConfig(enabled=True, attention_backend="sfa_offload_opt", lookup_backend=lookup)
+            with self.assertRaisesRegex(ValueError, "requires fused_lookup_update"):
+                config._validate_preconditions(vc)
+
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A5)
+    def test_opt_attention_rejects_pending_a5_integration(self, _device):
+        config = SparseKVOffloadConfig(enabled=True, attention_backend="sfa_offload_opt")
+        with self.assertRaisesRegex(ValueError, "A5 integration is pending"):
+            config._validate_preconditions(SimpleNamespace())
+
     def test_disabled_string_false_does_not_enter_enabled_path(self):
         config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"enabled": "false"})
 

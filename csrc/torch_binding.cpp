@@ -49,6 +49,7 @@
 #include "attention/kv_quant_sparse_flash_attention/kv_quant_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/sfa_offload/sfa_offload_torch_adpt.h"
+#include "attention/sfa_offload_opt/sfa_offload_opt_torch_adpt.h"
 #include "attention/dsa_kv_gather/dsa_kv_gather_torch_adpt.h"
 #include "attention/lightning_indexer_quant/lightning_indexer_quant_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
@@ -3847,6 +3848,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int output_tokens=0) -> Tensor"
     );
     ops.impl("sfa_offload", torch::kPrivateUse1, &vllm_ascend::sfa_offload);
+    ops.def(
+        "sfa_offload_opt(Tensor query, Tensor(a!) kv_cache, Tensor(b!) host_kv_cache, "
+        "Tensor topk_indices, Tensor(c!) membership, Tensor(d!) block_table, "
+        "Tensor(e!) block_status, Tensor host_block_table, Tensor actual_seq_lengths_query, "
+        "Tensor actual_seq_lengths_kv, Tensor stable_prefix_lens, float scale_value, *, "
+        "Tensor? query_rope=None, Tensor(f!)? kv_cache_rope=None, "
+        "Tensor(g!)? host_kv_cache_rope=None, Tensor? resident_indices=None, "
+        "Tensor? resident_seq_lengths=None, int membership_control_offset=16384, "
+        "int output_tokens=0) -> Tensor"
+    );
+    ops.impl("sfa_offload_opt", torch::kPrivateUse1, &vllm_ascend::sfa_offload_opt<false>);
+    ops.impl("sfa_offload_opt", torch::kMeta, &vllm_ascend::sfa_offload_opt<true>);
     ops.def("dsa_kv_gather(Tensor query, Tensor membership, Tensor prefix, Tensor table, "
             "Tensor(a!) key, Tensor(b!) value, Tensor host_key, Tensor host_value, Tensor(c!) ready, "
             "int page_size, int control, int cores=32) -> Tensor(c!)");

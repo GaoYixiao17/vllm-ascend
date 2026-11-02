@@ -1,0 +1,235 @@
+#ifndef asu_miss_pack_sfa_COMMON_H
+#define asu_miss_pack_sfa_COMMON_H
+
+#include "kernel_operator.h"
+#include "adv_api/matmul_intf.h"
+#include "adv_api/matrix/matmul/tiling.h"
+#include "../asu_kv_core/asu_mtp_geometry.h"
+
+using namespace AscendC;
+
+namespace sfa_compat {
+constexpr uint32_t INIT_OUTPUT_TILE_ELEMS = 1024U;
+
+template <typename T>
+__aicore__ inline void InitOutput(const GlobalTensor<T> &dstGm, const uint64_t count, const T val)
+{
+    if ASCEND_IS_AIC {
+        return;
+    }
+    if (count == 0UL) {
+        return;
+    }
+    TPipe pipe;
+    TBuf<TPosition::VECIN> tmpBuf;
+    pipe.InitBuffer(tmpBuf, INIT_OUTPUT_TILE_ELEMS * sizeof(T));
+    LocalTensor<T> ub = tmpBuf.Get<T>();
+    Duplicate(ub, val, INIT_OUTPUT_TILE_ELEMS);
+    PipeBarrier<PIPE_V>();
+    uint64_t done = 0UL;
+    while (done < count) {
+        const uint64_t remain = count - done;
+        const uint32_t n = static_cast<uint32_t>(remain >= INIT_OUTPUT_TILE_ELEMS ?
+                                                 INIT_OUTPUT_TILE_ELEMS : remain);
+        if (n == INIT_OUTPUT_TILE_ELEMS) {
+            DataCopy(dstGm[done], ub, n);
+        } else {
+            DataCopyExtParams extParams;
+            extParams.blockCount = 1U;
+            extParams.blockLen = static_cast<uint32_t>(n * sizeof(T));
+            extParams.srcStride = 0U;
+            extParams.dstStride = 0U;
+            DataCopyPad(dstGm[done], ub, extParams);
+        }
+        done += n;
+    }
+}
+}
+
+constexpr SoftmaxConfig SFA_SOFTMAX_FLASHV2_CFG_WITHOUT_BRC = {false, 0, 0, SoftmaxMode::SOFTMAX_OUTPUT_WITHOUT_BRC};
+
+enum class SFA_LAYOUT
+{
+    BSND = 0,
+    TND = 1,
+    PA_BSND = 2,
+};
+
+// KVIN_T：外部 packed KV 行的元素类型（量化档 = int8_t，1B）。默认取 KV_T，
+// 因此不带第 8 个实参的老实例化行为完全不变（kvQuant=false，所有 if constexpr 分支不实例化）。
+// 注意：KV_T 必须恒为「反量化之后的 2B 类型」（cube/L1 与 MERGE_REC_* 的全部 sizeof(KV_T) 依赖它），
+// 禁止把 KV_T 改成 1B 来"统一类型"。
+template <typename Q_T, typename KV_T, typename OUT_T, const bool FLASH_DECODE = false,
+	  SFA_LAYOUT LAYOUT_T = SFA_LAYOUT::BSND, SFA_LAYOUT KV_LAYOUT_T = SFA_LAYOUT::BSND,
+          const int TEMPLATE_MODE = C_TEMPLATE, typename KVIN_T = KV_T, typename... Args>
+struct SFAType {
+    using queryType = Q_T;
+    using kvType = KV_T;
+    using kvInType = KVIN_T;
+    using outputType = OUT_T;
+    static constexpr bool kvQuant = (sizeof(KVIN_T) != sizeof(KV_T));
+    static constexpr bool flashDecode = FLASH_DECODE;
+    static constexpr SFA_LAYOUT layout = LAYOUT_T;
+    static constexpr SFA_LAYOUT kvLayout = KV_LAYOUT_T;
+    static constexpr int templateMode = TEMPLATE_MODE;
+    static constexpr bool pageAttention = (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND);
+};
+
+template <typename T> __aicore__ inline T SFAAlign(T num, T rnd)
+{
+    return (((rnd) == 0) ? 0 : (((num) + (rnd) - 1) / (rnd) * (rnd)));
+}
+
+template <typename T1, typename T2> __aicore__ inline T1 Min(T1 a, T2 b)
+{
+    return (a > b) ? (b) : (a);
+}
+
+template <typename T> __aicore__ inline size_t BlockAlign(size_t s)
+{
+    if constexpr (IsSameType<T, int4b_t>::value) {
+        return (s + 63) / 64 * 64;
+    }
+    size_t n = (32 / sizeof(T));
+    return (s + n - 1) / n * n;
+}
+
+struct RunInfo {
+    uint32_t loop;
+    uint32_t bIdx;
+    uint32_t gIdx;
+    uint32_t s1Idx;
+    uint32_t s2Idx;
+    uint32_t bn2IdxInCurCore;
+    uint32_t curSInnerLoopTimes;
+    uint64_t tndBIdxOffsetForQ;
+    uint64_t tndBIdxOffsetForKV;
+    uint64_t tensorAOffset;
+    uint64_t tensorBOffset;
+    uint64_t tensorARopeOffset;
+    uint64_t tensorBRopeOffset;
+    uint64_t attenOutOffset;
+    uint64_t attenMaskOffset;
+    uint64_t topKBaseOffset;
+    uint32_t actualSingleProcessSInnerSize;
+    uint32_t actualSingleProcessSInnerSizeAlign;
+    bool isFirstSInnerLoop;
+    bool isChangeBatch;
+    uint32_t s2BatchOffset;
+    uint32_t gSize;
+    uint32_t s1Size;
+    uint32_t s2Size;
+    uint32_t mSize;
+    uint32_t mSizeV;
+    uint32_t mSizeVStart;
+    uint32_t tndIsS2SplitCore;
+    uint32_t tndCoreStartKVSplitPos;
+    bool isBmm2Output;
+    bool isValid = false;
+
+    static constexpr uint32_t n2Idx = 0;
+    uint64_t actS1Size = 1;
+    uint64_t curActualSeqLenOri = 0ULL;
+
+    uint32_t gS1Idx;
+    uint64_t actS2Size = 1;
+    uint32_t actMBaseSize;
+    bool isLastS2Loop;
+    int32_t nextTokensPerBatch = 0;
+    int64_t threshold;
+    uint32_t curTopKIdx = 0;
+    uint64_t curOffsetInSparseBlock = 0;
+};
+
+struct ConstInfo {
+    static constexpr uint32_t SFA_SYNC_MODE2 = 2;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_32B = 32;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_64B = 64;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_256B = 256;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_512B = 512;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_1K = 1024;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_2K = 2048;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_4K = 4096;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_8K = 8192;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_16K = 16384;
+    static constexpr uint32_t BUFFER_SIZE_BYTE_32K = 32768;
+    static constexpr float FLOAT_ZERO = 0;
+    static constexpr float FLOAT_MAX = 3.402823466e+38F;
+
+    uint32_t preLoadNum = 0U;
+    uint32_t nBufferMBaseSize = 0U;
+    uint32_t syncV1NupdateC2 = 0U;
+    uint32_t syncV0C1 = 0U;
+    uint32_t syncC1V1 = 0U;
+    uint32_t syncV1C2 = 0U;
+    uint32_t syncC2V2 = 0U;
+    uint32_t syncC2V1 = 0U;
+
+    uint32_t mmResUbSize = 0U;
+    uint32_t vec1ResUbSize = 0U;
+    uint32_t bmm2ResUbSize = 0U;
+    uint64_t batchSize = 0ULL;
+    uint64_t gSize = 0ULL;
+    uint64_t qHeadNum = 0ULL;
+    uint64_t kvHeadNum;
+    uint64_t headDim;
+    uint64_t headDimRope;
+    // packed Q 的 head 行距（= headDim + headDimRope）。Q 是 [T, gSize, 576] 单平面打包，
+    // 与 kvMergeGm_ 的「nope 平面 / rope 平面」两平面布局不同，禁止混用 headDim。
+    uint64_t qRowStride = 0ULL;
+
+    // ── FD（s2 切核）相关 ────────────────────────────────────────────────────────
+    // segId：本核负责的 s2 段号（0..splitKVNum-1）；fdRowsTotal：FD partial 布局里每段的
+    // 全局 head 行数（= T * gSize）。两者一起决定 accumOut / lse 的 [seg][row] 寻址。
+    uint32_t segId = 0U;
+    uint64_t fdRowsTotal = 0ULL;
+    // host 下发的 cluster 总数（phaseC 按它分片；usedCoreNum 会被 InitCalcParamsEach 改小，不能用）
+    uint32_t coreNumTotal = 0U;
+    uint64_t kvSeqSize = 0ULL;
+    uint64_t qSeqSize = 1ULL;
+    int64_t kvCacheBlockSize = 0;
+    uint32_t maxBlockNumPerBatch = 0;
+    uint32_t splitKVNum = 0U;
+    SFA_LAYOUT outputLayout;
+    uint32_t sparseMode = 0;
+    int64_t preTokens = INT64_MAX;
+    int64_t nextTokens = INT64_MAX;
+    uint32_t attentionMode = 2;
+    bool returnSoftmaxLse = false;
+    bool needInit = false;
+
+    uint32_t actualCombineLoopSize = 0U;
+    uint64_t combineLseOffset = 0ULL;
+    uint64_t combineAccumOutOffset = 0ULL;
+
+    uint32_t actualLenDimsQ = 0U;
+    uint32_t actualLenDimsKV = 0U;
+
+    uint32_t s2Start = 0U;
+    uint32_t s2End = 0U;
+
+    uint32_t bN2Start = 0U;
+    uint32_t bN2End = 0U;
+    uint32_t gS1Start = 0U;
+    uint32_t gS1End = 0U;
+
+    uint32_t tndFDCoreArrLen = 0U;
+    uint32_t coreStartKVSplitPos = 0U;
+
+    uint32_t mBaseSize = 1ULL;
+    uint32_t s2BaseSize = 1ULL;
+
+    int64_t sparseBlockSize = 0;
+    uint32_t sparseBlockCount = 0;
+
+};
+
+struct MSplitInfo {
+    uint32_t nBufferIdx = 0U;
+    uint32_t nBufferStartM = 0U;
+    uint32_t nBufferDealM = 0U;
+    uint32_t vecStartM = 0U;
+    uint32_t vecDealM = 0U;
+};
+
+#endif

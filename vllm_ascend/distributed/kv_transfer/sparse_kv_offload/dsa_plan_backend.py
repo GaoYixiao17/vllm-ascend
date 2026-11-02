@@ -32,9 +32,10 @@ DSA_LOOKUP_RECONCILE = 2
 
 def _npu_index_capacity(max_model_len: int, lookup_backend: str = "turbo_lookup") -> int:
     """Round the forward index to the 16K tile consumed by DSA Lookup."""
+    capacity = cdiv(max_model_len, DSA_INDEX_TILE_SIZE) * DSA_INDEX_TILE_SIZE
     if lookup_backend == "fused_lookup_update":
-        return DSA_FUSED_INDEX_CAPACITY
-    return cdiv(max_model_len, DSA_INDEX_TILE_SIZE) * DSA_INDEX_TILE_SIZE
+        return max(DSA_FUSED_INDEX_CAPACITY, capacity)
+    return capacity
 
 
 class DsaAttentionInputs(NamedTuple):
@@ -152,13 +153,13 @@ class DsaPlanBackend:
         self._initialize_npu_lookup_states(device)
 
     @staticmethod
-    def validate_operators(lookup_backend: str) -> None:
+    def validate_operators(lookup_backend: str, attention_backend: str = "sfa_offload") -> None:
         names = (
             ("dsa_lookup_update",)
             if lookup_backend == "fused_lookup_update"
             else ("dsa_lookup_prepare_plan", "dsa_maintain")
         )
-        for name in (*names, "sfa_offload"):
+        for name in (*names, attention_backend):
             if not hasattr(torch.ops._C_ascend, name):
                 raise RuntimeError(f"NPU sparse offload requires custom operator {name}")
 

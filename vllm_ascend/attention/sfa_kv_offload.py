@@ -224,6 +224,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         self.block_size = self.vllm_config.cache_config.block_size
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.lookup_backend = offload_cfg.lookup_backend
+        self.offload_attention_backend = offload_cfg.attention_backend
+        if self.offload_attention_backend == "sfa_offload_opt" and not self.enable_sparse_sfa_c8:
+            raise NotImplementedError("sfa_offload_opt requires packed sparse C8 attention")
         self.supports_returned_output = (
             self.lookup_backend in ("turbo_lookup", "fused_lookup_update") and self.qk_rope_head_dim > 0
         )
@@ -1065,7 +1068,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 kv_cache_rope=selection_v.view(-1, self.block_size, selection_v.shape[-1]),
                 host_kv_cache_rope=self._flatten_pa_cache(host_v),
             )
-        attn_output = self._require_custom_op("sfa_offload")(
+        attn_output = self._require_custom_op(getattr(self, "offload_attention_backend", "sfa_offload"))(
             query=query,
             kv_cache=selection_k,
             host_kv_cache=self._flatten_pa_cache(host_k),

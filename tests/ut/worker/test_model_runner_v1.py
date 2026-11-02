@@ -456,6 +456,33 @@ class TestDrafterMaxModelLen(unittest.TestCase):
         runner.drafter.dummy_run.assert_not_called()
         self.assertEqual(runner._draft_token_ids, [[], []])
 
+    def test_async_overflow_keeps_tensor_for_already_scheduled_drafts(self):
+        runner = self._build_runner(dp_size=2)
+        runner.use_async_scheduling = True
+        runner.device = torch.device("cpu")
+        runner._copy_draft_token_ids_to_cpu = MagicMock()
+        scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={"req-0": [31, 32], "req-1": [41, 42]})
+
+        runner._skip_drafting(scheduler_output=scheduler_output)
+
+        self.assertIsInstance(runner._draft_token_ids, torch.Tensor)
+        self.assertEqual(tuple(runner._draft_token_ids.shape), (2, 5))
+        self.assertIsNone(runner._draft_token_req_ids)
+        runner._copy_draft_token_ids_to_cpu.assert_called_once_with(scheduler_output, zeros_only=True)
+        runner.drafter.dummy_run.assert_called_once_with(num_tokens=1)
+
+        # Exercise the upstream scatter path that asserted on an empty list.
+        runner._pp_recv_work = None
+        runner.enable_prompt_embeds = False
+        runner.prev_positions = SimpleNamespace(np=np.array([0, 1]))
+        runner.prev_num_spec_tokens = 5
+        runner.input_batch.prev_sampled_token_ids = torch.tensor([[11], [21]], dtype=torch.int32)
+        runner.input_ids = CpuGpuBuffer(6, dtype=torch.int32, device=runner.device, pin_memory=False)
+        runner.input_ids.gpu.fill_(-1)
+        with patch("vllm.v1.worker.gpu_model_runner.PIN_MEMORY", False):
+            GPUModelRunner._prepare_input_ids(runner, scheduler_output, 2, 6, np.array([3, 6]))
+        torch.testing.assert_close(runner.input_ids.gpu, torch.tensor([11, 0, 0, 21, 0, 0], dtype=torch.int32))
+
 
 class TestAcceptedTokenSnapshot(unittest.TestCase):
     def _build_runner(self):

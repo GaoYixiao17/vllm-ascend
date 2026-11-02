@@ -2639,7 +2639,9 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     def _skip_drafting(
-        self, sampled_token_ids: torch.Tensor | None = None
+        self,
+        sampled_token_ids: torch.Tensor | None = None,
+        scheduler_output: "SchedulerOutput | None" = None,
     ) -> None:
         """Preserve sampled-token state, align DP ranks, and publish no drafts."""
         if (
@@ -2681,6 +2683,15 @@ class NPUModelRunner(GPUModelRunner):
             [] for _ in self.input_batch.req_ids
         ]
         self._draft_token_req_ids = self.input_batch.req_ids.copy()
+        if scheduler_output is not None and self.use_async_scheduling:
+            # Async input preparation can still consume already scheduled
+            # drafts at the context limit. Match upstream's zero Tensor
+            # fallback rather than exposing a CPU list to its scatter path.
+            self._draft_token_ids = torch.zeros(1, device=self.device, dtype=torch.int32).expand(
+                len(self.input_batch.req_ids), self.num_spec_tokens
+            )
+            self._draft_token_req_ids = None
+            self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
         self._draft_probs = None
         self._draft_prob_req_ids = None
 
@@ -2752,7 +2763,8 @@ class NPUModelRunner(GPUModelRunner):
         def propose_draft_token_ids(sampled_token_ids):
             if not input_fits_in_drafter:
                 self._skip_drafting(
-                    sampled_token_ids if use_padded_batch else None
+                    sampled_token_ids if use_padded_batch else None,
+                    scheduler_output,
                 )
                 return
             assert spec_decode_common_attn_metadata is not None

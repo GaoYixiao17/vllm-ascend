@@ -49,8 +49,12 @@ def test_npu_index_capacity_uses_lookup_tile_alignment(max_model_len, capacity):
     assert _npu_index_capacity(max_model_len) == capacity
 
 
-def test_fused_lookup_keeps_fixed_index_capacity():
-    assert _npu_index_capacity(1024000, "fused_lookup_update") == 131072
+@pytest.mark.parametrize(
+    ("max_model_len", "capacity"),
+    [(65536, 131072), (131072, 131072), (135000, 147456), (1024000, 1032192), (1048576, 1048576)],
+)
+def test_fused_lookup_scales_index_capacity_for_long_context(max_model_len, capacity):
+    assert _npu_index_capacity(max_model_len, "fused_lookup_update") == capacity
 
 
 @pytest.mark.parametrize("name", ["turbo_lookup", "fused_lookup_update"])
@@ -398,3 +402,11 @@ def test_tail_pool_reentry_preserves_active_request_and_resets_new_owner():
     assert (owner.tail_tags[:, :, 1] == 5).all()
     assert owner.tail_origin[1] == 123
     writeback_done.synchronize.assert_called_once()
+
+
+def test_selected_attention_operator_is_required():
+    available = SimpleNamespace(dsa_lookup_update=object(), sfa_offload_opt=object())
+    with patch.object(plan_module.torch.ops, "_C_ascend", available):
+        DsaPlanBackend.validate_operators("fused_lookup_update", "sfa_offload_opt")
+        with pytest.raises(RuntimeError, match="sfa_offload$"):
+            DsaPlanBackend.validate_operators("fused_lookup_update")

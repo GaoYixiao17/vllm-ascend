@@ -638,7 +638,7 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if not enable_custom_op():
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
-            DsaPlanBackend.validate_operators(self.lookup_backend)
+            DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
         else:
             _sparse_kv_ops()
 
