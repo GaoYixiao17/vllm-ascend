@@ -274,6 +274,10 @@ private:
         if (n > SFA_S2_SPLIT) {
             n = SFA_S2_SPLIT;
         }
+        // ★ 只允许 {1,2,4}：本值同时喂给 AsuWritePartialStat（写几段）、AsuZeroPartialStat
+        //   与 AsuPhaseCMerge（merge 几段，模板桶只有 4/2/1）。nSeg==3 会落进 <1> 桶 ⇒
+        //   只合并第 0 段、静默丢 2/3 的 KV 贡献，不 Trap。必须与 kernel_mla.h 那份逐字相同。
+        n = (n >= 4U) ? 4U : ((n >= 2U) ? 2U : 1U);
         return n;
     }
 
@@ -964,7 +968,19 @@ uint32_t SFAVectorService<TEMPLATE_ARGS>::CopyInKvSparse(
         const int32_t off0 = hit0 ? keyOffset0 : AsuDecMiss(keyOffset0);
         const int32_t off1 = hit1 ? keyOffset1 : AsuDecMiss(keyOffset1);
         const int32_t diff = (off0 < off1) ? (off1 - off0) : (off0 - off1);
-        if (diff >= 1) {
+        // ★ 合批必须同时有**上界**，否则是性能毒药（2026-10-31 移植自 A3 的实测结论）。
+        //   本段的 blockCount=2 用 srcStride=(diff-1)×行字节 表达两块间隔：
+        //     - FUSED / 连续 topk：diff≈1，stride 很小，合批有收益；
+        //     - 本算子的 offload_query 是**稀疏 topk**，相邻两项的源位置可差几百行，
+        //       stride 达数十万字节 ⇒ MTE2 退化成极慢的 strided 访问。
+        //   A3 上实测：去掉上界后 B=1 从 124µs → 320µs、B=8 从 156µs → 2109µs（9 倍），
+        //   且 20 发序列呈 293/245/5945/…/2222 的抖动，非冷启动。
+        //   故只在「同一 sparse block 内相邻」（diff ≤ kPairCopyMaxDiff）时才合批，
+        //   其余一律走下面的逐行连续搬（与 A3 arch22 的 CopyInKv 逐条同构）。
+        //   注：s2Idx(off0/off1) 对 hit 是槽号、对 miss 是 host 物理行号，两者都可能稀疏跳变，
+        //   因此上界对两条通路都必需。
+        constexpr int32_t kPairCopyMaxDiff = 2;
+        if (diff >= 1 && diff <= kPairCopyMaxDiff) {
             const bool zeroFirst = (off0 < off1);
             const int32_t start     = zeroFirst ? off0 : off1;
             const int32_t dSizeNope = static_cast<int32_t>(constInfo.dSizeNope);

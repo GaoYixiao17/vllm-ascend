@@ -147,24 +147,30 @@ public:
         // 注意：910b 与 910_93 共用同一份 arch22 源码，声明必须同源，否则 910b 会保留
         // 「声明 fp8、内核按 1B 读」的静默错。910b 未上机验证（报告里标注 declared/untested）。
         OpAICoreConfig cfg22;
+        // 4 组：{fp16,bf16} x {int8(量化), fp16/bf16(非量化)}
+        //   组 0: query fp16 + KV int8   组 1: query bf16 + KV int8
+        //   组 2: query fp16 + KV fp16   组 3: query bf16 + KV bf16   ← 非量化档（fp16 性能对比用）
+        // 非量化档的 KV 行是 1152B（512 nope x2B + 64 rope x2B），无行内 scale；
+        // 内核侧由 DTYPE_KEY 直接生成 SFAType<..., DTYPE_KEY>，kvInType==kvType ⇒ KVQ=false，
+        // 自动走非量化路径（host 写回被 if constexpr(KVQ) 关掉，符合语义）。
         cfg22.Input("query")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+            .DataType({ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
         cfg22.Input("key")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .DataType({ge::DT_INT8, ge::DT_INT8, ge::DT_FLOAT16, ge::DT_BF16})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
         cfg22.Input("value")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .DataType({ge::DT_INT8, ge::DT_INT8, ge::DT_FLOAT16, ge::DT_BF16})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
         cfg22.Output("attention_out")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+            .DataType({ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16})
             .FormatList({ge::FORMAT_ND});
         cfg22.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)

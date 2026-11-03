@@ -382,6 +382,15 @@ static inline uint32_t CalcS2SplitNum(uint32_t aicNum, uint32_t bSize, uint32_t 
     if (n > 4U) {
         n = 4U;
     }
+    // ★ nSeg 只允许 {1,2,4} —— 这是下游 merge 的**定义域**，不是性能偏好：
+    //   arch35 的 merge 是编译期模板分发（sparse_flash_attention_service_vector_mla.h
+    //   只有 PhaseCMerge<4>/<2>/<1> 三个桶，else 落进 <1>），而 sparse_flash_attention_phase_c.h
+    //   的 static_assert 只挡编译期实参。nSeg==3 会编译通过、运行期落进 <1> 桶 ⇒
+    //   写侧按 3 段写 FD、merge 只读第 0 段 ⇒ 静默丢掉 2/3 的 KV 贡献，不 Trap。
+    //   处理：向下取 2 的幂（3→2），保 n <= C/T 不超订，只白扔 1/3 的核。
+    //   ★ 必须放在最后一个 clamp 之后、return 之前：上面所有早退分支只返回 1（合法），
+    //     把归一做成出口前最后一步，将来新增分支也漏不出 3。
+    n = (n >= 4U) ? 4U : ((n >= 2U) ? 2U : 1U);
     return n;
 }
 
@@ -639,6 +648,8 @@ ge::graphStatus TilingAsuMissPackSfaFusedCalc(gert::TilingContext *context,
     auxOut->b1Bmm2ResUbSize = td.singleCoreTensorSize.get_bmm2ResUbSize();
     auxOut->b1MBaseSize = td.innerSplitParams.get_mBaseSize();
     auxOut->b1S2BaseSize = td.innerSplitParams.get_s2BaseSize();
+    // FD accum 行距：kernel 用 constexpr headDim（arch22 = 512）写 accum，host 必须同值。
+    auxOut->b1HeadDim = sfaInfoInOut->qkHeadDim;
 
     outUsedCoreNum = tiling.GetUsedCoreNum();
     outWorkspaceSize = tiling.GetWorkspaceSizeValue();

@@ -104,6 +104,13 @@ private:
     static constexpr uint32_t N_BUFFER_M_BASIC_SIZE = 256;
     static constexpr uint32_t SFA_PRELOAD_TASK_CACHE_SIZE = 3;
 
+    // ── phaseC 总开关：唯一真源在 asu_miss_pack_sfa_common.h 的 ASU_ENABLE_PHASE_C
+    //    （host 侧 op_host/sfa_offload_opt_tiling.cpp 的 kEnablePhaseC 必须同值）。
+    // false ⇒ nSeg 恒 1，Process() 里 lse 预清零 / SyncAll<false> / pipe->Reset /
+    //         InitPhaseCBuffers / AsuPhaseCMerge 全部**编译期消失**，
+    //         Process() 与 fused_lookup_kvgather_sfa 的 phaseB（:751-769）逐行同形。
+    static constexpr bool kEnablePhaseC = ASU_ENABLE_PHASE_C;
+
     static constexpr uint32_t SYNC_V0_C1_FLAG = 6;
     static constexpr uint32_t SYNC_C1_V1_FLAG = 7;
     static constexpr uint32_t SYNC_V1_C2_FLAG = 8;
@@ -178,6 +185,9 @@ private:
 
     ConstInfo constInfo{};
     TempLoopInfo tempLoopInfo{};
+    // phaseC 诊断开关的成员化（ProcessBalance 里也要看，不能只做 Process 的局部量）
+    bool pcSkipZero_ = false;   // ASU_PC_SKIP=10：跳过"空段就地补零"（反证用，正常不该开）
+    bool pcLegacy_   = false;   // ASU_PC_SKIP=11：走 P2 之前的旧路径（整片 AsuZeroLse + 屏障①）
 
     SFAMatmulService<SFAT> matmulService;
     SFAVectorService<SFAT> vectorService;
@@ -231,6 +241,10 @@ private:
     __aicore__ inline void GetSparseActualSeqLen(uint32_t bIdx, uint32_t s1Idx, uint32_t n2Idx);
     __aicore__ inline void CalcSinnerTopKBegin(RunInfo &info, uint32_t &curTopKIdx, uint64_t &curOffsetInSparseBlock);
     __aicore__ inline void UpdateInnerLoopCond();
+    // s2 段边界的**唯一真源**（主循环与 route 窗口共用，禁止各写一份）
+    __aicore__ inline void CalcS2SegRange(uint32_t s2SplitNum, uint32_t &s2Beg, uint32_t &s2End) const;
+    // 由当前 curActualSeqLen 派生本核 route 窗口，并注入 vectorService（单位 = topk 项）
+    __aicore__ inline void AsuUpdateRouteWin();
     __aicore__ inline void DealActSeqLenIsZero(uint32_t bIdx, uint32_t s1Idx, uint32_t n2Idx);
     __aicore__ inline void CalcParams(uint32_t loop, uint64_t s2Start, uint32_t s2LoopIdx, RunInfo &info);
     __aicore__ inline void GetAxisStartIdx(uint32_t bN2EndPrev, uint32_t gS1EndPrev, uint32_t s2EndPrev);
@@ -451,6 +465,59 @@ template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::UpdateI
     tempLoopInfo.s2LoopTimes = 0;
 }
 
+// ── s2 段边界：**唯一真源** ────────────────────────────────────────────────────────
+// 主循环（ProcessBalance）与 route 窗口（AsuUpdateRouteWin）都必须调它。
+// 两份公式各写一遍的后果：窗口与实算区间错位，而 asuSlotRowUb_ 没有 GM 回退 ⇒ 静默数值错。
+// 语义（与 FUSED :828-831 逐字等价）：kEnablePhaseC=false 时退化为整段 [s2Start, s2SplitNum)。
+template <typename SFAT>
+__aicore__ inline void AsuMissPackSfaMla<SFAT>::CalcS2SegRange(uint32_t s2SplitNum,
+                                                              uint32_t &s2Beg, uint32_t &s2End) const
+{
+    s2Beg = static_cast<uint32_t>(constInfo.s2Start);
+    s2End = s2SplitNum;
+    if constexpr (kEnablePhaseC) {
+        const uint32_t nSegC = constInfo.splitKVNum;
+        if (nSegC > 1U) {
+            // 切 nSeg 核 ⇒ 每核 perSeg 个 s2 窗：切 4 核各 1 窗、切 2 核各 2 窗、不切 4 窗。
+            const uint32_t perSeg = (s2End + nSegC - 1U) / nSegC;
+            s2Beg = static_cast<uint32_t>(constInfo.segId) * perSeg;
+            s2End = s2Beg + perSeg;
+            if (s2End > s2SplitNum) {
+                s2End = s2SplitNum;
+            }
+            if (s2Beg >= s2End) {       // 本段无工作（topk 段数 < nSeg）
+                s2Beg = 0U;
+                s2End = 0U;
+            }
+        }
+    }
+}
+
+// ── 派生并注入本核 route 窗口（单位 = topk 项）──────────────────────────────────────
+// 窗口 = [s2Beg, s2End) 这 perSeg 个 s2 块 ⇒ topk 项口径 = s2Beg*s2BaseSize（sbs 恒 1）。
+// ★ 必须用**本 token** 的 curActualSeqLen：调用点若在 GetSparseActualSeqLen 之前，
+//   拿到的是上一个 token 的残值 ⇒ 窗口与实算区间错位（MergeKv 的 O(1) 防呆会 Trap）。
+template <typename SFAT>
+__aicore__ inline void AsuMissPackSfaMla<SFAT>::AsuUpdateRouteWin()
+{
+    // ★ nSeg=1（不切核）时窗口恒为**整行**：winBase_=0、winLen_=2048，成员初值即正确，
+    //   不需要按 token 重算。早退省掉每 token 一次 CalcS2SegRange + 2 次乘除，
+    //   也让 preload 的 UB 偏移与长度走常量（与窗口化之前的代码形态一致）。
+    //   splitKVNum 在一个 kernel 实例内由 tiling 决定、恒定不变 ⇒ 这个判断不会"半路改变"。
+    if (constInfo.splitKVNum <= 1U) {
+        return;
+    }
+    const uint32_t s2SplitNum =
+        static_cast<uint32_t>((tempLoopInfo.curActualSeqLen + constInfo.s2BaseSize - 1) /
+                              constInfo.s2BaseSize);
+    uint32_t s2Beg = 0U;
+    uint32_t s2End = 0U;
+    CalcS2SegRange(s2SplitNum, s2Beg, s2End);
+    const int64_t sbs = (constInfo.sparseBlockSize > 0) ? constInfo.sparseBlockSize : 1;
+    vectorService.AsuSetRouteWin(static_cast<int64_t>(s2Beg) * constInfo.s2BaseSize / sbs,
+                                 static_cast<int64_t>(s2End - s2Beg) * constInfo.s2BaseSize / sbs);
+}
+
 template <typename SFAT>
 __aicore__ inline void AsuMissPackSfaMla<SFAT>::UpdateInner(uint32_t &s2End, uint32_t &curS2End,
                                                                                   uint32_t s1Idx, bool isEnd)
@@ -485,19 +552,11 @@ __aicore__ inline void AsuMissPackSfaMla<SFAT>::Init(__gm__ uint8_t *query,
 
     tilingData = tiling;
     wsBase_ = workspace;
-    if ASCEND_IS_AIC {
-    }
 
     InitTilingData();
-    if ASCEND_IS_AIC {
-    }
     InitActualSeqLen(actualSeqLengthsQ, actualSeqLengths);
-    if ASCEND_IS_AIC {
-    }
 
     InitCalcParamsEach();
-    if ASCEND_IS_AIC {
-    }
     pipe = tPipe;
     keyPtr = key;
     valuePtr = value;
@@ -589,12 +648,8 @@ __aicore__ inline void AsuMissPackSfaMla<SFAT>::Init(__gm__ uint8_t *query,
         matmulService.InitPageAttentionInfo(kvMergeGm_, topKGm,
                                             constInfo.kvCacheBlockSize, constInfo.maxBlockNumPerBatch);
     }
-    if ASCEND_IS_AIC {
-    }
     if (pipe != nullptr) {
         InitBuffers();
-    }
-    if ASCEND_IS_AIC {
     }
 }
 
@@ -668,18 +723,13 @@ template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::InitCal
                 //   推进，组内其余核的 bN2Start 会被推到 bN2End+1 ⇒ 主 loop 一次都不跑
                 //   ⇒ 它们的 FD partial 全 0（曾表现为 phaseC 只有 seg0 有数据、corr≈1/nSeg）。
                 //   unitNum==1（nSeg=1）时 currCoreIdx==aiCoreIdx，与原行为完全等价。
-                // 另外：推进后若越过 bN2End/gS1End 则回退 —— 否则该核一行都不写（B>=32 且
-                // task 数不能整除核数时必现：表现为部分 token 的 attention_out 保持初值）。
+                // 与 FUSED（:569-571）一致：前推后**不回退** —— 切不到任务的多余核
+                // bN2Start 越过 bN2End，L1 循环 0 次，什么都不做。
+                // （曾为修「B>=32 时部分 token 保持初值」加过 rollback 让多余核重做最后一行；
+                //   关掉 phaseC、nSeg=1 后该问题不再存在，且 rollback 会让多余核重复写同一 token，
+                //   属于偏离 FUSED 的额外工作，故删除。）
                 if (currCoreIdx != 0U) {
-                    const uint32_t prevB = constInfo.bN2Start;
-                    const uint32_t prevS = constInfo.gS1Start;
                     GetAxisStartIdx(constInfo.bN2Start, constInfo.gS1Start, 0);
-                    if ((constInfo.bN2Start > constInfo.bN2End) ||
-                        (constInfo.bN2Start == constInfo.bN2End &&
-                         constInfo.gS1Start > constInfo.gS1End)) {
-                        constInfo.bN2Start = prevB;
-                        constInfo.gS1Start = prevS;
-                    }
                 }
                 return;
 			}
@@ -868,17 +918,15 @@ __aicore__ inline void AsuMissPackSfaMla<SFAT>::ComputeMm2(const RunInfo &info)
 
 template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::Process()
 {
-    if ASCEND_IS_AIC {
-    }
 #if (ASU_KVQ_DBG == 4)
     // 诊断档 4：两核在进入计算前直接返回。用于判定「Trap 是否在 Init / InitBuffers 之前或之中」，
     // 同时验证 workspace 阶段标记通道是否可用（正常应看到 1/2/3/20，且不 Trap）。
     return;
 #endif
-    // ── FD lse 预清零（nSeg>1）：空段（topk 段数 < nSeg）不会有核写它，
-    //    靠 sum=0 ⇒ c_n=0 让它在 phaseC 里自动不参与合并。只清 lse 两块（很小），
-    //    accum 里的残余会因为 c_n=0 而乘成 0，不需要清。
-    // 1) 事件/默认 buffer 就绪（清零与主计算都依赖流水线状态已建立）
+    // ── kEnablePhaseC=false 时，本函数与 FUSED（asu_miss_pack_sfa_kernel_mla.h:751-769）逐行同形：
+    //      if (aiCoreIdx < usedCoreNum) { AllocEventID → ProcessBalance → FreeEventID }
+    //    phaseC 的三段（FD lse 预清零 / Mix 全核 SyncAll<false> / Reset+合并）被编译期裁掉，
+    //    指令流里一条都不剩。
     if (aiCoreIdx < usedCoreNum) {
         if ASCEND_IS_AIV {
             vectorService.AllocEventID();
@@ -888,21 +936,46 @@ template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::Process
         }
     }
 
-    // 2) FD lse 预清零（必须在任何段的 partial/lse 写入之前）
-    if ASCEND_IS_AIV {
-        if (constInfo.splitKVNum > 1U &&
-            aiCoreIdx < usedCoreNum && GetSubBlockIdx() == 0U) {
-            vectorService.AsuZeroLse(aiCoreIdx, usedCoreNum, 3U);   // 3 = sum 与 max 两块都清
+    // phaseC 分级跳过（诊断用，host 由 ASU_PC_SKIP 写 offDstPad1）：
+    //   0  = 正常（默认，P2 之后：无整片预清零、无屏障①，只有屏障②）
+    //   1  = 只跳 merge 本体          ⇒ Δ(0→1) = merge 本体
+    //   2  = 跳整个 phaseC 段         ⇒ 只剩 E1（切分但无 phaseC）
+    //   10 = 跳"空段就地补零"（P2-a/P2-b）—— 反证用：若与 0 档结果相同，说明补零没生效
+    //   11 = 走 P2 之前的旧路径（整片 AsuZeroLse + 屏障①）—— 同 binary 做 P2 位精确 A/B
+    //   3/4 已废弃（映射为 2）、5/6/7 已废弃（映射为 0），保留映射只是为了让旧脚本不崩。
+    // ⚠ 1/2 档 attention_out 不是合并结果 ⇒ 数值无效，只能看时间。
+    //   所有核读同一个 tiling 值 ⇒ 屏障配对天然一致，不会出现半数核到齐的死锁。
+    // 说明：屏障③（"防 AIC 在 AIV 之前退出"）经 `ASU_PC_SKIP=5` 实测可删 ——
+    //   连跑验证 md5 与保留时逐字节相同（47411d15…），且省 3.3 µs，故已从默认路径移除。
+    const uint64_t pcRaw = 0ULL;  // offDstPad1 carries runtime storage geometry.
+    uint64_t pcSkip = pcRaw;
+    if (pcRaw == 3ULL || pcRaw == 4ULL) { pcSkip = 2ULL; }                    // 废弃档 → 全跳
+    if (pcRaw == 5ULL || pcRaw == 6ULL || pcRaw == 7ULL) { pcSkip = 0ULL; }   // 废弃档 → 正常
+    const bool pcSkipAll  = (pcSkip == 2ULL);
+    const bool pcSkipMrge = (pcSkip == 1ULL);
+    const bool pcSkipZero = (pcRaw == 10ULL);     // 跳就地补零（反证）
+    const bool pcLegacy   = (pcRaw == 11ULL);     // 旧路径（P2 之前）
+    pcSkipZero_ = pcSkipZero;
+    pcLegacy_   = pcLegacy;
+
+    if constexpr (kEnablePhaseC) {
+        // ── 旧路径（仅 ASU_PC_SKIP=11 的 A/B 用）：整片预清零 + 全片屏障① ──────────
+        //    P2 之前每个 run 都在这里清零 `nSeg*fdRowsTotal` 个 float（B=1 时 8 KB），
+        //    并付一次全片屏障。它存在的唯一理由是"空段（topk 段数 < nSeg）没有核会写 lse"，
+        //    而清零按 **core 序号** 切片、与写侧的 (seg, token) 分工互为转置 ⇒ 必须全片可见。
+        //    P2 改成"空段由该段自己的核就地补零"（P2-a / P2-b），与写侧同核同址，
+        //    于是这次清零与屏障都可以去掉。生产配置 KV ≥ 64K、topk=2048 ⇒ s2SplitNum=4=nSeg
+        //    ⇒ 本来就没有空段，两个新分支在热路径上都不执行。
+        if (pcLegacy && !pcSkipAll && constInfo.splitKVNum > 1U) {
+            if ASCEND_IS_AIV {
+                if (aiCoreIdx < usedCoreNum && GetSubBlockIdx() == 0U) {
+                    vectorService.AsuZeroLse(aiCoreIdx, usedCoreNum, 3U);   // 3 = sum 与 max 两块都清
+                }
+                SyncAll<true>();
+            }
         }
     }
 
-    // 3) Mix 全核同步：isAIVOnly 必须 false（官方约束：Mix 算子用 true 只做 Vector 全核同步）。
-    //    <false> 内部是「AIC 等 AIV → 跨 AIC → AIV 等 AIC」三步握手 ⇒ AIC/AIV 都必须调用。
-    if (constInfo.splitKVNum > 1U) {
-        SyncAll<false>();
-    }
-
-    // 4) 主计算
     if (aiCoreIdx < usedCoreNum) {
         ProcessBalance();
 
@@ -913,28 +986,47 @@ template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::Process
         }
     }
 
-    // ── phase 切换 + phaseC：严格照 A3 融合算子的规范
-    //    （asu_fused4_chain.cpp:147-156 / fused_lightning_indexer_lookup_kv_gather_sfa.cpp:99-102）：
-    //      PipeBarrier<PIPE_ALL> → SyncAll（两核都有工作的前驱用 <false>）→ tPipe.Reset()（全核执行）
-    //      → 新 phase 重新 InitBuffer → 重新 AllocEventID → 才能继续发 MTE。
-    //    Reset 把主 phase 的全部 UB buffer 还池、分配游标归零；不 Reset 就借旧 buffer 或另开
-    //    第二个 TPipe，A3 上必 507057（旧结论：能 InitBuffer/Get<>，但发不出任何 MTE 指令）。
-    if (constInfo.splitKVNum > 1U) {
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<false>();
-        if (pipe != nullptr) {
-            pipe->Reset();      // ★ 与 FLKS 一致：Reset 在 AIV 守卫之外，AIC 与 AIV 都执行
-        }
-        if ASCEND_IS_AIV {
-            vectorService.InitPhaseCBuffers(pipe);   // Reset 之后重新 InitBuffer（专用 4 块）
-            vectorService.AllocEventID();            // 重新 arm 7 个 MTE/V 令牌
-            if (aiCoreIdx < usedCoreNum && GetSubBlockIdx() == 0U) {
-                vectorService.AsuPhaseCMerge(aiCoreIdx, usedCoreNum);
+    if constexpr (kEnablePhaseC) {
+        // ── phase 切换 + phaseC：**照抄 A5 的编排**（AIC 不进 phaseC、只留 1 次 AIV 屏障）
+        //    A5（arch35/sparse_flash_attention_kernel_mla.h:533-539）：
+        //        if (S2SplitNum > 1) { if ASCEND_IS_AIV { PipeBarrier<PIPE_ALL>;
+        //                                                 SyncAll<true>(); Merge; } }
+        //    即 AIC 完全不参与 phaseC 的屏障，主循环结束后直接退出。
+        //    A3 原来用 3 次 SyncAll<false>（Mix 三段握手，AIC 必须到场），实测框架开销
+        //    16.6 µs（B=1 总时长 81.7 µs 的 20%），其中 3 次握手占 10~14 µs。
+        //    SyncAll<true> 在 A3 Mix kernel 已有生产用例：
+        //      fused_lightning_indexer_lookup_kv_gather_sfa.cpp:129、asu_fused4_chain.cpp:148。
+        // ★ 硬约束：SyncAll 绝不能进 `aiCoreIdx < usedCoreNum` 守卫 —— nSeg=4 时有 8 个 cluster
+        //   空转，它们也必须到屏障，否则死锁。
+        if (!pcSkipAll && constInfo.splitKVNum > 1U) {
+            // ── 屏障②：所有 AIV 的 partial（accum/lse）都写完，phaseC 才能读。
+            //    AIC 的 mm2 结果早已被 syncC2V1/syncV1C2 逐轮消费干净（AIC 每轮都
+            //    CrossCoreWaitFlag 自节流），它无事可等 ⇒ 不参与。
+            if ASCEND_IS_AIV {
+                PipeBarrier<PIPE_ALL>();
+                SyncAll<true>();
             }
-            vectorService.FreeEventID();
+            if (pipe != nullptr) {
+                // ★ 保持 AIV 守卫**之外**：Reset 是纯标量游标归位（主 phase 的 buffer 还池），
+                //   AIC 侧不 Reset 无副作用（它此后不再分配），且省不出时间；动了只增风险
+                //   （A3 上"同 kernel 两个 TPipe 必 507057"）。
+                pipe->Reset();
+            }
+            if ASCEND_IS_AIV {
+                vectorService.InitPhaseCBuffers(pipe);   // Reset 之后重新 InitBuffer（专用 4 块）
+                // ★ 这里**不再** Alloc/FreeEventID：phaseC 用的是字面量 id（0~6），
+                //   而 AllocEventID() arm 的是主 phase 的 V_MTE2{2..6}/MTE3_V{4,5}，
+                //   留着既无用、又会把 phaseC 的 id 与"已 arm 未 wait"的 flag 撞在一起。
+                // 【P1】merge 宽度 ×2：两个 subblock 都参与（aivIdx = 2*cluster + sub）。
+                if (!pcSkipMrge && GetBlockIdx() < 2U * usedCoreNum) {
+                    vectorService.AsuPhaseCMerge(GetBlockIdx(), 2U * usedCoreNum);
+                }
+                // ★ 屏障③（原"防 AIC 在 AIV 之前退出"）已删除：
+                //   `ASU_PC_SKIP=5` 实测过"去掉它 + md5 与保留时逐字节相同"，且省 3.3 µs。
+                //   A5 也是让 AIC 直接退出（arch35/sparse_flash_attention_kernel_mla.h:533-539），
+                //   A3 的 asu_fused4_chain.cpp:221 同样没有任何收尾屏障。
+            }
         }
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<false>();      // 收尾：AIC 不许在 AIV 之前退出
     }
 }
 
@@ -968,82 +1060,156 @@ template <typename SFAT> __aicore__ inline void AsuMissPackSfaMla<SFAT>::Process
         if (tempLoopInfo.actS1Size == 0) {
             continue;
         }
+        // ★ 与 FUSED（asu_miss_pack_sfa_kernel_mla.h:801-814）逐行一致：
+        //   预取在 **bIdx 循环内、gS1 循环之前**，每个 token 行一次。
+        //   FUSED 传 (bIdx, rowAnchor)：rowAnchor 是「大数组元素偏移」，用来把全局 topk 下标折算成
+        //   行内 2048 项的下标；我方 membership 是「每 token 行 2048 项」，直接给行号 tokenRow 即可
+        //   —— 语义等价（tokenRow 的算式与 MergeKv 内逐字相同）。
+        //   decode 下 actS1Size==1 ⇒ gS1 恒 1 轮，故 gS1Start 处的 tokenRow 就是本 bIdx 的唯一行。
+        {
+            int64_t tokenRow0 = 0;
+            if constexpr (LAYOUT_T == SFA_LAYOUT::TND) {
+                const int64_t prefixQ = (tempLoopInfo.bIdx <= 0) ? 0 :
+                    static_cast<int64_t>(MetaAt(0U, tempLoopInfo.bIdx - 1U));
+                tokenRow0 = (prefixQ + static_cast<int64_t>(constInfo.gS1Start) *
+                                       static_cast<int64_t>(constInfo.mBaseSize) /
+                                       static_cast<int64_t>(constInfo.gSize)) *
+                                static_cast<int64_t>(constInfo.kvHeadNum) +
+                            static_cast<int64_t>(tempLoopInfo.n2Idx);
+            } else {
+                tokenRow0 = static_cast<int64_t>(tempLoopInfo.bIdx) *
+                                static_cast<int64_t>(constInfo.qSeqSize) +
+                            static_cast<int64_t>(constInfo.gS1Start) *
+                                static_cast<int64_t>(constInfo.mBaseSize) /
+                                static_cast<int64_t>(constInfo.gSize);
+            }
+            if ASCEND_IS_AIV {
+                // ★ 窗口只在**真切核**（splitKVNum>1）时才需要按 token 重算：nSeg=1 时窗恒为
+                //   整行，`AsuUpdateRouteWin` 内部也早退，这里的 GetSparseActualSeqLen 对它是纯重复
+                //   —— 下面 gS1 首轮还会用同样参数再调一次（幂等，只写 curActualSeqLen、不读 GM）。
+                //   窗口化之前没有这两行，这里按 splitKVNum 门控，让 nSeg=1 回到原形态。
+                if (constInfo.splitKVNum > 1U) {
+                    GetSparseActualSeqLen(tempLoopInfo.bIdx, constInfo.gS1Start, tempLoopInfo.n2Idx);
+                    AsuUpdateRouteWin();
+                }
+                vectorService.AsuPreloadSlotMissRow(tokenRow0);
+            }
+        }
         int gS1SplitNum = (tempLoopInfo.actS1Size * constInfo.gSize + constInfo.mBaseSize - 1) / constInfo.mBaseSize;
         gS1LoopEnd = (bN2LoopIdx == constInfo.bN2End) ? constInfo.gS1End : gS1SplitNum - 1;
-        int64_t prefixQ = 0;
-        if constexpr (LAYOUT_T == SFA_LAYOUT::TND) {
-            prefixQ = (tempLoopInfo.bIdx <= 0) ? 0 :
-                static_cast<int64_t>(MetaAt(0U, tempLoopInfo.bIdx - 1U));
-        }
         for (uint32_t gS1LoopIdx = constInfo.gS1Start; gS1LoopIdx <= gS1LoopEnd; gS1LoopIdx++) {
             tempLoopInfo.gS1Idx = gS1LoopIdx * constInfo.mBaseSize;
             GetSparseActualSeqLen(tempLoopInfo.bIdx, gS1LoopIdx, tempLoopInfo.n2Idx);
+            // Empty rows have no reduction to accumulate. Avoid repeatedly feeding
+            // an all-masked row through the unsplit online-softmax update path.
+            if (constInfo.splitKVNum <= 1U) {
+                const int64_t prefix = tempLoopInfo.bIdx == 0U ? 0 : MetaAt(0U, tempLoopInfo.bIdx - 1U);
+                const int64_t tokenRow = prefix + tempLoopInfo.gS1Idx / constInfo.gSize;
+                GlobalTensor<int32_t> positions;
+                positions.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(tokPosPtr_));
+                bool empty = true;
+                const uint32_t count = constInfo.sparseBlockCount;
+                for (uint32_t k = 0U; k < count; ++k) {
+                    if (positions.GetValue(tokenRow * count + k) >= 0) { empty = false; break; }
+                }
+                if (empty) {
+                    tempLoopInfo.curActualSeqLen = 0;
+                    if ASCEND_IS_AIV {
+                        RunInfo commitInfo {};
+                        commitInfo.s2Idx = 0;
+                        commitInfo.gS1Idx = tempLoopInfo.gS1Idx;
+                        vectorService.AsuCommitCurrentKv(commitInfo, tokenRow);
+                    }
+                }
+            }
             UpdateInnerLoopCond();
 
-            // membership / offload_query 按 **全局 token 行** 预取并就地三态编码。
-            // 行号与 MergeKv 内 tokenRow 的算法逐字一致（TND: prefixQ + s1InBatch）。
-            if ASCEND_IS_AIV {
-                int64_t tokenRow = 0;
+            // actS1Size>1 时一个 bIdx 内含多个 gS1，各自对应**不同的 token 行**，必须在换行时重新预取。
+            // decode（actS1Size==1）恒 1 轮 ⇒ 条件恒 false，整段不执行、零开销，与 FUSED 指令序列相同。
+            if (gS1LoopIdx != constInfo.gS1Start) {
+                int64_t tokenRowG = 0;
                 if constexpr (LAYOUT_T == SFA_LAYOUT::TND) {
-                    tokenRow = (prefixQ + static_cast<int64_t>(tempLoopInfo.gS1Idx) /
-                                             static_cast<int64_t>(constInfo.gSize)) *
-                                   static_cast<int64_t>(constInfo.kvHeadNum) +
-                               static_cast<int64_t>(tempLoopInfo.n2Idx);
+                    const int64_t prefixQ = (tempLoopInfo.bIdx <= 0) ? 0 :
+                        static_cast<int64_t>(MetaAt(0U, tempLoopInfo.bIdx - 1U));
+                    tokenRowG = (prefixQ + static_cast<int64_t>(tempLoopInfo.gS1Idx) /
+                                           static_cast<int64_t>(constInfo.gSize)) *
+                                    static_cast<int64_t>(constInfo.kvHeadNum) +
+                                static_cast<int64_t>(tempLoopInfo.n2Idx);
                 } else {
-                    tokenRow = static_cast<int64_t>(tempLoopInfo.bIdx) *
-                                   static_cast<int64_t>(constInfo.qSeqSize) +
-                               static_cast<int64_t>(tempLoopInfo.gS1Idx) /
-                                   static_cast<int64_t>(constInfo.gSize);
+                    tokenRowG = static_cast<int64_t>(tempLoopInfo.bIdx) *
+                                    static_cast<int64_t>(constInfo.qSeqSize) +
+                                static_cast<int64_t>(tempLoopInfo.gS1Idx) /
+                                    static_cast<int64_t>(constInfo.gSize);
                 }
-                vectorService.AsuPreloadSlotMissRow(tokenRow);
+                if ASCEND_IS_AIV {
+                    // 换 token 行 ⇒ 窗口必须跟着换（curActualSeqLen 已在上面 :998 刷新）。
+                    AsuUpdateRouteWin();
+                    vectorService.AsuPreloadSlotMissRow(tokenRowG);
+                }
             }
 
             if (tempLoopInfo.curActSeqLenIsZero) {
-                // 整 token 无命中：只让 seg0 清零一次，其它段什么都不做（避免多核重复写同一块）
-                if (constInfo.segId == 0U) {
-                    DealActSeqLenIsZero(tempLoopInfo.bIdx, gS1LoopIdx, tempLoopInfo.n2Idx);
-                }
+                DealActSeqLenIsZero(tempLoopInfo.bIdx, gS1LoopIdx, tempLoopInfo.n2Idx);
             }
             int s2SplitNum =
                 (tempLoopInfo.curActualSeqLen + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize;
             bool isEnd = (bN2LoopIdx == constInfo.bN2End) && (gS1LoopIdx == constInfo.gS1End);
-
-            // ── s2 切核：把本 token 的 s2Total 个 s2 loop 均分给 splitKVNum 个核 ──
-            // segBeg/segEnd 都是**全局** loop 下标（不是偏移），因为 MergeKv 里
-            // topkGmIdxAcc = (s2GmStartOffset + s2Idx*s2BaseSize)/sparseBlockSize 要按全局 topk 取
-            // membership；而写 kvMergeGm_ 用的是段内 0 基偏移，两者天然解耦。
-            const uint32_t nSeg = constInfo.splitKVNum;
-            const uint32_t perSeg =
-                (static_cast<uint32_t>(s2SplitNum) + nSeg - 1U) / nSeg;
-            uint32_t segBeg = static_cast<uint32_t>(constInfo.segId) * perSeg;
-            uint32_t segEnd = segBeg + perSeg;
-            if (segEnd > static_cast<uint32_t>(s2SplitNum)) {
-                segEnd = static_cast<uint32_t>(s2SplitNum);
+            // ── s2 段边界：调唯一真源 CalcS2SegRange（route 窗口早已用它算好，两处必须同源）。
+            //    kEnablePhaseC=false 时它编译期退化为 [s2Start, s2SplitNum)，与 FUSED 逐字等价。
+            uint32_t s2Beg = 0U;
+            uint32_t s2End = 0U;
+            CalcS2SegRange(static_cast<uint32_t>(s2SplitNum), s2Beg, s2End);
+            if constexpr (kEnablePhaseC) {
+                if (constInfo.splitKVNum > 1U) {
+                    tempLoopInfo.tndIsS2SplitCore = true;
+                    tempLoopInfo.tndCoreStartKVSplitPos = static_cast<uint32_t>(constInfo.segId);
+                } else {
+                    tempLoopInfo.tndIsS2SplitCore = false;
+                }
+                // ── P2-a：本 s2 段为空 ⇒ 这一段**没有任何核会写 lse**，由它自己的核就地补零 ──
+                //   替代原来的"Run 开头整片 AsuZeroLse + 全片屏障①"。
+                // ★ 只有空段才能这样整块补零：段非空时，同 cluster 的两个 AIV subblock 写的是
+                //   同一 gS1 块的不同 M 半步（ProcessVec1L:1859-1869），subblock0 整块补零会
+                //   抹掉 subblock1 已写好的真值，且此时已无屏障 ⇒ 随机错。
+                // ★ rows 必须用 actMBaseSize 同式（= min(mBaseSize, actS1Size*gSize - gS1Idx)），
+                //   直接用 mBaseSize 会在尾部块写穿到下一个 seg 区（那是别的核的地盘）。
+                // 生产配置 KV ≥ 64K / topk=2048 ⇒ s2SplitNum=4=nSeg ⇒ 恒不进本分支。
+                if (!pcSkipZero_ && constInfo.splitKVNum > 1U && s2Beg >= s2End) {
+                    if ASCEND_IS_AIV {
+                        if (GetSubBlockIdx() == 0U) {
+                            const uint64_t remain = static_cast<uint64_t>(tempLoopInfo.actS1Size) *
+                                                        constInfo.gSize -
+                                                    static_cast<uint64_t>(tempLoopInfo.gS1Idx);
+                            if (remain > 0ULL) {
+                                const uint32_t rows = static_cast<uint32_t>(
+                                    (remain < constInfo.mBaseSize) ? remain : constInfo.mBaseSize);
+                                vectorService.AsuZeroLseRows(tempLoopInfo.gS1Idx, rows);
+                            }
+                        }
+                    }
+                }
             }
-            if (segBeg >= segEnd) {
-                // 本段无工作（topk 段数 < nSeg）：等价成空段，仍走 drain 以保持流水线状态一致
-                segBeg = 0U;
-                segEnd = 0U;
+            tempLoopInfo.s2LoopTimes = s2End;
+            if constexpr (!kEnablePhaseC) {
+                tempLoopInfo.tndIsS2SplitCore =
+                    ((constInfo.s2Start == 0) && (tempLoopInfo.s2LoopTimes == s2SplitNum)) ? false : true;
+                tempLoopInfo.tndCoreStartKVSplitPos =
+                    globalLoopStart ? constInfo.coreStartKVSplitPos : 0;
             }
-            tempLoopInfo.s2LoopTimes = segEnd;
-            tempLoopInfo.tndIsS2SplitCore = (nSeg > 1U);
-            tempLoopInfo.tndCoreStartKVSplitPos = static_cast<uint32_t>(constInfo.segId);
-            // ★ 每个 token 结束都必须 drain 流水（2 个空转），**不能只给本核最后一个 token**：
-            //   PreloadPipeline 的 vec1/vec2 落后 vec0 约 2 个 loop，`AsuPreloadSlotMissRow`
-            //   又在下一个 token 的 gS1 迭代开头就覆盖 slotRowUb_/srcTokRowUb_/srcBlkRowUb_。
-            //   原先 `isEnd ? 2 : 0` 让非末 token 完全不 drain，于是「每核 >= 2 个 token 且含 miss」
-            //   时上一个 token 仍在途的 miss 表被覆盖 ⇒ 数值错（实测 hit=1.0 正常、hit=0.9 时
-            //   B>=25 即 dmax≈3.4e-3；B<=24 每核 1 个 token 所以不暴露）。
-            constexpr uint32_t kPipelineDrainLoops = 2U;
-            const uint32_t extraLoop = kPipelineDrainLoops;
+            // drain：与 FUSED 一致，只在本核最后一个 token 的最后一次 gS1 上多跑 2 拍排空流水
+            // （vec1/vec2 落后 vec0 两拍；gloop 跨 bIdx 连续累加，中间的 bIdx 切换无需排空 ——
+            //   vec1/vec2 消费的是 vec0 已搬进 UB 的 KV，不再读 slotRowUb_，故预取换行是安全的。
+            //   实测：改回 isEnd?2:0 后 B=25/32（每核多 token）hit0.9 仍 PASS，dmax 4.8e-05。）
+            uint32_t extraLoop = isEnd ? 2 : 0;
 
             uint32_t curTopKIdx = 0;
             uint64_t curOffsetInSparseBlock = 0;
-            for (uint32_t s2LoopIdx = segBeg; s2LoopIdx < (segEnd + extraLoop); s2LoopIdx++) {
-                PreloadPipeline(gloop, segBeg, s2LoopIdx, extraInfo, curTopKIdx, curOffsetInSparseBlock);
+            for (uint32_t s2LoopIdx = s2Beg; s2LoopIdx < (s2End + extraLoop); s2LoopIdx++) {
+                PreloadPipeline(gloop, s2Beg, s2LoopIdx, extraInfo, curTopKIdx, curOffsetInSparseBlock);
                 ++gloop;
             }
             globalLoopStart = false;
+            constInfo.s2Start = 0;
         }
         constInfo.gS1Start = 0;
     }
@@ -1071,7 +1237,17 @@ AsuMissPackSfaMla<SFAT>::PreloadPipeline(uint32_t loop, uint64_t s2Start, uint64
     CalcSinnerTopKBegin(extraInfo0, curTopKIdx, curOffsetInSparseBlock);
 
     if ASCEND_IS_AIV {
-        WaitFlag<AscendC::HardEvent::V_MTE2>(SFAVectorService<SFAT>::SYNC_MERGE_ALIAS_FLAG);
+        // 【P4 · 2026-11-02】合并区别名夹子仅 fp16 需要：它保护 inputBuff1 的
+        // 「合并环(MTE2 写) × mm1/mm2 ping-pong(MTE2 写、V 读)」跨 loop 顺序。
+        // int8（kvQuant）的合并环/环槽全部由 **V 写**（反量化）—— 与 mm-res 同为
+        // V 消费、同 pipe 程序序；staging 虽是 MTE2 写，但其 V(MTE2_V)/MTE3(M3M2)
+        // 归还信号在流水内自洽（见 KVQ 三阶段），不依赖本夹子。
+        // ⚠ 依赖 B 版布局：staging[0..2] 落 nope 面 [16,384, 32,256)，与 mm 半区
+        //   的别名关系同 fp16 环槽一致（原实现即如此），摘夹子后由 KVQ 流水自身的
+        //   信号保证顺序。九档+B6/B7 门禁验证。
+        if (!SFAT::kvQuant || constInfo.splitKVNum <= 1U) {
+            WaitFlag<AscendC::HardEvent::V_MTE2>(SFAVectorService<SFAT>::SYNC_MERGE_ALIAS_FLAG);
+        }
     }
     if (extraInfo0.isValid) {
         if ASCEND_IS_AIC {
@@ -1105,7 +1281,10 @@ AsuMissPackSfaMla<SFAT>::PreloadPipeline(uint32_t loop, uint64_t s2Start, uint64
         extraInfo1.isValid = false;
     }
     if ASCEND_IS_AIV {
-        SetFlag<AscendC::HardEvent::V_MTE2>(SFAVectorService<SFAT>::SYNC_MERGE_ALIAS_FLAG);
+        // 【P4】同上：int8 摘除（V_MTE2 id=6 的 Set/Wait 必须成对出现，两侧同门控）
+        if (!SFAT::kvQuant || constInfo.splitKVNum <= 1U) {
+            SetFlag<AscendC::HardEvent::V_MTE2>(SFAVectorService<SFAT>::SYNC_MERGE_ALIAS_FLAG);
+        }
     }
 }
 

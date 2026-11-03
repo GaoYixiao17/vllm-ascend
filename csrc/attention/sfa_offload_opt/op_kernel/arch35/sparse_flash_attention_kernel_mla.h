@@ -114,6 +114,10 @@ private:
         if (n > S2_SPLIT_MAX) {
             n = S2_SPLIT_MAX;
         }
+        // ★ 只允许 {1,2,4}：本值决定 unitNum / segIdx / usedCoreNum 的段索引空间，
+        //   **必须**与 service_vector_mla.h 里那份逐字相同，否则分配与写出/合并的段索引错配 ⇒ 静默错。
+        //   nSeg==3 会让 arch35 的 merge 落进 PhaseCMerge<1> 桶（只有 4/2/1 三个运行期桶）。
+        n = (n >= 4U) ? 4U : ((n >= 2U) ? 2U : 1U);
         return n;
     }
     int64_t segIdx_ = 0;

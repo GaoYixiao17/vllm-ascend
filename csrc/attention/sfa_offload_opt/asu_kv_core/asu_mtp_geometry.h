@@ -3,9 +3,10 @@
 
 #ifndef ASU_MTP_LEVEL
 
-// 几何档位：0=MF1/SLOT10240/TBL_W80，3=MF4/SLOT16384/TBL_W128（其余档见 README）。
-// A3 真机按「先 MTP=0 单例」的顺序推进，故当前档位定为 0；改档必须 host+kernel 同值重编，
-// 且**不要**用 -DASU_MTP_LEVEL 覆盖（会绕过这里的 #ifndef 默认值）。
+// The framework expands MTP queries into independent token rows before dispatch.
+// Each row has TOPK entries, so the standalone request-concatenation factor is 1.
+// Runtime membership carries the actual shared-pool stride and pool id.
+// This does not disable speculative decoding (the engine may still use MTP3).
 #define ASU_MTP_LEVEL 0
 #endif
 

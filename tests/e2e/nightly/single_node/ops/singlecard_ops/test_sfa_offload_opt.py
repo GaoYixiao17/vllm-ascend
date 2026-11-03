@@ -31,10 +31,11 @@ def mapped_host_pool():
     offload.uninitialize()
 
 
+@pytest.mark.parametrize("touch_host_boundary", [False, True])
 @pytest.mark.parametrize("query_counts", [(1,), (4,), (1, 4), (4, 4, 4, 4)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("graph_mode", [False, True])
-def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, dtype, graph_mode):
+def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, dtype, graph_mode, touch_host_boundary):
     torch.manual_seed(8192)
     batch, rows = len(query_counts), sum(query_counts)
     options = {"dtype": torch.int32, "device": "npu"}
@@ -47,16 +48,24 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
     ids = torch.arange(batch, 0, -1, dtype=torch.int64, device="npu")
     cumulative = torch.tensor(query_counts, **options).cumsum(0).int()
     token_to_req = torch.repeat_interleave(torch.arange(batch), torch.tensor(query_counts)).int().npu()
-    lengths = torch.tensor([4096 + count for count in query_counts], **options)
-    table = torch.arange(batch * 33, **options).view(batch, 33).flip(0).contiguous()
-    topk = torch.randint(4096, (rows, TOPK), **options)
+    prefix = 4096 + (PAGE if touch_host_boundary else 0)
+    pages = prefix // PAGE + 1
+    lengths = torch.tensor([prefix + count for count in query_counts], **options)
+    table = torch.arange(batch * pages, **options).view(batch, pages).flip(0).contiguous()
+    if touch_host_boundary:
+        # Put the last historical token on the final allocated physical row.
+        # The current-token page remains valid and distinct for Host commit.
+        table[:, -2:] = table[:, -2:].flip(1)
+    topk = torch.randint(prefix, (rows, TOPK), **options)
+    if touch_host_boundary:
+        topk[:, 0] = prefix - 1
     if batch == 4:
         topk[-1].fill_(-1)
     query = torch.randn((rows, 16, 576), dtype=dtype, device="npu") * 0.1
-    host = mapped_host_pool.empty([batch * 33, PAGE, RECORD], dtype=torch.int8)
-    host[:, :, :512].copy_(torch.randint(-60, 60, (batch * 33, PAGE, 512), dtype=torch.int8))
-    host[:, :, 512:640].copy_((torch.randn(batch * 33, PAGE, 64).to(dtype) * 0.1).view(torch.int8))
-    host[:, :, 640:].copy_(torch.full((batch * 33, PAGE, 4), 0.01).view(torch.int8))
+    host = mapped_host_pool.empty([batch * pages, PAGE, RECORD], dtype=torch.int8)
+    host[:, :, :512].copy_(torch.randint(-60, 60, (batch * pages, PAGE, 512), dtype=torch.int8))
+    host[:, :, 512:640].copy_((torch.randn(batch * pages, PAGE, 64).to(dtype) * 0.1).view(torch.int8))
+    host[:, :, 640:].copy_(torch.full((batch * pages, PAGE, 4), 0.01).view(torch.int8))
     saved_host = host.clone()
     hot = host[0, 0].npu().repeat(batch * STRIDE, 1).view(-1, PAGE, RECORD)
     graph = None
@@ -65,7 +74,7 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
         # pool order and unequal query counts prohibit tokenRow/MTP inference.
         for step in range(3):
             if step == 2:
-                topk[:, ::2] = torch.randint(4096, (rows, TOPK // 2), **options)
+                topk[:, ::2] = torch.randint(prefix, (rows, TOPK // 2), **options)
                 if batch == 4:
                     topk[-1].fill_(-1)
             outputs = torch.ops._C_ascend.dsa_lookup_update(

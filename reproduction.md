@@ -911,3 +911,119 @@ PY
 1M 本轮三轮均值：旧 fused 38.094 ms/token，新 fused 35.044，旧 turbo+异步 Maintain 23.099。DP0/TP0 原生 gather+SFA 为旧 fused 138.43 μs、新 fused 161.05 μs；新路径计入输出处理为 190.04 μs。新旧输出从第 37 个 token 分歧，MTP 接受率不同；新组虽可重复，尚不能作为精度等价验收，也不能把端到端 TPOT 改善直接归因于融合内核加速。
 
 本轮新 fused run001 因 MTP 上下文末端空 draft 列表断言失败，修复后使用独立 run002 完成全部请求与采集。失败数据保留但没有混入正式均值。A5、其它量化模型、预取、在线 P/D、不同 BS 或其它硬件需要各自重新验证。
+
+### A3.11 p34 算子更新与独立复测（2026-11-03）
+
+本次导入 `itanfeng/vllm-ascend-csrc` 的 `feat/dsa-mtp-branch-c` 分支、tag `sfa-opt-p34-final`，完整提交为 `540c632ac0489b06be435ae871c90872e216a00a`。仅合入 `csrc/attention/sfa_offload_opt` 的更新，保留本工程的 Torch 接口、656B 物理 KV 行、672B staging、运行期 pool/stride 与当前 KV 写回契约。上游目录的 67 个文件经过 Git blob SHA1 校验，清单见本轮报告目录的 `upstream-source-manifest.json`；工程内适配后文件另有 SHA256 清单。
+
+本工程已将 MTP query 展开成逐 token 行，每行 TopK=2048。因此算子内部 `ASU_MTP_LEVEL=0` 表示 tiling 的逐行格式，整网仍使用 MTP3。直接照搬上游默认值 3 会将每行 TopK 误算为 512。适配还补充了热缓存回填的 MTE2→MTE3 依赖，并保留不分核路径的 UB/元数据保护；不分核且整行 TopK 无效时，提交当前 KV 并直接输出零。
+
+先使用 A3.2 的环境和 A3.7 的 1M 输入、79 层真实 KV snapshot。以下命令使用当前工程源码编译；不需要再次覆盖 vendor 目录：
+
+```bash
+cd /data/wangpeng/hhm/vllm-ascend
+source /usr/local/Ascend/cann-9.1.0/set_env.sh
+source /tmp/glm52-fused-ep8-bs4/runtime-env.sh
+export REPRO_PY=/tmp/glm53-flash-ep8-reproduction/venv/bin/python
+export SOC_VERSION=ascend910_9391
+export COMPILE_CUSTOM_KERNELS=1
+export MAX_JOBS=8
+"$REPRO_PY" -m pip install -v -e . --no-deps --no-build-isolation
+
+# 35 个设备用例：含 FP16/BF16、eager/graph、Host 边界及 1M 索引。
+"$REPRO_PY" -m pytest -x -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_sfa_offload_opt.py
+```
+
+已有 CANN 构建缓存时，必须确保变更后的 SFA 头文件重新生成 kernel binary。仅删除 Python 的 `__pycache__` 无法更新设备代码；检查本轮 `installed-kernels-sha256.json` 和安装目录中的实际 `.o`。本轮排查期间曾清除该算子的生成文件、stamp 和 binary，再执行 `bash csrc/build_aclnn.sh "$PWD" ascend910_9391`，保持其余算子缓存；最终旧 C8 binary 未改变。
+
+本轮采集脚本随报告保存，可复制到新的运行目录。迁移环境时，按 A3.1–A3.9 更新脚本中的 Python、CANN、模型、MemFabric、snapshot 和输入路径；`run_decode.py` 及采集器仍默认使用本机路径。
+
+```bash
+export REPRO_P34=/tmp/sfa-p34
+export REPRO_P34_REPORT="$PWD/benchmarks/sparse_kv_offload/a3/sfa_offload_opt/p34_20261103"
+mkdir -p "$REPRO_P34"
+cp -a "$REPRO_P34_REPORT/scripts/." "$REPRO_P34/"
+cp "$REPRO_P34_REPORT/runtime-env.sh" "$REPRO_P34/runtime-env-clean-npus.sh"
+source "$REPRO_P34/runtime-env-clean-npus.sh"
+
+# 保留当前 p34 OPP；构建旧 revision 的 OPP 时不替换当前 Python 安装。
+# 本轮直接使用升级前备份；其它环境可用以下命令生成同版本旧包。
+export REPRO_PREVIOUS=/tmp/sfa-before-p34
+mkdir -p "$REPRO_P34/opp-p34-validated"
+cp -a "$PWD/vllm_ascend/_cann_ops_custom/." "$REPRO_P34/opp-p34-validated/"
+git worktree add --detach "$REPRO_PREVIOUS" d971c076f4806853a15dffa76c0fa4b9ec2598e1
+git -C "$REPRO_PREVIOUS" submodule update --init --recursive
+bash "$REPRO_PREVIOUS/csrc/build_aclnn.sh" "$REPRO_PREVIOUS" ascend910_9391
+mkdir -p "$REPRO_P34/opp-before"
+cp -a "$REPRO_PREVIOUS/vllm_ascend/_cann_ops_custom/." "$REPRO_P34/opp-before/"
+
+# 确认没有本工程推理进程后，先切换为旧 OPP，测 C8。
+# p34 包已在上面备份；两组 OPP 使用相同 Torch 调用接口。
+"$REPRO_PY" - <<'PYOPP'
+import os, shutil
+from pathlib import Path
+r = Path(os.environ['REPRO_P34'])
+active = Path.cwd() / 'vllm_ascend/_cann_ops_custom'
+assert (r / 'opp-before/vendors').is_dir()
+assert (r / 'opp-p34-validated/vendors').is_dir()
+shutil.rmtree(active)
+shutil.copytree(r / 'opp-before', active)
+PYOPP
+"$REPRO_PY" "$REPRO_P34/collect_sdk.py" \
+  --backend sfa_offload --lookup fused_lookup_update --bs 1 \
+  --run "$REPRO_P34/c8-run006"
+
+# 控制器检查前一组成功退出，再测旧 opt，随后恢复 p34 OPP 并测 p34。
+# 迁移时同时修改 next_runs.py 的 root、active 和 py 路径。
+"$REPRO_PY" "$REPRO_P34/next_runs.py"
+
+for repro_case in c8-run006 previous-opt-run001 p34-run001; do
+  "$REPRO_PY" "$REPRO_P34/export_profiles.py" "$REPRO_P34/$repro_case"
+  "$REPRO_PY" "$REPRO_P34/analyze.py" "$REPRO_P34/$repro_case"
+  "$REPRO_PY" "$REPRO_P34/crop_trace.py" "$REPRO_P34/$repro_case"
+  "$REPRO_PY" "$REPRO_P34/scope.py" "$REPRO_P34/$repro_case"
+done
+```
+
+本轮正式整网测试使用物理 NPU 8–15（进程内 logical 0–7），三组均使用相同卡组。本轮统一显式设置 `--no-async-scheduling`，并在 snapshot 注册结束、真实请求开始之前，在全部 worker 上预热 `batch_matmul_transpose` 的 BF16 M=1–4 / heads=16 / K=512 / N=256 tiling cache。预热和 CPU barrier 均不进入正式计时。它们是本轮与 A3.10 历史结果的配置差异：初始异步尝试出现主模型图同步与 draft 元数据 all-reduce 阻塞；同步调度的冷启动尝试还观察到 BMM tiling 首次上传时的流同步阻塞。后续预热尝试也曾在原卡组停止推进；更换为空闲的物理 8–15 后完成正式基线。不能仅凭这些线程栈认定故障来自新版算子或 BMM。失败尝试单独保存，不能与有效结果混合。
+
+每组为一次预热、三次正式轮次、一次独立 msprof 请求；每次两个 DP 各一个请求。固定模型 `/data/model/GLM-5.2-w4a8c8`，TP4/DP2/EP8，BS1/rank（全局 BS2），输入 1,048,064、输出 512、总上下文 1,048,576；MTP3，主模型 FULL_DECODE_ONLY/bucket4、draft eager；INT8 主 KV 和 indexer KV，8204 blocks/rank，显存利用率 0.96。使用 `fused_lookup_update`、同步维护、关闭两种预取、`keep_device_kv_cache=false`，Host pool 上限 256GiB/DP。保持 BS1 是由于此前 1M/BS4 的显存容量检查不通过。
+
+正式 TPOT 仍取输出 token 80–464 的共同满批窗口。八 worker 各采集 decode step 25–36，分析全部 rank 的共同内部完整周期。比较原生 gather+SFA、含输出处理的范围、设备周期和 MTP 接受率；各 kernel 累加时间不能当作并行流水的 wall latency。旧 C8 本身也融合了 gather+SFA。A5 路径仅同步源代码，本次没有 A5 硬件验证。
+
+
+汇总本轮三个成功目录：
+
+```bash
+"$REPRO_PY" "$REPRO_P34/report.py" --output "$REPRO_P34_REPORT"
+```
+
+补充的单卡算子基准使用物理 NPU0，不运行 MoE/EP 集合通信，因此不能当作 EP8 整网 TPS。它使用合成 BF16 query、INT8 KV、历史长度 1,048,064、4 query rows、16 heads、Q576/V512、TopK2048、物理行 656B、hot stride10624、`scale_value=1/24`，seed8192。CPU 默认 NUMA 策略、Torch CPU threads=2；MemFabric SHARED/world1、reserve/alloc=1GiB。真实 fused Lookup 分别生成 cold、约89.99% hit、全 hit 计划；固定计划做20次预热、三轮各200次图重放、另外100次 profiler 调用。这里的 cold 指 KV miss，而不是 CPU 硬件缓存冷。每个场景对照 C8 验证数值及缓存字节。
+
+```bash
+REPRO_STD_VENDOR="$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+for repro_native in native-c8 native-previous-opt native-p34; do
+  repro_native_vendor="$REPRO_P34/opp-before/vendors/custom_transformer"
+  repro_native_backend=sfa_offload_opt
+  if [ "$repro_native" = native-c8 ]; then
+    repro_native_backend=sfa_offload
+  elif [ "$repro_native" = native-p34 ]; then
+    repro_native_vendor="$REPRO_P34/opp-p34-validated/vendors/custom_transformer"
+  fi
+  ASCEND_RT_VISIBLE_DEVICES=0 \
+  ASCEND_CUSTOM_OPP_PATH="$repro_native_vendor:$REPRO_STD_VENDOR" \
+  LD_LIBRARY_PATH="$repro_native_vendor/op_api/lib:$REPRO_STD_VENDOR/op_api/lib:${LD_LIBRARY_PATH:-}" \
+  "$REPRO_PY" "$REPRO_P34/native_operator_benchmark.py" \
+    --backend "$repro_native_backend" --rank 0 \
+    --output "$REPRO_P34/$repro_native/dp0-tp0" --profile
+done
+"$REPRO_PY" "$REPRO_P34/analyze_native.py"
+```
+
+自定义 OPP 路径中同时列出选定 vendor 和标准 vendor，并保持选定版本在前，避免框架 bootstrap 将标准包插到最前。原生 CSV 的 `Block Num` 为旧 opt 24、p34 16（Q4），用于辅助核对实际分核路径。单算子图 Event 间隔可能受 CPU 提交空隙限制，性能结论使用 msprof 的 native 和完整调用范围；完整范围包含 Cast/Mask 等输出处理。报告随附这9个场景的原生 CSV 和 timeline 压缩文件。
+
+
+本轮成功结果见 [p34 报告](benchmarks/sparse_kv_offload/a3/sfa_offload_opt/p34_20261103/report.html)。八卡均值：C8 / 旧 opt / p34 的原生算子耗时分别为 137.385 / 163.017 / 113.460 μs，含输出处理的范围为 137.385 / 191.055 / 141.302 μs；三轮 TPOT 为 42.3076 / 39.4208 / 38.9683 ms/token。p34 相对旧 opt 原生降低30.40%、完整范围降低26.04%；TPOT均值降低1.15%，但三轮范围重叠。两版 opt 在两个 DP 的512个输出token完全一致；C8与opt从第37个token起不同，因此不能将相对C8的整网差异全部归因于算子。该结果仅覆盖本轮 A3 / 同步调度 / BS1 配置。
+
+`report.py` 的数值和输出比较读取实际 run；其中日期、硬件及失败尝试叙述是本轮历史说明，迁移环境时应据新日志更新，并使用新输出目录保留历史报告。按 Input Shapes 的 Q1/Q4 分组只表示 query 行数：Q4 同时包含 verify 和部分 draft，不能仅据此严格拆分模型阶段。

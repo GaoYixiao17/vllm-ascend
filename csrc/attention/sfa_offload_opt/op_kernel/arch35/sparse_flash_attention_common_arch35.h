@@ -103,6 +103,11 @@ __aicore__ inline uint32_t SfaS2SplitNum(const CI &ci)
     if (n > SFA_S2_SPLIT) {
         n = SFA_S2_SPLIT;
     }
+    // ★ 只允许 {1,2,4}：merge 是编译期模板分发（只有 PhaseCMerge<4>/<2>/<1> 三个桶，
+    //   phase_c.h 的 static_assert 只挡编译期实参），nSeg==3 会落进 <1> 桶 ⇒
+    //   写侧按 3 段写 FD、merge 只读第 0 段 ⇒ 静默丢掉 2/3 的 KV 贡献。向下取 2 的幂。
+    //   ★ 必须在最后一个 clamp 之后、return 之前：上面所有早退只返回 1（合法）。
+    n = (n >= 4U) ? 4U : ((n >= 2U) ? 2U : 1U);
     return n;
 }
 

@@ -52,6 +52,19 @@ constexpr size_t FUSED_WORKSPACE_BYTES = 1024U * 1024U;
 // false：按下面的公式真正切核（生产态）。B 小时的核空转问题由它解决。
 // true ：强制 nSeg=1，行为与 Step 1 逐位一致，用于出问题时的回滚门。
 constexpr bool kForceSplitS2 = false;
+
+// ── phaseC 总开关（2026-10-31 定版顺序：先关它，把 phaseB 对齐 FUSED）──────────
+// false：nSeg 恒 1 ⇒ fdBytes=0、内核尾部整段 phaseC（AsuZeroLse / SyncAll / pipe->Reset /
+//        InitPhaseCBuffers / AsuPhaseCMerge）在编译期消失，phaseB 与
+//        fused_lookup_kvgather_sfa 的 phaseB 逐行同形。
+// true ：恢复 s2 切核 + phaseC 合并（小 batch 收益待重新量化）。
+// 实测依据：同一 B=1（MTP3/fp16/hit0.9）nSeg=1/2/4 = 124.0 / 134.9 / 139.8 µs ⇒
+// **切核当前是负收益**（每核 s2 loop 数 = 2048/512/nSeg，nSeg=4 时只有 1 个，填不满 3 级流水）。
+// 重开 phaseC 时必须同时约束 nSeg，见 kMinS2LoopsPerCore。
+constexpr bool kEnablePhaseC = true;
+// 每核至少要摊到的 s2 loop 数（仅 kEnablePhaseC=true 时生效）：
+// 3 级流水（SFA_PRELOAD_TASK_CACHE_SIZE=3）至少要 3~4 个 loop 才不空转。
+constexpr uint32_t kMinS2LoopsPerCore = 4U;
 // s2 切核段数上限。**必须与 arch35 的 SFA_S2_SPLIT 同值**
 // （op_kernel/arch35/sparse_flash_attention_common_arch35.h:34 `static constexpr uint32_t SFA_S2_SPLIT = 4;`）。
 // host 侧不能 include device 头，故在这里复述一次；两处任一处改动都要同步。
@@ -231,12 +244,8 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
                          "positive uint32 values."),
                return ge::GRAPH_FAILED);
 
-#if ASU_KVQ_ENABLE
-    OPS_ERR_IF(RecordElemCount(destination_kv_storage) != 656U &&
-                   RecordElemCount(destination_kv_storage) != ASU_KVQ_DST_ROW_BYTES,
-               OPS_LOG_E(context->GetNodeName(), "Packed destination must be 656B or 672B."),
-               return ge::GRAPH_FAILED);
-#endif
+    // 目的 KV 行宽的「元素数 + 字节数」双校验统一挪到 dtype 解析之后（见 kv_record_bytes 处）：
+    // 非量化档（fp16/bf16）行宽是 576 元素 x 2B = 1152B，与量化档 672 x 1B 不同，必须按 dtype 分流。
 
     const auto* destination_kv_desc =
         context->GetInputDesc(DESTINATION_KV_INPUT);
@@ -289,11 +298,23 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
         RecordElemCount(destination_kv_storage) *
         GetDataTypeSize(kv_dtype);
 #if ASU_KVQ_ENABLE
-    // 672 必须是「字节」而非仅「元素」：像 DT_INT16 也能凑出 672 个元素，但行宽会变成 1344B，
-    // 内核按 672B 行读就会静默错位。上面只查了元素数，这里补字节数。
-    OPS_ERR_IF(kv_record_bytes != 656U && kv_record_bytes != ASU_KVQ_DST_ROW_BYTES,
+    // 目的 KV 行宽双校验（元素数 + 字节数），按 dtype 分流：
+    //   量化档 int8/fp8   -> 672 元素 x 1B = 672B（656 行 + 16 pad）
+    //   非量化档 fp16/bf16 -> 576 元素 x 2B = 1152B（512 nope + 64 rope，无 pad）
+    // 两者都必须「元素数」与「字节数」同时精确匹配：DT_INT16 能凑出 672 个元素但 1344B，
+    // 内核按 672B 行读会静默错位。
+    const bool kv_unquantized = (kv_dtype == ge::DT_FLOAT16 || kv_dtype == ge::DT_BF16);
+    const uint64_t expect_rec_elms =
+        kv_unquantized ? 576ULL : static_cast<uint64_t>(ASU_KVQ_DST_ROW_BYTES);
+    OPS_ERR_IF(RecordElemCount(destination_kv_storage) != expect_rec_elms &&
+                   (kv_unquantized || RecordElemCount(destination_kv_storage) != 656U),
                OPS_LOG_E(context->GetNodeName(),
-                         "Packed KV records must contain 656 or 672 bytes."),
+                         "destination KV record elems mismatch: 672 for 1B quant, 576 for 2B unquant."),
+               return ge::GRAPH_FAILED);
+    OPS_ERR_IF(kv_record_bytes != (kv_unquantized ? 1152ULL : RecordElemCount(destination_kv_storage)),
+               OPS_LOG_E(context->GetNodeName(),
+                         "destination KV record bytes must be elems x sizeof(dtype) "
+                         "(672B quant / 1152B unquant)."),
                return ge::GRAPH_FAILED);
 #endif
     OPS_ERR_IF(kv_record_bytes != 656U && kv_record_bytes % 32U != 0U,
@@ -337,7 +358,15 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
 
     SfaOffloadOptTilingData tiling;
 
-    context->SetBlockDim(totalClusterNum);
+    // 【A5 及非 A3】blockDim 恒 = 物理 cluster 数。
+    //   arch35 的 usedCoreNum 由 kernel 侧 `GetBlockNum()` 自推（arch35/sparse_flash_attention_kernel_mla.h:236），
+    //   所以 blockDim 与 tiling 天然解耦，这里不需要也不应该跟着 batch 收缩。
+    //   A3(arch22) 的按需设见下方 set_b1S2BaseSize 之后（必须先算出 s2SplitNum）。
+    if (!isArch22Soc) {
+        uint32_t blkDim = totalClusterNum;
+
+        context->SetBlockDim(blkDim);
+    }
 
     MPSTilingInfo b1Info;
     SfaOffloadOptAux aux = {};
@@ -467,19 +496,34 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
     // 与下面的 nSeg 无关（nSeg 只决定切几段）。
     const uint32_t kTokenRows = static_cast<uint32_t>(query_storage.GetDim(0));
     // ── s2 切核份数：**逐行沿用 A5(arch35) 的同一套策略**，不要另造公式 ──────────────
-    // 真源（device 侧）：op_kernel/arch35/sparse_flash_attention_common_arch35.h:91 SfaS2SplitNum()
-    //   if constexpr (IS_SPLIT_G) return 1;                    // split_g 档不切 s2
-    //   if (ci.gSize > 64) return 1;                           // head 大（>64）不切核
-    //   gNum = (gSize > 64) ? 2 : 1;   // 上一行已 return ⇒ 恒 1
-    //   tasks = (ci.bSize == 0) ? 1 : ci.bSize;                // 口径是 request 数(bSize)，不是 token 行数
+    // 真源（device 侧）有三份拷贝，公式逐字相同：
+    //   op_kernel/arch35/sparse_flash_attention_kernel_mla.h（成员 S2SplitNum）
+    //   op_kernel/arch35/sparse_flash_attention_service_vector_mla.h（第三份）
+    //   op_kernel/arch35/sparse_flash_attention_common_arch35.h:91 SfaS2SplitNum（自由函数）
+    //   if constexpr (IS_SPLIT_G) return 1;    // split_g 档不切 s2（**只有两个成员版有**，
+    //                                          //   自由函数那份没有，其唯一调用点被 gSize>64 守卫）
+    //   if (ci.gSize > 64) return 1;           // head 大（>64）不切核
+    //   gNum = (gSize > 64) ? 2 : 1;   // 上一行已 return ⇒ 恒 1（三份都是死代码）
+    //   tasks = (ci.bSize == 0) ? 1 : ci.bSize;
     //   n = GetBlockNum() / (tasks * gNum);
-    //   if (n == 0) n = 1;                                     // 大 batch：核被占满 ⇒ 不切核、不跑 phaseC
-    //   if (n > SFA_S2_SPLIT) n = SFA_S2_SPLIT;                // SFA_S2_SPLIT = 4
-    // host 侧把同一公式算出来写进 tiling，保证两端 nSeg 完全一致（A3 的 FD 预算要用它）。
-    // 注意：**没有下界 2**。token 数 >= 核数时 nSeg 就是 1 ⇒ 不切核、FD 区 0 字节、
-    //       内核尾部不启动 phaseC —— 这是设计语义，不要为了"看起来快"再加下界。
+    //   if (n == 0) n = 1;                     // 大 batch：核被占满 ⇒ 不切核、不跑 phaseC
+    //   if (n > SFA_S2_SPLIT) n = SFA_S2_SPLIT;
+    //   n = (n >= 4) ? 4 : ((n >= 2) ? 2 : 1); // ★ 只允许 {1,2,4}，见下
+    //
+    // ★ `bSize` 的口径是 **token 行数 T**，不是 request 数：
+    //   bSize = actual_seq_lengths_query 的元素数，而本算子的契约要求该数组是 token 级前缀和
+    //   （INTERFACE_AND_WIRING.md §3.1），生产上 sfa_kv_offload.py 生成 arange(1, num_tokens+1)、
+    //   num_tokens = num_reqs × MTP_FACTOR ⇒ bSize == T == B_req × MTP_FACTOR。
+    //   所以 MTP 已经被 token 展开吸收进 bSize，公式里不需要再乘一次。
+    //   举例（MTP3 ⇒ MF=4）：B=2 时 request 数 2、行数 T=8，公式用的是 8 ⇒ n=24/8=3。
+    //   （旧注释写"口径是 request 数"，是错的，也是"以为公式丢了 MTP"的根因。）
+    //
+    // ★ 两条方向性约束，性质不同，别混：
+    //   - **没有下界 2**：T >= 核数时 nSeg=1 是设计语义（不切核、FD 区 0 字节、不启 phaseC），
+    //     不要为了"看起来快"再加下界（历史上加过、已撤销）。
+    //   - **有上界归一 3→2**：这是 merge 模板定义域带来的**永久**硬约束（见下），不是性能取舍。
     uint32_t s2SplitNum = 1U;
-    if (!kForceSplitS2) {
+    if (kEnablePhaseC && !kForceSplitS2) {
         const uint32_t tasks = (aux.b1BatchSize == 0U) ? 1U : static_cast<uint32_t>(aux.b1BatchSize);
         const bool splitGLikeA5 = kSplitG;                       // 对应 IS_SPLIT_G
         const bool headTooBigLikeA5 = (aux.b1NNumOfQInOneGroup > 64U);
@@ -489,26 +533,103 @@ static ge::graphStatus SfaOffloadOptTilingFunc(gert::TilingContext* context)
             uint32_t n = totalClusterNum / tasks;                // GetBlockNum() / (tasks * gNum)
             if (n == 0U) { n = 1U; }
             if (n > kSfaS2Split) { n = kSfaS2Split; }
+            // ★ 只允许 {1,2,4}：arch35 的 merge 是编译期模板（只有 PhaseCMerge<4>/<2>/<1>
+            //   三个运行期桶，phase_c.h 的 static_assert 只挡编译期实参）。nSeg==3 会编译通过、
+            //   运行期落进 <1> 桶 ⇒ 写侧按 3 段写 FD、merge 只读第 0 段 ⇒ 静默丢掉 2/3 的 KV。
+            //   arch22 的 merge 是运行期循环（2..8）能算对，但两端必须同式：nSeg 同时决定
+            //   fdAccumElems 与 blkDim，跨 SOC 分叉会让同一档位在两个平台上语义不同。
+            //   向下取 2 的幂：3→2（保 n <= C/T 不超订，只白扔 1/3 的核）。
+            n = (n >= 4U) ? 4U : ((n >= 2U) ? 2U : 1U);
             s2SplitNum = n;
         }
     }
+    // 【临时·实验】ASU_NSEG 覆盖 nSeg（诊断用）：取值域 **只有 {1,2,4}**。
+    // topk=2048 / s2BaseSize=512 ⇒ 每 token 只有 4 个 s2 loop，nSeg=4 时每核仅 1 个 loop，
+    // 填不满 3 级流水 —— 这个开关就是用来量"每核 loop 数 vs 流水深度"的。
+    // ⚠ v=3 已废弃：nSeg 的取值域由 merge 模板决定（原因见上面归一那段），
+    //   白名单不能比公式更宽，否则能人工造出在 A5 上静默算错的配置。
+
     tiling.set_b1SplitS2(s2SplitNum);
+    // 诊断：nSeg 直接决定 blkDim / FD 区字节数 / 是否启 phaseC，是排查的第一现场。
+    //   OPS_LOG 在容器里常常落不到 plog（路径随 session 变），这里同时打一行 stderr，
+    //   run_*.sh 的 stdout 就能直接看到，省一次"猜 nSeg"的往返。
     // FD partial 只在真切核时需要；nSeg=1 时一律 0，保证 workspace 与 Step1 完全一致。
     const uint64_t fdRowsTotal = static_cast<uint64_t>(kTokenRows) *
                                  static_cast<uint64_t>(aux.b1NNumOfQInOneGroup == 0U ? 1U
                                                                                      : aux.b1NNumOfQInOneGroup);
+    // ── FD accum 区大小 ────────────────────────────────────────────────────────
+    // 行距必须等于 **kernel 写 accum 时用的 headDim**（arch22: accumRow * constInfo.headDim，
+    // headDim 是 kernel_mla.h 里的 constexpr 512），lse 区起点 = accum 区起点 + accumOutSize。
+    // ★ 这里**不是** s2BaseSize！旧代码写 aux.b1S2BaseSize 只是因为"512 档下两者恰好相等"。
+    //   一旦 s2BaseSize 与 headDim 分离而未同步，FD 区会算错 ⇒ lse 与 accum 重叠，
+    //   phaseC 结果错且**不会 Trap**（仍在 8MB guard 内），极难定位。
     const uint64_t fdAccumElems = (s2SplitNum > 1U) ? static_cast<uint64_t>(s2SplitNum) * fdRowsTotal *
-                                                          static_cast<uint64_t>(aux.b1S2BaseSize == 0U ? 512U
-                                                                                                      : aux.b1S2BaseSize)
+                                                          static_cast<uint64_t>(aux.b1HeadDim)
                                                     : 0ULL;
     const uint64_t fdLseElems = (s2SplitNum > 1U) ? static_cast<uint64_t>(s2SplitNum) * fdRowsTotal : 0ULL;
     tiling.set_b1AccumOutSize(static_cast<uint32_t>(fdAccumElems));
     tiling.set_b1LogSumExpSize(static_cast<uint32_t>(2ULL * fdLseElems));
-    tiling.set_b1UsedCoreNum(aux.b1UsedCoreNum);
+    if (!isArch22Soc) {
+        tiling.set_b1UsedCoreNum(aux.b1UsedCoreNum);
+    }
     tiling.set_b1MmResUbSize(aux.b1MmResUbSize);
     tiling.set_b1Bmm2ResUbSize(aux.b1Bmm2ResUbSize);
     tiling.set_b1MBaseSize(aux.b1MBaseSize);
     tiling.set_b1S2BaseSize(aux.b1S2BaseSize);
+
+    // ── P0b（仅 A3）：blockDim 按需 = 实际干活的 cluster 数 ─────────────────────────────
+    // 背景：`SetBlockDim` 原来恒 24，但 B=1/MTP3 时只有 4 个(nSeg=1)或 16 个(nSeg=4)cluster 有活，
+    //   其余纯空转 —— 实测 ASU_BLKDIM=16 vs 24 快 4.2 µs、=4 vs 24 快 8.2 µs。
+    // ★ 必须与 `b1UsedCoreNum` **同源同改**：kernel 的 `blockNum` 来自 tiling
+    //   （asu_miss_pack_sfa_kernel_mla.h:665），不是 GetBlockNum()（A5 用的是后者，所以 A5 天然安全）。
+    //   只改 blockDim 不改 tiling ⇒ kernel 仍按 24 算任务组 ⇒ 尾部分组的 token 无人处理、
+    //   lse 尾段无人清、merge 的尾段无人合并 ⇒ **大面积静默错且不 Trap**。
+    // 闭式（与 kernel InitCalcParamsEach:664-688 构成不动点）：
+    //   U=nSeg, C=floor(24/U), T=token 行数；T>C ⇒ usedCoreNum=24（饱和）；否则 T*U（收缩）。
+    if (isArch22Soc) {
+        const uint32_t nSeg = (s2SplitNum == 0U) ? 1U : s2SplitNum;
+        const uint32_t perGroup = (totalClusterNum / nSeg == 0U) ? 1U : (totalClusterNum / nSeg);
+        // TND 下 ΣactS1 == query.Dim(0)。用它只会"偏大"⇒ 多几个空转核（无害）；偏小才是致命的。
+        const uint32_t groups = (kTokenRows > perGroup) ? perGroup : kTokenRows;
+        uint32_t blkDim = groups * nSeg;
+        if (blkDim == 0U) {
+            blkDim = nSeg;
+        }
+        if (blkDim > totalClusterNum) {
+            blkDim = totalClusterNum;
+        }
+
+        // 【实验开关】ASU_BLKDIM 语义收紧为「只许放大、且必须是 nSeg 倍数」——
+        //   保证它不可能造出「启动核数 < usedCoreNum」的致命形态；只用于同 binary 单变量 A/B。
+
+        OPS_ERR_IF((blkDim % nSeg) != 0U,
+                   OPS_LOG_E(context->GetNodeName(),
+                             "blockDim %u must be a multiple of nSeg %u (segId coverage).",
+                             blkDim, nSeg),
+                   return ge::GRAPH_FAILED);
+        context->SetBlockDim(blkDim);
+        tiling.set_b1UsedCoreNum(blkDim);          // ★ 覆盖上面 A5 分支之外的那次赋值
+        OPS_LOG_I(context->GetNodeName(),
+                  "P0b blkDim=%u (tokRows=%u nSeg=%u perGroup=%u groups=%u)",
+                  blkDim, kTokenRows, nSeg, perGroup, groups);
+    }
+
+    // ── FD accum / s2 内层基块的两条硬约束 ──────────────────────────────────────
+    // ① headDim：kernel 侧是 constexpr（arch22 = 512），host 用 qkHeadDim 填。必须 32 对齐
+    //    （accum 行 / DataCopy 的 32B 粒度），否则 FD 区逐行错位。
+    OPS_ERR_IF(aux.b1HeadDim == 0U || (aux.b1HeadDim % 32U) != 0U,
+               OPS_LOG_E(context->GetNodeName(),
+                         "FD accum row stride (headDim) %u must be a non-zero multiple of 32.",
+                         static_cast<unsigned>(aux.b1HeadDim)),
+               return ge::GRAPH_FAILED);
+    // ② s2BaseSize：必须 32 的倍数（nd2nz dValue / DataCopyPad 对齐）且整除 512
+    //    （kvMerge 环槽按 512 行排布，nL1Loops 的 N 尾块不能小于一个 tile）。
+    OPS_ERR_IF(aux.b1S2BaseSize == 0U || (aux.b1S2BaseSize % 32U) != 0U ||
+                   (512U % aux.b1S2BaseSize) != 0U,
+               OPS_LOG_E(context->GetNodeName(),
+                         "s2BaseSize %u must be a multiple of 32 and divide 512.",
+                         static_cast<unsigned>(aux.b1S2BaseSize)),
+               return ge::GRAPH_FAILED);
 
     const auto align512 = [](uint64_t v) -> uint64_t {
         return (v + 511ULL) / 512ULL * 512ULL;

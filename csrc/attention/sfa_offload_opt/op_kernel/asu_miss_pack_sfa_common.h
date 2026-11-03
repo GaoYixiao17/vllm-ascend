@@ -8,6 +8,26 @@
 
 using namespace AscendC;
 
+// ── phaseC 总开关（kernel / vector 共用的唯一真源）─────────────────────────────
+// host 侧 op_host/sfa_offload_opt_tiling.cpp 的 `kEnablePhaseC` 必须与本值一致。
+// false ⇒ nSeg 恒 1，phaseC 的三段（lse 预清零 / SyncAll<false> / Reset+合并）以及
+//         s2 切核全部在编译期消失，phaseB 与 fused_lookup_kvgather_sfa 的 phaseB 逐行等价。
+// true  ⇒ 恢复 s2 切核 + phaseC 合并。
+// 实测（A3/910_93、MTP3、fp16、head64、index128K、hit0.9、msprof Task Duration p50）：
+//   关闭 phaseC 并对齐 FUSED 骨架后 B=1/3/8/12/16/32/64 = 82.8/88.9/155.6/186.0/267.7/540.2/982.6 µs，
+//   相对上一版（139.3/152.3/241.8/252.9/366.4/731.4/1319.2）全线下降 26%~42%。
+//   而同一 B=1 下 nSeg=1/2/4 = 124.0/134.9/139.8 µs（旧版）⇒ 切核在当时是负收益。
+constexpr bool ASU_ENABLE_PHASE_C = true;
+
+// ── phaseC merge 的**行组大小**（唯一真源，2026-10-31 P1）──────────────────────────
+// merge 按全局 head 行切核后，每个 AIV 一次处理 PC_G_MAX 行。
+//   phase_c.h 的 G_MAX 与 InitPhaseCBuffers 的四块字节数**都必须**由它派生，
+//   否则 UB 分配与循环上界脱钩 ⇒ 越界（静默错值，不 Trap）。
+// 取 8 的理由：P1 让 merge 用满 2*usedCoreNum 个 AIV（B=1/nSeg=4 时 32 个），
+//   每 AIV 分到 fdRowsTotal/32 = 8 行（B=1/MTP3: 256/32），正好一组做完；
+//   同时 UB 从 188,416B 降到 98,304B，给后续向量化留余量。
+constexpr uint32_t PHASEC_G_MAX = 8U;
+
 namespace sfa_compat {
 constexpr uint32_t INIT_OUTPUT_TILE_ELEMS = 1024U;
 

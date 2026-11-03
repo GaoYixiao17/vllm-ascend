@@ -2,7 +2,7 @@ SfaOffloadOpt integration
 ========================
 
 Imported from ``itanfeng/vllm-ascend-csrc`` commit
-``1782f4f355248c71ef43f66dae982a6ccf1d93ec``. The source keeps separate
+``540c632ac0489b06be435ae871c90872e216a00a``. The source keeps separate
 arch22 (A3) and arch35 (A5) kernels. This branch enables the new consumer
 on A3 only; A5 engine integration remains pending.
 
@@ -68,3 +68,31 @@ Build and run::
 
 The operator comparison tolerance is numerical, not bitwise. End-to-end
 output repeatability and performance need separate real-model validation.
+
+P34 update (2026-11-03)
+-----------------------
+
+The imported tag is ``sfa-opt-p34-final``. The A3 path retains the upstream
+three-stage KVQ pipeline, batched dequantization/writeback, route windows,
+phase-C merge and reduced synchronization. Physical framework rows remain
+656B; stage rows remain 672B. Pair-copy byte strides and hot writeback lengths
+respect that distinction. A Host load at the last mapped row uses an exact
+656B copy with padding instead of reading 16 bytes past the allocation.
+
+Current-KV commit has one owner per query row, split and head group. The
+existing ``offDstPad1`` storage-geometry contract is preserved; upstream
+phase-C skip diagnostics and runtime tiling environment overrides are not
+enabled in production. A5 engine integration remains pending.
+
+The framework already expands MTP queries into independent token rows.
+``ASU_MTP_LEVEL=0`` therefore describes the standalone tiler's row format,
+not the engine's speculative decoding setting (which may still be MTP3).
+Importing the upstream default of 3 unchanged would divide the per-row
+TopK of 2048 by four and silently omit three quarters of the selected KV.
+
+KVQ hot-cache writeback uses an explicit MTE2-to-MTE3 dependency: waiting
+on the vector dependency alone does not order the independent MTE3 consumer.
+The unsplit path keeps conservative UB reuse and metadata fences. Entirely
+invalid query rows commit current KV and produce zeros without entering the
+repeated all-masked online-softmax update path; unused cross-core credits
+are drained as well.
