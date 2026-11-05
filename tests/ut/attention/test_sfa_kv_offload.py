@@ -585,3 +585,75 @@ def test_opt_consumes_fused_lookup_plan():
     test_npu_backends_share_host_capable_sfa_consumer(
         "fused_lookup_update", False, True, False, False, attention_backend="sfa_offload_opt"
     )
+
+
+@pytest.mark.parametrize("missing_ready", [False, True])
+@pytest.mark.parametrize("tuple_output", [False, True])
+def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_output):
+    impl = _make_fused_overlap_impl()
+    impl.lookup_backend = "turbo_lookup"
+    impl.enable_sparse_sfa_c8 = True
+    impl._is_mtp_layer = False
+    layer = "model.layers.2.self_attn"
+    topk = torch.tensor([[10, 11, -1, 12]], dtype=torch.int32)
+    membership = torch.zeros((1, 1, 2096), dtype=torch.int16)
+    ready = membership.clone()
+    ready[0, 0, 2076:2080] = torch.tensor([3, 4, 0, 6])
+    ready[0, 0, 2084] = 1
+    cumulative = torch.tensor([1], dtype=torch.int32)
+    lengths = torch.tensor([8], dtype=torch.int32)
+    table = torch.tensor([[0], [1]], dtype=torch.int32)
+    query = torch.ones((1, 2, 3))
+    rope = torch.ones((1, 2, 1))
+    cache = torch.zeros((2, 8, 1, 3), dtype=torch.int8)
+    plan = SimpleNamespace(
+        topk=topk,
+        membership=membership,
+        control_offset=2080,
+        group=("model.layers.1.self_attn", layer),
+        block_table=table,
+        resident_layout=(None, table, lengths),
+        common_inputs=(lengths, cumulative, lengths, table, lengths, cumulative),
+    )
+    prefetch = MagicMock()
+    prefetch.consume.return_value = membership if missing_ready else ready
+    manager = SimpleNamespace(
+        prepare_npu_fused_plan=MagicMock(return_value=plan),
+        topk_buffers_k=[cache],
+        topk_buffers_v=[cache[..., :0]],
+        _get_offload_layer_id=lambda _: 0,
+        get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache[..., :0]),
+        indexshare_prefetch=prefetch,
+        hidden_state_prefetch=None,
+        finish_npu_fused_layer=MagicMock(),
+    )
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_prefills=0,
+        token_to_req=cumulative,
+        req_ids_tensor=cumulative,
+        block_table=table,
+    )
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.DeviceOperator._execute_kv_quant_sparse_flash_attention",
+            return_value=(query, None, None) if tuple_output else query,
+        ) as resident_sfa,
+        patch.object(impl, "_require_custom_op") as offload_sfa,
+    ):
+        if missing_ready:
+            with pytest.raises(RuntimeError, match="completed prefetch plan"):
+                impl._execute_npu_fused_overlap_offload_decode(query, rope, topk, metadata, cumulative, lengths, layer)
+            resident_sfa.assert_not_called()
+        else:
+            result = impl._execute_npu_fused_overlap_offload_decode(
+                query, rope, topk, metadata, cumulative, lengths, layer
+            )
+            assert result is query
+            args = resident_sfa.call_args.args
+            assert torch.equal(args[5], torch.tensor([[[2, 3, -1, 5]]], dtype=torch.int32))
+            assert torch.equal(args[4], table[1:2])
+            manager.finish_npu_fused_layer.assert_called_once_with(layer, plan)
+        offload_sfa.assert_not_called()
+        prefetch.submit_group.assert_not_called()

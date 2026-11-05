@@ -297,7 +297,10 @@ incorrect reservations when needed. Formal Maintain handles the final metadata.
 The leader consumes a private ready plan. The shared plan retains miss routes
 for predicted entries because each follower still needs its own layer's KV.
 `prefetch_indexshare_kv=true` queues separate L1–L3 Gathers after the leader SFA,
-with independent ready plans and per-layer completion events. When disabled,
+with independent ready plans and per-layer completion events. With packed C8
+`turbo_lookup`, followers consume those ready plans through resident-only SFA;
+only each group leader uses `sfa_offload`. Each follower waits for its Gather
+completion event before attention. When disabled,
 each follower loads its misses through `sfa_offload`. When both options are enabled,
 prediction computation starts early, but the next leader's Gather waits for the
 previous group's L3 Gather, without waiting for L3 SFA. Both options are opt-in.

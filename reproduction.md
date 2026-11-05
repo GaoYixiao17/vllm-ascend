@@ -1027,3 +1027,133 @@ done
 本轮成功结果见 [p34 报告](benchmarks/sparse_kv_offload/a3/sfa_offload_opt/p34_20261103/report.html)。八卡均值：C8 / 旧 opt / p34 的原生算子耗时分别为 137.385 / 163.017 / 113.460 μs，含输出处理的范围为 137.385 / 191.055 / 141.302 μs；三轮 TPOT 为 42.3076 / 39.4208 / 38.9683 ms/token。p34 相对旧 opt 原生降低30.40%、完整范围降低26.04%；TPOT均值降低1.15%，但三轮范围重叠。两版 opt 在两个 DP 的512个输出token完全一致；C8与opt从第37个token起不同，因此不能将相对C8的整网差异全部归因于算子。该结果仅覆盖本轮 A3 / 同步调度 / BS1 配置。
 
 `report.py` 的数值和输出比较读取实际 run；其中日期、硬件及失败尝试叙述是本轮历史说明，迁移环境时应据新日志更新，并使用新输出目录保留历史报告。按 Input Shapes 的 Q1/Q4 分组只表示 query 行数：Q4 同时包含 verify 和部分 draft，不能仅据此严格拆分模型阶段。
+
+## 附录：A5 启用 turbo_lookup + IndexShare KV 预取（2026-11-05）
+
+本节说明如何在另一台 A5 上开启 `turbo_lookup + prefetch_indexshare_kv`。
+沿用第 0–5 节准备的 A5 环境、真实 64K 输入和 KV snapshot；模型、输入、
+快照、MemFabric、binding、OPP 路径及本机 IP 均需按目标服务器调整。
+不要使用 A3 附录中的 W4A8 模型、A3 MemFabric 扩展或已编译算子包替代 A5 产物。
+
+### 启用配置
+
+关键配置位于 `--additional-config`，不是环境变量：
+
+```json
+{
+  "enable_fused_mc2": 0,
+  "sparse_kv_offload_config": {
+    "enabled": true,
+    "lookup_backend": "turbo_lookup",
+    "attention_backend": "sfa_offload",
+    "async_maintain": true,
+    "keep_device_kv_cache": false,
+    "dram_size_per_dp_GB": 48,
+    "topk_buffer_size": 4096,
+    "prefetch_indexshare_kv": true,
+    "enable_prefetch_with_hidden_states": false,
+    "prefetch_top_k": 2048
+  }
+}
+```
+
+`prefetch_indexshare_kv` 在 leader attention 后，将同一 IndexShare/cohort
+组内各 follower 的历史 KV miss 提前 Gather 到各自的设备缓存；每个 follower
+在 attention 前等待自己的 Gather 完成。`async_maintain=true` 将独立的
+Maintain 元数据维护与 attention 重叠；它与 follower KV 预取是两个独立开关。
+本方案不启用 hidden-state 预测预取，不需要 `--prefetch-hidden-states`。
+
+MTP3 仍通过以下参数开启：
+
+```bash
+--speculative-config '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+```
+
+主模型使用 `FULL_DECODE_ONLY`，draft 使用 eager；保留
+`VLLM_USE_V2_MODEL_RUNNER=0`。真实卸载需要 decode consumer connector
+或本文的离线 KV 恢复 fixture；仅把 JSON 加到普通 prefill 服务上并不能完成复现。
+A5 不要选择 `sfa_offload_opt`：当前配置校验只允许该后端用于 A3 fused INT8 路径。
+
+### 使用已有 A5 runner 启动
+
+第 5 节准备的 `lookup/run_decode.py` 已将 `lookup_backend` 固定为
+`turbo_lookup`、`async_maintain` 固定为 `true`，并提供
+`--prefetch-indexshare-kv` 参数。无需手工替换源码中的默认 `false`；该参数会在
+生成启动命令时覆盖默认值。先完成第 9 节的 A5 算子与 binding 准备，确认当前
+实际加载的包包含 `dsa_lookup_prepare_plan`、`dsa_maintain`、`dsa_kv_gather`
+和 Host-capable attention。更新源码后，应同步重建匹配的 A5 OPP 与 binding，
+不能只复制 Python 文件或混用旧二进制。
+
+以下命令在目标 A5 容器内执行，路径沿用正文约定。使用同一份 65536-token
+输入和对应 snapshot，TP1/DP8/EP8，MTP3；这里明确将 BS12 定义为
+**每 DP rank 12 个请求，全局 BS96**。若目标是全局 BS12，不能照用此批量配置。
+这些参数是待复现配置，不是本机已经完成的 A5 BS12 测试结果。
+
+```bash
+# 先完成正文第 0–5 节；输出目录必须尚不存在，每次复跑换一个名称。
+cd /vllm-workspace/vllm-ascend
+source /workspace/pd-inference/runtime-env.sh
+export VLLM_USE_V2_MODEL_RUNNER=0
+
+python /workspace/reproduction-runners/lookup/run_decode.py \
+  --model /workspace/baseline-mxfp4/model \
+  --input /workspace/mxfp4-offload/input \
+  --snapshot /workspace/mxfp4-offload/capture/rank0 \
+  --env /workspace/pd-inference/runtime-env.sh \
+  --binding-dir /workspace/mxfp4-offload/binding \
+  --opp /workspace/mxfp4-offload/opp/vendors/custom_transformer \
+  --output /workspace/reproduction-runs/turbo-prefetch-bs12-001 \
+  --local-bs 12 \
+  --memory-utilization 0.94 \
+  --port 8897 --kv-port 44040 \
+  --profile-ranks 0 \
+  --cache-mode offload \
+  --prefetch-indexshare-kv
+```
+
+不设置 `--num-gpu-blocks` 时，这个 A5 runner 根据 BS 自动计算 blocks，
+不要沿用 BS3 的固定值 1559。检查生成的 `launch.sh` 和 `config.json`：
+TP1/DP8/EP8、`max_num_seqs=12`、`max_num_batched_tokens=48`、MTP3、
+图捕获 bucket48，以及上述两个预取开关应与目标一致。Host 池上限和 HBM 余量
+需按目标机器检查；MTP3 的 turbo hot cache 为每请求每层 16384 个历史槽，
+另有 tail/padding，不能用 `topk_buffer_size=4096` 估算实际设备缓存容量。
+
+比较 fused 时，使用第 5 节的 `fused` runner、相同输入/snapshot、相同 BS、
+MTP 和其他启动参数，省略 `--prefetch-indexshare-kv`，并使用独立输出目录。
+核对实际配置为 `lookup_backend=fused_lookup_update`、`async_maintain=false`、
+`prefetch_indexshare_kv=false`。两方案依次运行，各自预热后计时三轮；不要同时
+占用同一组 NPU。按正文第 6–8 节检查完整输出、共同满批窗口、TPOT 和 token
+一致性，窗口过短的轮次不得计入有效均值；需要延长输出时两方案必须一起调整。
+
+### “仅 cohort 首层使用 sfa_offload”的适用范围与验收
+
+2026-11-05 新增的分流位于主仓库
+`vllm_ascend/attention/sfa_kv_offload.py`：在 **turbo + 预取 + INT8 C8**
+路径中，leader 使用 `sfa_offload`，follower 等待 Gather 后将 ready plan
+转换为驻留槽位索引，使用普通 `KvQuantSparseFlashAttention`。
+该分流本次只在 A3 的 GLM-5.2 W4A8C8、TP4/DP2/EP8、1M、BS1/DP 上通过
+真实请求及 FULL 图验证，不能据此宣称 A5 FP8 也已验证。
+
+正文的 A5 W4A4C8-MXFP4 实验实际使用 **FP8 KV**，且
+`runner/fp8_port.py` 会从 `runner/source_overrides/` 加载隔离的 attention、
+manager 和 plan backend。该历史 override 不包含本次新增的 INT8 follower
+分支。因此，以上命令可以请求开启 A5 IndexShare 预取，但**不能保证 FP8
+follower 改用普通 SFA，更不能保证只剩 cohort 首层调用 sfa_offload**。
+如需在该 FP8 模型上复现后一行为，还需适配实际加载的 FP8 attention 路径及
+对应算子，并完成 A5 验证；不能仅复制 INT8 分支或删除 FP8 override。
+
+验收时同时检查以下证据：
+
+- 生成的启动命令确实包含 turbo、IndexShare 预取和 MTP3；确认实际加载的
+  attention 文件及 OPP/binding 路径，避免旧 override 遮蔽新实现。
+- 真实请求完整输出，三轮输出 token 按 DP rank 一致，并与同输入、同批量的
+  HBM/fused 参考对比；服务启动成功或配置中出现 `true` 不代表功能已验证。
+- profiling 中出现 `DsaKvGather`；若要求 leader-only，还需核对主模型各层的
+  attention 调用范围：leader 为卸载 SFA，follower 为普通 SFA。MTP 层应单独
+  计数，不能直接套用另一批量/另一输出长度的总调用数。
+- TPOT 使用不带 profiler 的三轮正式请求；单独采集 profiling，记录 MTP
+  acceptance、实际满批窗口和全部配置，勿把 kernel 耗时累加当成端到端延迟。
+
+A3 本次配置、重复性和算子计数保存在
+`benchmarks/sparse_kv_offload/a3/turbo_prefetch_leader_only_20261105/`，
+仅供检查分流行为参考，不是 A5、64K、BS12 的性能基线。

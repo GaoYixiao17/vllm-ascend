@@ -35,6 +35,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     split_decodes_and_prefills,
 )
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT,
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
@@ -1054,6 +1055,36 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         prediction = manager.hidden_state_prefetch
         if prediction is not None and layer_name == plan.group[0]:
             membership = prediction.consume(layer_name, plan)
+        if (
+            self.lookup_backend == "turbo_lookup"
+            and self.enable_sparse_sfa_c8
+            and prefetch is not None
+            and layer_name != plan.group[0]
+        ):
+            if membership is plan.membership:
+                raise RuntimeError("IndexShare follower requires a completed prefetch plan")
+            # The completed Gather publishes positive slot+1 routes;
+            # zero denotes padding. Keep conversion entirely on device.
+            route_start = plan.control_offset - plan.topk.shape[-1]
+            routes = membership[:, :, route_start : plan.control_offset].to(torch.int32)
+            indices = routes - 1
+            pools = membership[:, 0, plan.control_offset + 4].to(torch.int64)
+            block_table = plan.block_table.index_select(0, pools)
+            assert plan.resident_layout is not None
+            attn_output = DeviceOperator._execute_kv_quant_sparse_flash_attention(
+                self,
+                ql_nope_decode,
+                q_pe_decode,
+                selection_k.unsqueeze(2),
+                block_table,
+                indices,
+                common.full_q_actual_seq,
+                plan.resident_layout[2],
+            )
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+            manager.finish_npu_fused_layer(layer_name, plan)
+            return self._pad_to_input_tokens(attn_output, output_tokens)
         offload_inputs = {}
         if self.enable_sparse_sfa_c8:
             assert plan.resident_layout is not None
