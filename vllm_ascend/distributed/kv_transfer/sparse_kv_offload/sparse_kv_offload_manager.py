@@ -220,8 +220,12 @@ def allocate_kv_offload_topk_profile_buffers(
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import indexshare_plan_width
 
             followers = max(len(group) - 1 for group in groups)
+            ready_plans = followers + int(sparse_kv_offload_config.enable_prefetch_with_hidden_states)
             workspace = (
-                followers * rows * indexshare_plan_width(sparse_kv_offload_config.lookup_backend) * torch.int16.itemsize
+                ready_plans
+                * rows
+                * indexshare_plan_width(sparse_kv_offload_config.lookup_backend)
+                * torch.int16.itemsize
             )
             buffers.append((torch.empty(workspace, dtype=torch.int8, device="npu"), torch.empty(0, device="npu")))
         if sparse_kv_offload_config.enable_prefetch_with_hidden_states:
@@ -638,7 +642,19 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if not enable_custom_op():
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
-            DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
+            if sparse_kv_offload_config.use_gather_sfa:
+                logger.info_once(
+                    "Both sparse KV prefetches are enabled: using independent Gather and resident SFA; "
+                    "attention_backend=%s is ignored.",
+                    sparse_kv_offload_config.attention_backend,
+                )
+                DsaPlanBackend.validate_operators(
+                    self.lookup_backend,
+                    use_gather_sfa=True,
+                    cache_dtype=vllm_config.cache_config.cache_dtype,
+                )
+            else:
+                DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
         else:
             _sparse_kv_ops()
 

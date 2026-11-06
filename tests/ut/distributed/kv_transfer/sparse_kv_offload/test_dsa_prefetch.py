@@ -205,16 +205,19 @@ def test_private_plan_budget_covers_all_mtp_rows(backend, width):
     assert 48 * module.indexshare_plan_width(backend) * torch.int16.itemsize == 48 * width * 2
 
 
-@pytest.mark.parametrize("backend,width", [("turbo_lookup", 2096), ("fused_lookup_update", 16400)])
-def test_profile_budget_accounts_for_three_ready_plans(backend, width):
+@pytest.mark.parametrize(
+    "backend,width,hidden",
+    [("turbo_lookup", 2096, False), ("fused_lookup_update", 16400, False), ("turbo_lookup", 2096, True)],
+)
+def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
     group = tuple(f"layer.{i}" for i in range(4))
     config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=65536),
+        model_config=SimpleNamespace(max_model_len=65536, hf_text_config=SimpleNamespace(hidden_size=6144)),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
         cache_config=SimpleNamespace(block_size=128),
     )
     options = SimpleNamespace(
-        lookup_backend=backend, prefetch_indexshare_kv=True, enable_prefetch_with_hidden_states=False
+        lookup_backend=backend, prefetch_indexshare_kv=True, enable_prefetch_with_hidden_states=hidden
     )
     empty = torch.empty
 
@@ -231,7 +234,7 @@ def test_profile_budget_accounts_for_three_ready_plans(backend, width):
         buffers = manager_module.allocate_kv_offload_topk_profile_buffers(
             {name: SimpleNamespace(store_on_host=True) for name in group}, config, options
         )
-    assert buffers[-1][0].numel() == 3 * 8 * width * torch.int16.itemsize
+    assert buffers[-2 if hidden else -1][0].numel() == (3 + int(hidden)) * 8 * width * torch.int16.itemsize
 
 
 @pytest.mark.parametrize("exact", [False, True])
@@ -441,3 +444,60 @@ def test_prediction_selection_reuses_device_dispatch_without_key_writes(quantize
     assert result is select.return_value
     indexer.write_cache.assert_not_called()
     indexer.forward_k.assert_not_called()
+
+
+@pytest.mark.parametrize("size", [1, 4])
+@pytest.mark.parametrize("predicted", [False, True])
+def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicted):
+    manager, plan = inputs("turbo_lookup", size)
+    manager.sparse_kv_offload_config = SparseKVOffloadConfig(
+        lookup_backend="turbo_lookup",
+        prefetch_indexshare_kv=True,
+        enable_prefetch_with_hidden_states=True,
+    )
+    private = torch.ones_like(plan.membership) if predicted else plan.membership
+    with (
+        patch.object(module.torch_npu.npu, "Stream"),
+        patch.object(module.torch.ops._C_ascend, "dsa_kv_gather", create=True) as gather,
+    ):
+        prefetch = module.DsaIndexSharePrefetch(manager)
+        output = prefetch.gather_leader(plan.group[0], plan, private)
+        assert output is gather.return_value
+        args = gather.call_args.args
+        assert args[0] is plan.topk and args[1] is private
+        assert args[8].data_ptr() == prefetch.leader_consumer_plan.data_ptr()
+        assert args[8].data_ptr() != private.data_ptr()
+        assert args[8].shape == plan.membership.shape
+        assert args[2] is plan.common_inputs.stable_prefix_lens
+        assert args[3] is plan.common_inputs.full_kv_block_table
+        if size > 1:
+            with pytest.raises(ValueError, match="group leader"):
+                prefetch.gather_leader(plan.group[1], plan, private)
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize("attention", ["sfa_offload", "sfa_offload_opt"])
+def test_dual_prefetch_overrides_attention_backend_preconditions(device, attention):
+    vc = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        speculative_config=None,
+        use_v2_model_runner=False,
+    )
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device):
+        config = SparseKVOffloadConfig.from_additional_config(
+            vc,
+            dict(
+                enabled=True,
+                lookup_backend="turbo_lookup",
+                attention_backend=attention,
+                prefetch_indexshare_kv=True,
+                enable_prefetch_with_hidden_states=True,
+            ),
+        )
+    assert config.use_gather_sfa
+    assert config.attention_backend == attention

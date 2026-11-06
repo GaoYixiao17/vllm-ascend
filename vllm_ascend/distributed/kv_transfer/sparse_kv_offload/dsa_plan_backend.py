@@ -153,13 +153,28 @@ class DsaPlanBackend:
         self._initialize_npu_lookup_states(device)
 
     @staticmethod
-    def validate_operators(lookup_backend: str, attention_backend: str = "sfa_offload") -> None:
+    def validate_operators(
+        lookup_backend: str,
+        attention_backend: str = "sfa_offload",
+        *,
+        use_gather_sfa: bool = False,
+        cache_dtype: str = "int8",
+    ) -> None:
         names = (
             ("dsa_lookup_update",)
             if lookup_backend == "fused_lookup_update"
             else ("dsa_lookup_prepare_plan", "dsa_maintain")
         )
-        for name in (*names, attention_backend):
+        if use_gather_sfa:
+            attention = (
+                "npu_kv_quant_sparse_flash_attention"
+                if cache_dtype in ("int8", "fp8", "fp8_e4m3", "fp8_e5m2")
+                else "npu_sparse_flash_attention"
+            )
+            consumers = ("dsa_kv_gather", attention)
+        else:
+            consumers = (attention_backend,)
+        for name in (*names, *consumers):
             if not hasattr(torch.ops._C_ascend, name):
                 raise RuntimeError(f"NPU sparse offload requires custom operator {name}")
 

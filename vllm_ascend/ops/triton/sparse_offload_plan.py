@@ -615,3 +615,69 @@ def commit_completed_tail_blocks(
         write,
         2048,
     )
+
+
+@triton.jit
+def _resident_plan_inputs(
+    topk,
+    membership,
+    pool_table,
+    indices,
+    query_table,
+    TOPK: tl.constexpr,
+    CONTROL: tl.constexpr,
+    PLAN_STRIDE: tl.constexpr,
+    PAGES: tl.constexpr,
+    POOLS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    route = tl.load(membership + row * PLAN_STRIDE + CONTROL - TOPK + col, col < TOPK, other=0).to(tl.int32)
+    pool = tl.load(membership + row * PLAN_STRIDE + CONTROL + 4).to(tl.int32)
+    valid_pool = (pool >= 0) & (pool < POOLS)
+    # A missing pool disables the row. Native Lookup also represents padding
+    # with physical pool zero and empty routes; TopK scratch is not validity data.
+    stride = tl.load(membership + row * PLAN_STRIDE + CONTROL + 6).to(tl.int32)
+    # Keep device assertions on scalar error branches. Unconditional vector
+    # assertions fault in whole-model multi-stream execution on Ascend.
+    if valid_pool:
+        if tl.min(route, 0) < 0:
+            tl.device_assert(False, "Gather left an unresolved Host KV miss")
+        if tl.max(route, 0) > stride:
+            tl.device_assert(False, "Gather route exceeds the KV pool stride")
+    pool = tl.where(valid_pool, pool, 0)
+    tl.store(indices + row * TOPK + col, tl.where(valid_pool, route - 1, -1), col < TOPK)
+    for begin in range(tl.cdiv(PAGES, BLOCK)):
+        page = begin * BLOCK + col
+        physical = tl.load(pool_table + pool * PAGES + page, page < PAGES, other=0)
+        tl.store(query_table + row * PAGES + page, physical, page < PAGES)
+
+
+def resident_plan_inputs(topk, membership, pool_table, control_offset):
+    """Convert a completed compact Gather plan to ordinary paged SFA inputs.
+
+    The device assertions intentionally run in debug mode without CPU reads or
+    stream synchronization, including during ACLGraph capture/replay.
+    """
+    if topk.ndim != 2 or membership.shape != (topk.shape[0], 1, control_offset + 16):
+        raise ValueError("Resident SFA requires matching TopK and complete ready plan rows")
+    if control_offset < topk.shape[1] or pool_table.ndim != 2:
+        raise ValueError("Resident SFA requires routes and a paged pool table")
+    indices = torch.empty_like(topk, dtype=torch.int32).unsqueeze(1)
+    table = torch.empty((topk.shape[0], pool_table.shape[1]), dtype=torch.int32, device=topk.device)
+    _resident_plan_inputs[(topk.shape[0],)](
+        topk,
+        membership,
+        pool_table,
+        indices,
+        table,
+        topk.shape[1],
+        control_offset,
+        membership.stride(0),
+        pool_table.shape[1],
+        pool_table.shape[0],
+        triton.next_power_of_2(topk.shape[1]),
+        debug=True,
+    )
+    return indices, table

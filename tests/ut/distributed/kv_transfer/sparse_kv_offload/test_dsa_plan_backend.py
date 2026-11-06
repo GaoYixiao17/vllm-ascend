@@ -410,3 +410,16 @@ def test_selected_attention_operator_is_required():
         DsaPlanBackend.validate_operators("fused_lookup_update", "sfa_offload_opt")
         with pytest.raises(RuntimeError, match="sfa_offload$"):
             DsaPlanBackend.validate_operators("fused_lookup_update")
+
+
+@pytest.mark.parametrize(
+    "dtype,attention", [("int8", "npu_kv_quant_sparse_flash_attention"), ("auto", "npu_sparse_flash_attention")]
+)
+def test_dual_prefetch_operator_probe_does_not_require_fused_attention(dtype, attention):
+    available = SimpleNamespace(dsa_lookup_prepare_plan=object(), dsa_maintain=object(), dsa_kv_gather=object())
+    setattr(available, attention, object())
+    with patch.object(torch.ops, "_C_ascend", available):
+        DsaPlanBackend.validate_operators("turbo_lookup", "sfa_offload_opt", use_gather_sfa=True, cache_dtype=dtype)
+        delattr(available, "dsa_kv_gather")
+        with pytest.raises(RuntimeError, match="dsa_kv_gather"):
+            DsaPlanBackend.validate_operators("turbo_lookup", use_gather_sfa=True, cache_dtype=dtype)

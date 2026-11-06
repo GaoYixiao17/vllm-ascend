@@ -1157,3 +1157,143 @@ follower 改用普通 SFA，更不能保证只剩 cohort 首层调用 sfa_offloa
 A3 本次配置、重复性和算子计数保存在
 `benchmarks/sparse_kv_offload/a3/turbo_prefetch_leader_only_20261105/`，
 仅供检查分流行为参考，不是 A5、64K、BS12 的性能基线。
+
+## 双预取强制使用独立 KVGather＋原始 SFA（2026-11-06）
+
+当前主框架新增以下优先级规则：当 sparse KV offload 已启用，且
+`prefetch_indexshare_kv=true` 与 `enable_prefetch_with_hidden_states=true`
+同时成立时，所有卸载 attention 层（包括 cohort leader、follower 和 MTP 层）
+统一使用独立 `dsa_kv_gather` 与普通 SFA，不再选择融合 attention 算子。
+此时忽略 `attention_backend` 的算子选择及其专属兼容性检查；例如配置为
+`sfa_offload_opt`，也不会检查或调用该融合算子。
+
+```json
+{
+  "enable_fused_mc2": 0,
+  "sparse_kv_offload_config": {
+    "enabled": true,
+    "lookup_backend": "turbo_lookup",
+    "attention_backend": "sfa_offload",
+    "async_maintain": true,
+    "keep_device_kv_cache": false,
+    "dram_size_per_dp_GB": 48,
+    "topk_buffer_size": 4096,
+    "prefetch_indexshare_kv": true,
+    "enable_prefetch_with_hidden_states": true,
+    "prefetch_top_k": 2048
+  }
+}
+```
+
+将上述内容合并到原启动命令的 `--additional-config`，保留其他实验所需配置。
+无需新增环境变量，也无需填写新的 `attention_backend` 值。该字段仍只接受已有
+枚举值；这里的“忽略”不表示接受任意字符串。`async_maintain` 控制元数据维护，
+不是触发独立 attention 路径的第三个条件，设为 `false` 时双预取仍使用独立算子。
+
+### 数据流与约束
+
+- leader 先执行正式 Lookup/reconcile，复用预测预取已完成的 KV；随后独立
+  Gather 补齐正式 TopK 中剩余的 miss，再执行普通 SFA。没有预测的首组、预测
+  不覆盖的层和单层 cohort 也执行这一补齐路径，不依赖融合 SFA 兜底。
+- follower 仍按组在辅助流预取各自的历史 miss，在本层 attention 前等待对应
+  完成事件，再执行普通 SFA。leader 的私有 ready plan 不覆盖共享 miss plan，
+  因为各 follower 需要搬运各自层的 KV。
+- 保留下一组预测 Gather 对本组最后一个 follower Gather 的依赖，以及
+  Maintain、ACLGraph 辅助流收尾和现有 completed-tail-block 写回逻辑。
+  普通 SFA 只读设备 KV；未解决的 miss/无效路由由设备侧检查报错，不静默切回
+  融合 attention，也不在热路径读取设备标量到 CPU。
+- hidden-state 预取原有限制继续适用：`lookup_backend` 必须是 `turbo_lookup`，
+  当前预测系数支持 GLM-5.2 的 W4A8/W8A8 配置；仍使用 Model Runner V1、
+  decode consumer、TopK2048，不支持的模型/平台/布局不会因此自动获得支持。
+- 普通 SFA 按实际 KV dtype 分派：INT8 packed KV 使用
+  `npu_kv_quant_sparse_flash_attention`，BF16/FP16 KV 使用
+  `npu_sparse_flash_attention`。A5 FP8 的历史 `runner/source_overrides/`
+  会覆盖主框架实现，且主框架仍保留原有 FP8 兼容性限制；不要直接套用旧 A5
+  隔离 runner 后就认定本功能生效，需同步适配实际导入路径并独立验证。
+
+两个 prefetch 未同时开启时，保持现有行为：关闭 hidden-state 预取的 INT8
+`turbo_lookup + prefetch_indexshare_kv` 仍是 leader 用 `sfa_offload`、follower
+用独立 Gather＋普通 SFA；关闭 IndexShare 预取而只启用 hidden-state 预取时，
+attention 仍按原配置选择融合后端。CPU Lookup 不能启用这两个预取功能。
+
+### 复现和验证
+
+使用前一节的 A3 真实 KV 恢复方式或已打通的在线 P/D 流程；不要把仅接收
+snapshot 的 decode 服务当作普通 prefill 服务提交长文本。MTP3 参数保持为：
+
+```bash
+--speculative-config '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4]}'
+```
+
+上面 bucket4 对应每 DP 一个请求、每请求最多4个 verify token；改变 BS 时
+同步调整图 bucket、调度 token 上限和 Host/HBM 容量预算。turbo 的实际热点
+缓存几何仍由 MTP 宽度决定，不是由 `topk_buffer_size` 选择。
+
+回归入口如下。设备测试需要匹配的 NPU custom ops 和 MemFabric 映射环境，
+先 source 目标机器自己的运行环境；不能使用另一台服务器的 OPP/扩展二进制。
+
+```bash
+python -m pytest -q \
+  tests/ut/test_ascend_config.py \
+  tests/ut/attention/test_sfa_kv_offload.py \
+  tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_prefetch.py \
+  tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_plan_backend.py \
+  tests/ut/distributed/kv_transfer/sparse_kv_offload/test_sparse_kv_offload_manager.py
+
+python -m pytest -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_kv_offload.py \
+  -k 'prediction_ready_is_private_to_leader or indexshare_group_gathers_and_next_leader_graph or confirmed_block_writeback_and_rejected_tail'
+
+python -m pytest -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_dual_prefetch_sfa.py
+```
+
+验收时分别用 `attention_backend=sfa_offload`、`sfa_offload_opt` 检查同一双预取
+配置的实际分流。profiling 应出现 `DsaKvGather` 和普通 SFA，三个融合 attention
+入口 `sfa_offload`、`sfa_offload_opt`、`npu_fused_sparse_attention_overlap`
+的原生任务调用数均应为0。Gather 次数可能包括预测 Gather 和 leader 正式补齐，
+不能要求与普通 SFA 的次数一一相等。先验证完整输出、token/数值一致性及跨页
+写回，再使用独立不带 profiler 的轮次比较 TPOT；算子存在或配置为 `true`
+都不能单独作为端到端正确性的证明。
+
+本次修改不改变 C++/CANN 算子 ABI；已具备 Lookup、Maintain、Gather 和普通
+SFA 的环境无需为本次 Python/Triton 框架改动重新构建 native 算子。仍需确保
+实际进程导入的是更新后的源码，且所有相关框架文件一起更新。
+
+本机 A3 验证已扩展到整网：GLM-5.2-w4a8c8，78 个主层与 MTP 层均启用
+卸载，恢复真实64K INT8 KV，TP4/DP2/EP8、MTP3，主模型 FULL 图、draft eager。
+BS=2 的三轮512-token输出逐 token 一致，并全部匹配相同快照的全 HBM 参照。
+BS=2 未采样平均 TPOT 为24.761 ms/token，全 HBM 参照为21.059 ms/token；
+MTP接收率分别为75.372%和84.138%，draft轨迹等价性尚未验证。
+
+BS=2 以 `attention_backend=sfa_offload_opt` 验证配置覆盖：采样区间每个 rank
+均为1,185次 `DsaKvGather`、969次 `KvQuantSparseFlashAttention`，融合 attention
+调用为0。统计包含采样边界；完整周期耗时另见分析文件，不能将跨流 kernel
+耗时相加作为 TPOT。
+
+BS=12（每 DP 6请求，FULL bucket24）已完成相同条件整网对照：双预取方案
+三轮平均 TPOT为33.783 ms/token，双预取关闭的融合 `sfa_offload` 为31.731
+ms/token，前者高6.47%；两者 MTP接收率均为70.592%。三轮共36条完整
+512-token输出按每个DP的多重集合逐 token匹配，均回答 `answer:7319`。
+BS12的八卡 profiling 同样确认仅调用独立Gather＋普通量化SFA。
+
+BS12与BS2全HBM的完整序列有差异，融合BS12基线也有相同现象，未进一步
+定位其数值来源。保留最初跨BS比较的 `failed_output_check` 原始记录；最终
+相同BS验收见实验目录的 `same-batch-reference-check.json` 和 `validation.json`。
+本轮验证功能正常，不构成双预取方案提速的结论。
+
+本轮修正了整网预热发现的计划转换问题：原生 Lookup 可将填充行表示为池0、
+路由0，不能用 TopK scratch 是否为正来判断该行有效；路由0转换为 SFA 的
+无效索引-1。有效池的未解决 miss 和越界路由仍检查，设备断言改为归约后的
+标量错误分支，避免本机 A3 整网多流执行中的无条件向量断言异常。
+
+相关单测292项、独立 Host 池 Gather＋SFA 设备回归10项，以及原有预测私有
+计划、跨层流依赖和 completed-block 写回设备回归22项均通过。设备测试应与
+整网服务串行运行，避免默认 MemFabric store 端口冲突。
+
+完整结果、逐 token 输出、原生算子审计、压缩时间线及复现脚本保存在
+[整网双预取验收目录](benchmarks/sparse_kv_offload/a3/dual_prefetch_validation_20261106/README.md)。
+这是 A3 的真实 KV 恢复 decode 验证；A5 和在线 P/D 网络传输仍需在目标环境
+单独验证。完整 `bash format.sh ci` 在 pre-commit 安装依赖时因缺少 SOCKS
+支持中断；本次相关 Python 的 Ruff 与补丁空白检查通过。

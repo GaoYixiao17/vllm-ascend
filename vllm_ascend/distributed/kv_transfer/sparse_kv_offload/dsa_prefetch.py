@@ -39,6 +39,45 @@ class DsaIndexSharePrefetch:
             device=manager.topk_buffers_k[0].device,
         )
 
+        config = getattr(manager, "sparse_kv_offload_config", None)
+        self.leader_consumer_plan = (
+            torch.empty(
+                (manager.max_num_topk_rows, 1, indexshare_plan_width(manager.lookup_backend)),
+                dtype=torch.int16,
+                device=manager.topk_buffers_k[0].device,
+            )
+            if config is not None and config.use_gather_sfa
+            else None
+        )
+
+    def gather_leader(self, layer_name, plan, membership):
+        """Complete formal leader misses without modifying the shared plan.
+
+        Reconcile marks prediction hits ready in the private leader membership.
+        Gather therefore copies only the remaining formal misses, including all
+        MTP rows. The first/unpredicted/singleton leader uses the same path.
+        """
+        if layer_name != plan.group[0]:
+            raise ValueError("Leader Gather requires an IndexShare group leader")
+        if self.leader_consumer_plan is None:
+            raise RuntimeError("Leader Gather requires both prefetches")
+        layer = self.manager._get_offload_layer_id(layer_name)
+        host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        return torch.ops._C_ascend.dsa_kv_gather(
+            plan.topk,
+            membership,
+            plan.common_inputs.stable_prefix_lens,
+            plan.common_inputs.full_kv_block_table,
+            self.manager.topk_buffers_k[layer],
+            self.manager.topk_buffers_v[layer],
+            host_k,
+            host_v,
+            self.leader_consumer_plan[: plan.topk.shape[0]],
+            self.manager.block_size,
+            plan.control_offset,
+            _GATHER_CORES,
+        )
+
     def _join_pending(self):
         torch_npu.npu.current_stream().wait_stream(self.stream)
         self.pending.clear()

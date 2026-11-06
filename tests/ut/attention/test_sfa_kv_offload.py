@@ -657,3 +657,96 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
             manager.finish_npu_fused_layer.assert_called_once_with(layer, plan)
         offload_sfa.assert_not_called()
         prefetch.submit_group.assert_not_called()
+
+
+@pytest.mark.parametrize("leader,predicted", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("enable_c8", [False, True])
+@pytest.mark.parametrize("attention_backend", ["sfa_offload", "sfa_offload_opt"])
+def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, enable_c8, attention_backend):
+    impl = _make_fused_overlap_impl()
+    impl.lookup_backend = "turbo_lookup"
+    impl.offload_attention_backend = attention_backend
+    impl.use_gather_sfa = True
+    impl.enable_sparse_sfa_c8 = enable_c8
+    impl._is_mtp_layer = False
+    group = ("model.layers.1.self_attn", "model.layers.2.self_attn")
+    layer = group[0 if leader else 1]
+    query, rope = torch.ones(2, 2, 3), torch.ones(2, 2, 1)
+    topk = torch.zeros(2, 4, dtype=torch.int32)
+    lengths = torch.tensor([8, 8], dtype=torch.int32)
+    cumulative = torch.tensor([1, 2], dtype=torch.int32)
+    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    membership = torch.zeros(2, 1, 2096, dtype=torch.int16)
+    private_leader = torch.ones_like(membership)
+    ready = torch.full_like(membership, 2)
+    indices = torch.zeros(2, 1, 4, dtype=torch.int32)
+    calls = []
+    plan = SimpleNamespace(
+        topk=topk,
+        membership=membership,
+        group=group,
+        block_table=table,
+        control_offset=2080,
+        common_inputs=(lengths, cumulative, lengths, table, lengths, cumulative),
+    )
+    cache = torch.zeros(2, 8, 1, 3, dtype=torch.int8 if enable_c8 else torch.bfloat16)
+    prefetch, prediction = MagicMock(), MagicMock()
+    prefetch.consume.return_value = membership if leader else ready
+    prefetch.gather_leader.side_effect = lambda *args: calls.append("leader_gather") or ready
+    prediction.consume.return_value = private_leader
+    event = object()
+    prefetch.submit_group.side_effect = lambda *args: calls.append("followers") or event
+    prediction.submit_transfer.side_effect = lambda *args: calls.append("prediction")
+    manager = SimpleNamespace(
+        prepare_npu_fused_plan=MagicMock(return_value=plan),
+        topk_buffers_k=[cache],
+        topk_buffers_v=[cache[..., :0] if enable_c8 else cache[..., :1]],
+        _get_offload_layer_id=lambda _: 0,
+        get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache),
+        indexshare_prefetch=prefetch,
+        hidden_state_prefetch=prediction if predicted else None,
+        plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
+        finish_npu_fused_layer=lambda *args: calls.append("finish"),
+    )
+    metadata = SimpleNamespace(
+        num_decodes=2,
+        num_prefills=0,
+        token_to_req=cumulative,
+        req_ids_tensor=cumulative,
+        block_table=table,
+    )
+
+    def sfa(*args, **kwargs):
+        calls.append("sfa")
+        assert args[3][0].dtype == cache.dtype
+        assert args[3][1].shape[-1] == (0 if enable_c8 else 1)
+        assert args[4] is indices
+        assert kwargs["block_table"] is table
+        return query
+
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
+        patch("vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs", return_value=(indices, table)) as convert,
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.DeviceOperator.execute_sparse_flash_attention_process",
+            side_effect=sfa,
+        ),
+        patch.object(impl, "_require_custom_op") as fused,
+    ):
+        result = impl._execute_npu_fused_overlap_offload_decode(query, rope, topk, metadata, cumulative, lengths, layer)
+    assert result is query
+    convert.assert_called_once_with(topk, ready, table, 2080)
+    fused.assert_not_called()
+    if leader:
+        prefetch.gather_leader.assert_called_once_with(layer, plan, private_leader if predicted else membership)
+    else:
+        prefetch.gather_leader.assert_not_called()
+    assert calls == [
+        *(["leader_gather"] if leader else []),
+        "sfa",
+        "followers",
+        *(["prediction"] if predicted else []),
+        "finish",
+    ]
+    if predicted:
+        prediction.submit_transfer.assert_called_once_with(layer, event)

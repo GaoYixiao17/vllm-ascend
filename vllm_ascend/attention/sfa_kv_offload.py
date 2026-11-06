@@ -4,7 +4,8 @@ The NPU decode path keeps a per-layer hot cache and a shared Host KV pool.
 Grouped Lookup publishes a shared miss plan; each layer fills its own KV
 through SFA or an optional exact follower Gather. Hidden-state prediction fills
 only the next group leader and uses a private ready plan for that leader.
-The Prolog writes current KV into the hot cache. NPU C8/C16 use sfa_offload;
+The Prolog writes current KV into the hot cache. Dual prefetch uses separate
+Gather and resident-only SFA for every layer. Other NPU C8/C16 paths use sfa_offload;
 CPU Lookup keeps fused overlap SFA. Maintain updates shared slot metadata.
 Prefill is available only with ``keep_device_kv_cache=True``.
 """
@@ -44,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.ops.triton.sparse_offload_plan import resident_plan_inputs
 from vllm_ascend.utils import enable_dsa_cp
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -226,7 +228,12 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         offload_cfg = get_ascend_config().sparse_kv_offload_config
         self.lookup_backend = offload_cfg.lookup_backend
         self.offload_attention_backend = offload_cfg.attention_backend
-        if self.offload_attention_backend == "sfa_offload_opt" and not self.enable_sparse_sfa_c8:
+        self.use_gather_sfa = offload_cfg.use_gather_sfa
+        if (
+            self.offload_attention_backend == "sfa_offload_opt"
+            and not self.use_gather_sfa
+            and not self.enable_sparse_sfa_c8
+        ):
             raise NotImplementedError("sfa_offload_opt requires packed sparse C8 attention")
         self.supports_returned_output = (
             self.lookup_backend in ("turbo_lookup", "fused_lookup_update") and self.qk_rope_head_dim > 0
@@ -1055,6 +1062,34 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         prediction = manager.hidden_state_prefetch
         if prediction is not None and layer_name == plan.group[0]:
             membership = prediction.consume(layer_name, plan)
+        if getattr(self, "use_gather_sfa", False):
+            if prefetch is None:
+                raise RuntimeError("Dual prefetch requires IndexShare Gather state")
+            if layer_name == plan.group[0]:
+                membership = prefetch.gather_leader(layer_name, plan, membership)
+            elif membership is plan.membership:
+                raise RuntimeError("IndexShare follower requires a completed prefetch plan")
+            indices, block_table = resident_plan_inputs(plan.topk, membership, plan.block_table, plan.control_offset)
+            cache_lengths = manager.plan_backend.npu_qsfa_cache_lengths[:num_tokens]
+            attn_output = DeviceOperator.execute_sparse_flash_attention_process(
+                self,
+                ql_nope_decode,
+                q_pe_decode,
+                (
+                    selection_k.unsqueeze(2),
+                    selection_v.view(selection_k.shape[0], self.block_size, selection_v.shape[-1]).unsqueeze(2),
+                ),
+                indices,
+                attn_metadata,
+                common.full_q_actual_seq,
+                cache_lengths,
+                block_table=block_table,
+            )
+            followers_ready = prefetch.submit_group(layer_name, plan)
+            if prediction is not None:
+                prediction.submit_transfer(layer_name, followers_ready)
+            manager.finish_npu_fused_layer(layer_name, plan)
+            return self._pad_to_input_tokens(attn_output, output_tokens)
         if (
             self.lookup_backend == "turbo_lookup"
             and self.enable_sparse_sfa_c8
