@@ -2427,6 +2427,12 @@ __aicore__ inline void SFAVectorService<SFAT>::KvqSealSlot(int64_t rows, int64_t
                                                            const RunInfo &runInfo)
 {
     if (rows <= 0) {
+        // MergeKv acquired this stage before resolving the selected routes.
+        // An all-padding stage launches no dequant/writeback work to return
+        // these credits. Restore both so reacquisition and final drain finish.
+        const int64_t b = kvqSealCnt_ % static_cast<int64_t>(KVQ_STAGES);
+        SetFlag<AscendC::HardEvent::V_MTE2>(KvqEvVm2(b));
+        SetFlag<AscendC::HardEvent::MTE3_MTE2>(KVQ_EV_M3M2_BASE + b);
         return;
     }
     const int64_t k = kvqSealCnt_;

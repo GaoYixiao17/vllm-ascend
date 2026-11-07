@@ -1531,8 +1531,10 @@ class SparseKVOffloadConfig:
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:
                 raise ValueError("sfa_offload_opt currently supports A3 only; A5 integration is pending")
-            if self.lookup_backend != "fused_lookup_update" or vllm_config.cache_config.cache_dtype != "int8":
-                raise ValueError("sfa_offload_opt requires fused_lookup_update and cache_dtype='int8'")
+            if self.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or (
+                vllm_config.cache_config.cache_dtype != "int8"
+            ):
+                raise ValueError("sfa_offload_opt requires NPU Lookup and cache_dtype='int8'")
 
         if self.lookup_backend == "fused_lookup_update":
             if self.keep_device_kv_cache is False and vllm_config.kv_transfer_config is None:
