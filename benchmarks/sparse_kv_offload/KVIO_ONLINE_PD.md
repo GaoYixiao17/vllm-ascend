@@ -841,3 +841,56 @@ code commit. Native FULL here means mode 0 ACLGraph capture/replay; the separate
 mode 3 ShapeEnv limitation remains. These functional results do not establish
 performance, native RDMA, full 78-layer acceptance, TP>1 prefetch/MTP/batching,
 asymmetric TP or multi-node sharing. MemFabric compatibility remains intact.
+
+## Separate TP4 native FULL performance measurement (2026-11-09)
+
+After functional acceptance, the same KVIO configuration was measured in eager
+and native FULL: eight-main-layer GLM W4A8C8, symmetric P4→D4, DP1/EP4 per
+role, BS1, MTP0, no prefetch, eager P, mode 0 and capture size 1. The measured
+production source is `b5369d44b9f1061d0d6303d47f2f4b0cebf0a44b`. Transport
+remained socket/mapped-host mock; this is not a MemFabric versus KVIO benchmark.
+
+Actual service launch order was `eager-h1 → full-h1 → full-h2 → eager-h2`.
+Each service pair ran four untimed warmups followed by twelve formal requests,
+three rounds of the same four prompts with 128 output tokens each. This gives
+six formal samples per mode and prompt length, across two launch pairs.
+
+The table reports medians of client/proxy SSE arrival times. Stable TPOT uses
+output tokens 16–112. E2E includes TTFT; these are not device/kernel or
+server-only timings. The reduction is relative to eager median TPOT.
+
+| Prompt tokens | Eager stable TPOT (ms/token) | FULL stable TPOT (ms/token) | TPOT reduction | Eager / FULL E2E (ms) |
+| --- | --- | --- | --- | --- |
+| 2177 | 56.797 | 25.168 | 55.69% | 7852.042 / 3808.056 |
+| 4095 | 57.282 | 25.160 | 56.08% | 8273.188 / 4151.246 |
+| 4096 | 57.959 | 25.215 | 56.49% | 8338.040 / 4153.622 |
+| 4225 | 58.768 | 25.189 | 57.14% | 8563.060 / 4243.074 |
+
+Independent review passed all 48 formal requests and 6144 exact output tokens.
+Each FULL D rank recorded 1536 formal forwards and 1536 actual native replays
+per variant; eager and P recorded zero replays. Work was equal across all four
+variants: each D rank submitted 291343 GET descriptors; only the owner submitted
+96 PUT descriptors and 8060928 bytes. All 336 P/D component hash pairs per
+variant matched; peer PUT counters were zero. Runtime snapshots before/after
+and across the four variants matched within their recorded scope.
+
+Production hash/readback, error checks and group completion remained enabled.
+Only benchmark-specific per-step JSON and extra device-counter readbacks were
+removed from the timed window; actual replay counts were read at request
+boundaries. Small Python observation overhead remains.
+
+All sixteen request occurrences, including warmups, were checked against fresh
+same-mode references with identical ordered request history. An initial attempt
+using only a four-request reference failed on a repeated input and is excluded:
+the resident reference itself changed after its first four requests. Collecting
+sixteen-occurrence eager/FULL references restored strict token agreement without
+production changes or relaxed acceptance. Raw samples, dispersion, failed-run
+diagnostics, timing helpers and independent review are retained locally under
+`benchmarks/sparse_kv_offload/results/kvio_graph_performance_20261109`, excluded
+from the commit. The timing controller and independent reviewer passed 87 and
+21 CPU tests, respectively.
+
+These samples characterize this controlled client workload, not a general
+speedup guarantee. Snapshots cover selected source/vendor/binding hashes and
+weight identities, not every framework/CANN binary or environment variable.
+Native RDMA, full 78-layer performance and mode 3 compilation remain unmeasured.

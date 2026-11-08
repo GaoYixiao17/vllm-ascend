@@ -817,3 +817,43 @@ worker 审计和逐 rank JSONL；19 文件范围 CI 通过，全仓仅遗留原�
 本阶段是 mode 0 native FULL 的功能及 TP 规模验收，保留 mode 3 编译问题边界。
 传输继续 mock；TP>1 预取/MTP/设备批处理、完整 78 层、非对称 TP、多节点及
 原生 RDMA 未由本结果验证。图模式性能另行测量，不能从功能审计日志耗时推导。
+
+## 17. 独立 TP4 图模式性能测量
+
+功能与规模验收后，固定 KVIO 配置比较 eager 与 native FULL。测量源码为
+`b5369d44b9f1061d0d6303d47f2f4b0cebf0a44b`：真实八主层 GLM W4A8C8，
+对称 P4→D4，DP1/EP4、BS1、MTP0、关闭预取；P eager，D 显式 mode 0，
+FULL capture size=1。传输仍为 socket/mapped-host mock。
+
+实际启动顺序为 `eager-h1 → full-h1 → full-h2 → eager-h2`。每组先执行四条
+不计时 warmup，再执行三轮四种输入、每条输出 128 token 的正式请求；每种模式、
+每个输入长度共六个正式样本，来自两次服务启动。下表均为客户端/代理 SSE 到达时间
+的中位数；稳定 TPOT 取输出 token 16–112，E2E 包含 TTFT，不代表算子或服务端耗时。
+
+| 输入 token | Eager 稳定 TPOT (ms/token) | FULL 稳定 TPOT (ms/token) | TPOT 降低 | Eager / FULL E2E (ms) |
+| --- | --- | --- | --- | --- |
+| 2177 | 56.797 | 25.168 | 55.69% | 7852.042 / 3808.056 |
+| 4095 | 57.282 | 25.160 | 56.08% | 8273.188 / 4151.246 |
+| 4096 | 57.959 | 25.215 | 56.49% | 8338.040 / 4153.622 |
+| 4225 | 58.768 | 25.189 | 57.14% | 8563.060 / 4243.074 |
+
+独立复核通过 48 条正式请求、6144 个精确输出 token。每个 FULL D rank 在每组均有
+1536 次正式 forward 和 1536 次真实 native replay；eager 与 P replay 为零。
+四组实际传输工作量相同：每 D rank 均为 291343 条 GET，只有 owner 提交
+96 条 PUT、8060928 字节，peer PUT 为零；每组 336 对 P/D 组件 hash 全匹配。
+四组前后及跨组 runtime snapshot 在记录范围内一致。
+
+计时保留生产 hash/readback、错误检查与整组完成协议。仅移出 benchmark 逐步额外
+设备计数读回和 JSON 写入，通过内存计数及请求边界 RPC 核对真实 replay，仍有少量
+Python 观察开销。计时控制器通过 87 项 CPU 测试，独立复核器通过 21 项。
+
+参考按相同模式和完整 16 次请求历史逐 occurrence 校验，包含四次 warmup。
+最初使用四请求参考的重复输入尝试失败，未纳入统计；resident 参考自身在前四次后
+亦出现输出变化。重新采集历史对齐的 eager/FULL 参考后，所有输入与输出严格匹配，
+未修改生产代码或放宽 token 标准。原始 SSE、全样本分布、失败诊断、运行时快照和
+复核报告保留于 `benchmarks/sparse_kv_offload/results/kvio_graph_performance_20261109`，
+不随代码提交。
+
+这是同一 KVIO 配置的受控客户端测量，不构成普遍性能保证或 MemFabric 对比。
+快照只覆盖选定源码/vendor/binding hash 和权重文件身份，未穷尽框架/CANN 二进制及
+环境变量。完整 78 层、原生 RDMA 性能及 mode 3 编译仍需单独验收。
