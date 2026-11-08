@@ -290,6 +290,24 @@ def test_tp2_endpoint_uses_global_dp_rank_and_local_tp_rank():
     assert worker.side_channel_port == 19000 + 3 * 2 + 1
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp2_full_consumer_is_accepted_and_producer_stays_eager(rank):
+    settings = config(0)
+    settings.parallel_config.tensor_parallel_size = 2
+    settings.model_config.enforce_eager = False
+    with (
+        patch.object(module, "get_tensor_model_parallel_rank", return_value=rank),
+        patch.object(module, "get_tp_group", return_value=SimpleNamespace(cpu_group=object())),
+        patch.object(
+            module.torch.distributed, "all_gather_object", side_effect=AssertionError("constructor collective")
+        ),
+    ):
+        consumer = module.KVIOPDConsumerWorker(settings, True, layouts())
+        assert consumer.tp_rank == rank and consumer.tp_size == 2
+        with pytest.raises(ValueError, match="producer currently requires eager"):
+            module.KVIOPDProducerWorker(settings, layouts(), "p")
+
+
 def test_cpu_component_copy_does_not_use_the_indexer_npu_stream():
     worker = object.__new__(module.KVIOPDConsumerWorker)
     worker._device = torch.device("npu:1")

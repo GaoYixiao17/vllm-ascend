@@ -138,15 +138,15 @@ def test_kvio_allows_symmetric_tp2_eager_without_prefetch_or_mtp(producer):
     connector._validate_kvio_config(vc, offload(producer))
 
 
-@pytest.mark.parametrize("feature", ["tp4", "graph", "mtp", "indexshare", "hidden"])
-def test_kvio_tp2_rejects_features_outside_the_first_supported_scope(feature):
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
+@pytest.mark.parametrize("feature", ["tp4", "mtp", "indexshare", "hidden"])
+def test_kvio_tp2_rejects_features_outside_the_supported_scope(feature, enforce_eager):
     vc = config()
     vc.parallel_config.tensor_parallel_size = 2
+    vc.model_config.enforce_eager = enforce_eager
     options = offload()
     if feature == "tp4":
         vc.parallel_config.tensor_parallel_size = 4
-    elif feature == "graph":
-        vc.model_config.enforce_eager = False
     elif feature == "mtp":
         vc.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     elif feature == "indexshare":
@@ -155,22 +155,26 @@ def test_kvio_tp2_rejects_features_outside_the_first_supported_scope(feature):
         options.enable_prefetch_with_hidden_states = True
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = False, True, True
-    with pytest.raises(ValueError, match="TP1 or TP2|eager|MTP|prefetch"):
+    with pytest.raises(ValueError, match="TP1 or TP2|MTP|prefetch"):
         connector._validate_kvio_config(vc, options)
 
 
-def test_kvio_tp1_consumer_keeps_full_graph_scope():
+@pytest.mark.parametrize("tp", [1, 2])
+def test_kvio_consumer_accepts_full_graph(tp):
     vc = config()
+    vc.parallel_config.tensor_parallel_size = tp
     vc.model_config.enforce_eager = False
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = False, True, True
     connector._validate_kvio_config(vc, offload())
 
 
-def test_kvio_rejects_real_transport_graph_producer_and_mismatched_consumer():
+@pytest.mark.parametrize("tp", [1, 2])
+def test_kvio_rejects_real_transport_graph_producer_and_mismatched_consumer(tp):
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = True, False, True
     vc = config(True)
+    vc.parallel_config.tensor_parallel_size = tp
     vc.kv_transfer_config.kv_connector_extra_config["kvio_mock"] = False
     with pytest.raises(ValueError, match="kvio_mock=true"):
         connector._validate_kvio_config(vc, offload(True))

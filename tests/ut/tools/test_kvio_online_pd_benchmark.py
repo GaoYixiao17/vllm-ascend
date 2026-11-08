@@ -1182,6 +1182,19 @@ def tp2_execution_fixture(topology, rounds):
     }
 
 
+def tp2_native_replay_fixture(topology, rounds):
+    from online_pd_topology import NATIVE_REPLAY_OBSERVER
+
+    return {
+        "observer": NATIVE_REPLAY_OBSERVER,
+        "formal_request_ids": [record["response_id"] + "-0" for record in rounds],
+        "decode": [
+            {**record, "native_replay_calls": len(rounds), "graph_ids": [1000 + record["tensor_parallel_rank"]]}
+            for record in tp2_execution_fixture(topology, rounds)["roles"]["decode"]
+        ],
+    }
+
+
 def tp2_baseline(runner, options):
     configure_tp2(options)
     options.rounds = 1
@@ -1190,6 +1203,8 @@ def tp2_baseline(runner, options):
     baseline["config"]["parallel_topology"] = topology
     baseline["rounds"][0].update(response_id="cmpl-tp2", choice_index=0)
     baseline["tp_execution_evidence"] = tp2_execution_fixture(topology, baseline["rounds"])
+    if not options.decode_eager:
+        baseline["tp_native_replay_evidence"] = tp2_native_replay_fixture(topology, baseline["rounds"])
     options.baseline_results.write_text(json.dumps(baseline))
     return baseline
 
@@ -1215,15 +1230,13 @@ def test_tp2_roles_use_one_dp_group_and_two_tp_shards(runner, options):
         assert "install_tp_execution_audit" in (run / role / "bootstrap/sitecustomize.py").read_text()
 
 
-@pytest.mark.parametrize("failure", ["odd_cards", "extra_dp", "full", "mtp", "batch", "hidden", "indexshare"])
+@pytest.mark.parametrize("failure", ["odd_cards", "extra_dp", "mtp", "batch", "hidden", "indexshare"])
 def test_tp2_first_stage_rejects_unverified_execution_combinations(runner, options, failure):
     configure_tp2(options)
     if failure == "odd_cards":
         options.decode_devices = "2,3,4"
     elif failure == "extra_dp":
         options.decode_devices = "2,3,4,5"
-    elif failure == "full":
-        options.decode_eager = False
     elif failure == "mtp":
         options.mtp_tokens = 3
     elif failure == "batch":
@@ -1498,3 +1511,248 @@ def test_tp_forward_observer_requires_both_roles_and_every_actual_rank(runner, o
     (tmp_path / "decode/tp-forwards-dp0-tp1.jsonl").unlink()
     with pytest.raises(ValueError, match="every DP/TP rank"):
         collect_tp_execution_evidence(tmp_path, topology, rounds)
+
+
+def test_tp2_full_launch_preserves_eager_producer_and_installs_decode_native_observer(runner, options):
+    configure_tp2(options)
+    options.decode_eager, options.prepare_only = False, True
+    run, config = runner.prepare(options)
+    prefill, decode = (config["commands"][role] for role in ("prefill", "decode"))
+    assert "--enforce-eager" in prefill and "--enforce-eager" not in decode
+    compilation = json.loads(decode[decode.index("--compilation-config") + 1])
+    assert compilation == {"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}
+    assert "native_replay=False" in (run / "prefill/bootstrap/sitecustomize.py").read_text()
+    assert "native_replay=True" in (run / "decode/bootstrap/sitecustomize.py").read_text()
+
+
+def test_tp2_full_golden_requires_actual_per_rank_native_replay(runner, options):
+    options.decode_eager = False
+    baseline = tp2_baseline(runner, options)
+    assert runner.load_baseline(options) == baseline
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("mode", [0, 3])
+def test_compilation_mode_is_explicit_without_enabling_eager_decode(runner, options, tp, mode):
+    if tp == 2:
+        configure_tp2(options)
+    options.decode_eager, options.prepare_only, options.compilation_mode = False, True, mode
+    run, config = runner.prepare(options)
+    assert config["compilation_mode"] == runner.plan_provenance(options)["compilation_mode"] == mode
+    decoder = config["commands"]["decode"]
+    graph = json.loads(decoder[decoder.index("--compilation-config") + 1])
+    assert graph == {"mode": mode, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}
+    assert "--enforce-eager" not in decoder
+    producer = config["commands"]["prefill"]
+    assert "--enforce-eager" in producer
+    assert json.loads(producer[producer.index("--compilation-config") + 1]) == {
+        "cudagraph_mode": "NONE",
+        "cudagraph_capture_sizes": [],
+    }
+    assert json.loads((run / "config.json").read_text())["compilation_mode"] == mode
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("requested,recorded", [(0, 0), (3, 3), (0, 3), (3, 0), (0, None), (3, None)])
+def test_compilation_mode_provenance_rejects_different_golden_and_limits_legacy_to_three(
+    runner, options, tp, requested, recorded
+):
+    options.decode_eager, options.compilation_mode = False, requested
+    baseline = tp2_baseline(runner, options) if tp == 2 else resident_baseline(options)
+    if recorded is not None:
+        baseline["config"]["compilation_mode"] = recorded
+    else:
+        baseline["config"].pop("compilation_mode", None)
+    options.baseline_results.write_text(json.dumps(baseline))
+    if requested == (3 if recorded is None else recorded):
+        assert runner.load_baseline(options) == baseline
+    else:
+        with pytest.raises(ValueError, match="compilation_mode"):
+            runner.load_baseline(options)
+
+
+@pytest.mark.parametrize("mode", [-1, 1, 2, True, "0"])
+def test_compilation_mode_rejects_unsupported_or_noninteger_values(runner, options, mode):
+    options.compilation_mode = mode
+    with pytest.raises(ValueError, match="compilation-mode"):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("mode", [0, 3])
+def test_cli_compilation_mode_prepares_without_starting_services(runner, options, monkeypatch, mode):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--model",
+            str(options.model),
+            "--output",
+            str(options.output),
+            "--prepare-only",
+            "--compilation-mode",
+            str(mode),
+        ],
+    )
+    runner.main()
+    config = json.loads((options.output / "config.json").read_text())
+    assert config["compilation_mode"] == mode
+    assert not (options.output / "prefill.pid").exists()
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "missing_rank", "wrong_request", "zero_calls", "no_graph", "bool_graph", "observer", "eager"]
+)
+def test_tp2_full_golden_cannot_use_global_labels_or_partial_native_replay(runner, options, failure):
+    options.decode_eager = False
+    baseline = tp2_baseline(runner, options)
+    evidence = baseline["tp_native_replay_evidence"]
+    if failure == "missing":
+        baseline.pop("tp_native_replay_evidence")
+    elif failure == "missing_rank":
+        evidence["decode"].pop()
+    elif failure == "wrong_request":
+        evidence["decode"][1]["request_ids"] = ["cmpl-warmup-0"]
+    elif failure == "zero_calls":
+        evidence["decode"][1]["native_replay_calls"] = 0
+    elif failure in ("no_graph", "bool_graph"):
+        evidence["decode"][1]["graph_ids"] = [] if failure == "no_graph" else [True]
+    elif failure == "observer":
+        evidence["observer"] = "decode.log:Replaying aclgraph"
+    else:
+        baseline["config"]["decode_eager"] = True
+    options.baseline_results.write_text(json.dumps(baseline))
+    with pytest.raises(ValueError):
+        runner.load_baseline(options)
+
+
+def write_tp2_forward_fixture(path, topology, rounds):
+    from online_pd_topology import NATIVE_REPLAY_OBSERVER
+
+    for role, records in tp2_execution_fixture(topology, rounds)["roles"].items():
+        (path / role).mkdir()
+        for record in records:
+            row = {**record, "model_forward_completed": True}
+            if role == "decode":
+                row["native_graph_replays"] = [
+                    {
+                        "observer": NATIVE_REPLAY_OBSERVER,
+                        "graph_id": 1000 + record["tensor_parallel_rank"],
+                        "runtime_mode": "FULL",
+                        "capturing": False,
+                        "native_replay_completed": True,
+                    }
+                ]
+            (path / role / f"tp-forwards-dp0-tp{record['tensor_parallel_rank']}.jsonl").write_text(
+                json.dumps(row) + "\n"
+            )
+
+
+def test_tp2_native_replay_collector_requires_every_formal_request_on_both_ranks(runner, options, tmp_path):
+    configure_tp2(options)
+    topology = runner.parallel_topology(options)
+    rounds = [{"response_id": "cmpl-formal", "choice_index": 0}]
+    write_tp2_forward_fixture(tmp_path, topology, rounds)
+    evidence = runner.collect_tp_native_replay_evidence(tmp_path, topology, rounds)
+    assert [record["native_replay_calls"] for record in evidence["decode"]] == [1, 1]
+    assert evidence["decode"][1]["graph_ids"] == [1001]
+    extra = [{"response_id": "cmpl-another", "choice_index": 0}]
+    with pytest.raises(ValueError, match="Every TP rank"):
+        runner.collect_tp_native_replay_evidence(tmp_path, topology, rounds + extra)
+
+
+@pytest.mark.parametrize("failure", ["missing", "capture", "eager", "incomplete", "graph_id", "observer", "warmup"])
+def test_tp2_native_replay_collector_rejects_capture_eager_and_incomplete_calls(runner, options, tmp_path, failure):
+    configure_tp2(options)
+    topology = runner.parallel_topology(options)
+    rounds = [{"response_id": "cmpl-formal", "choice_index": 0}]
+    write_tp2_forward_fixture(tmp_path, topology, rounds)
+    path = tmp_path / "decode/tp-forwards-dp0-tp1.jsonl"
+    row = json.loads(path.read_text())
+    event = row["native_graph_replays"][0]
+    if failure == "missing":
+        row.pop("native_graph_replays")
+    elif failure == "capture":
+        event["capturing"] = True
+    elif failure == "eager":
+        event["runtime_mode"] = "NONE"
+    elif failure == "incomplete":
+        event["native_replay_completed"] = False
+    elif failure == "graph_id":
+        event["graph_id"] = 0
+    elif failure == "observer":
+        event["observer"] = "Replaying aclgraph"
+    else:
+        # A prior warmup request's replay cannot qualify a formal request.
+        warmup = {**row, "request_ids": ["cmpl-warmup-0"]}
+        row["native_graph_replays"] = []
+        path.write_text(json.dumps(warmup) + "\n" + json.dumps(row) + "\n")
+    if failure != "warmup":
+        path.write_text(json.dumps(row) + "\n")
+    with pytest.raises(ValueError):
+        runner.collect_tp_native_replay_evidence(tmp_path, topology, rounds)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["full", "capture", "eager", "piecewise", "no_state", "replay_error", "forward_error"]
+)
+def test_native_observer_counts_successful_graph_replay_inside_completed_formal_forward(tmp_path, scenario):
+    from online_pd_topology import NATIVE_REPLAY_OBSERVER, _observe_tp_forward
+
+    context = SimpleNamespace(cudagraph_runtime_mode=SimpleNamespace(name="FULL"), capturing=False)
+
+    class Graph:
+        def replay(self):
+            if scenario == "replay_error":
+                raise RuntimeError("native replay failed")
+            return "native-result"
+
+    graph = Graph()
+
+    class Runner:
+        def execute_model(self, scheduler_output):
+            assert graph.replay() == "native-result"
+            if scenario == "forward_error":
+                raise RuntimeError("model forward failed")
+            self.execute_model_state = None if scenario == "no_state" else object()
+            return "model-result"
+
+    _observe_tp_forward(Runner, tmp_path, graph_cls=Graph, forward_context=lambda: context)
+    worker = Runner()
+    worker.tp_rank = 1
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=2, data_parallel_size=1)
+    )
+    worker.input_batch = SimpleNamespace(req_ids=["cmpl-formal-0-12345678"])
+    if scenario == "capture":
+        context.capturing = True
+    elif scenario in ("eager", "piecewise"):
+        context.cudagraph_runtime_mode.name = "NONE" if scenario == "eager" else "PIECEWISE"
+    scheduled = SimpleNamespace(num_scheduled_tokens={"cmpl-formal-0-12345678": 1}, total_num_scheduled_tokens=1)
+    path = tmp_path / "tp-forwards-dp0-tp1.jsonl"
+    if scenario.endswith("error"):
+        with pytest.raises(RuntimeError, match="failed"):
+            worker.execute_model(scheduled)
+        assert not path.exists()
+        return
+    # Calls outside actual execute_model do not become formal replay evidence.
+    assert graph.replay() == "native-result"
+    assert worker.execute_model(scheduled) == "model-result"
+    if scenario == "no_state":
+        assert not path.exists()
+        return
+    row = json.loads(path.read_text())
+    assert row["request_ids"] == ["cmpl-formal-0"]
+    if scenario == "full":
+        assert row["native_graph_replays"] == [
+            {
+                "observer": NATIVE_REPLAY_OBSERVER,
+                "graph_id": id(graph),
+                "runtime_mode": "FULL",
+                "capturing": False,
+                "native_replay_completed": True,
+            }
+        ]
+    else:
+        assert not row["native_graph_replays"]

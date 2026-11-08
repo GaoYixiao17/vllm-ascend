@@ -677,3 +677,85 @@ peer 的 PUT 调用、描述符和字节均为零。owner 的 52 个组件与 pe
 本批保持传输 mock 与 MemFabric 兼容。TP2 FULL、预取/MTP、多请求批处理、更大 TP、完整模型及
 原生 RDMA 待后续逐步验收；图模式性能另行采集。本地原始记录与代码快照位于
 `benchmarks/sparse_kv_offload/results/kvio_tp2_20261108`。
+
+## 15. TP2 FULL 的捕获与提交边界
+
+本阶段先验证 TP2、MTP0、关闭预取、单请求容量的 FULL Decode；P 保持 eager。
+沿用第 14 节的单份共享冷池、独立本地 MR 和 owner-only PUT，传输保持 mock。
+模型主路径使用仓库既有 ACLGraph wrapper，不新增 model runner 行为或图内 CPU collective。
+
+```mermaid
+flowchart LR
+    A["图外：整组接收 ready / 更新稳定输入"] --> B
+    subgraph B["各 rank 的模型 FULL Graph"]
+        L["Lookup / 本地 plan"] --> F["主流 record → KVIO 流 wait"]
+        F --> G["Plan → 动态 io_nums GET → Wait"]
+        G --> J["KVIO 流 record → 主流 wait"]
+        J --> T["本地热缓存 Attention / 模型 TP 通信"]
+    end
+    B --> S["图外：采样 / forward 整组错误检查"]
+    S --> P["TP0 PUT/Wait；各 rank generation 校验"]
+    P --> C["图外：整组成功才清 dirty / 发布输出"]
+```
+
+| 模块 | 图内外边界与资源 | 验证重点 |
+| --- | --- | --- |
+| ingress / readiness | 图外 socket mock、CPU group；main 冷池只写一次 | session/generation 与全组完成协议保持 |
+| Lookup / GET | 图内本地计划、动态设备计数、稳定 MR/描述符/映射地址 | 同一 Graph 下 miss 数量、page table 与 CPU 源内容变化 |
+| KVIO 流 | 图内主流 fork、KVIO GET/Wait、join | event 在同一捕获图内闭环；ready 属于独立 consumer |
+| Attention / TP | 图内本地热缓存 SFA 与模型既有通信 | 两个 D rank 均执行真实 native replay |
+| accepted-tail | 图外共享 KVIO 流，owner PUT 与 peer 校验 | replay 后 PUT→CPU/peer GET 可见，全组成功才发布 dirty |
+| failure / shutdown | 图外读取 sticky latch、交换状态，停止 receiver 后 drain/unmap | 失败不发布样本、下轮仍拒绝，Graph 生命周期覆盖映射生命周期 |
+
+主串行链是整组 ready → 各 rank 模型 Graph → 采样后整组校验 → owner PUT →
+整组提交。本阶段不增加并行窗口，不把 CPU 状态交换移入捕获，也不根据逻辑分流宣称性能收益。
+TP1 的既有 eager/FULL、MTP、预取与 MemFabric 路径保持兼容。
+
+验收工具在实际 `UpdatableGraph.replay` 返回后记录事件，并绑定到成功完成的模型 forward。
+每个 D rank 必须对每条正式请求有 replay 记录；capture、warmup、配置标签和单条日志均不能替代该证据。
+参考仍要求同 TP、同 FULL、同输入及独立 resident 引擎，性能评估在功能与规模验收后另行进行。
+
+参考已刷新至 TorchAir `92e1e967bd35ebc37a442b4a969730bf3cf77a3c` 的
+[多流规则](https://gitcode.com/Ascend/torchair/blob/92e1e967bd35ebc37a442b4a969730bf3cf77a3c/docs/zh/npugraph_ex/advanced/multi_stream.md)
+及[集合通信入图说明](https://gitcode.com/Ascend/torchair/blob/92e1e967bd35ebc37a442b4a969730bf3cf77a3c/docs/zh/npugraph_ex/basic/communication_graph.md)，
+具体调用以当前安装 `torch_npu` 的 Graph/stream API 和仓库 ACLGraph 实现为准。
+
+### 15.1 编译前端与 native FULL 分开记录
+
+本机 PyTorch 2.10 的 `ShapeEnv.produce_guards_verbose` 在编译 TP2 参考模型时，
+因单符号 guard 的来源列表为空而抛出 `IndexError`；失败发生在捕获前。
+关闭 AOT 导出并使用全新缓存仍复现，因此不能把 AOT 开关视为修复。
+纯 CPU 用例已复现来源映射问题；本阶段不修改系统 Torch 或删除 shape guards。
+
+验收工具通过显式 `--compilation-mode 0` 选择 native ACLGraph FULL，保留
+`FULL_DECODE_ONLY`、capture sizes 和逐 rank replay 校验，只关闭 `torch.compile` 前端。
+默认 `--compilation-mode 3` 保持既有编译路径；两种模式的参考不能混用。
+缺失该字段的历史参考仅兼容默认 mode 3，不能用于证明 mode 0 的结果。
+native FULL 与编译前端的正确性及性能结论分别记录。
+
+### 15.2 TP2 native FULL 验收结果
+
+八主层 GLM C8 模型的 P2→D2 已通过：P eager，D mode 0 native FULL，
+TP2/DP1/EP2、MTP0、关闭预取、BS1。四个顺序请求的输入长度为
+2177/4095/4096/4225，每条输出 128 token；共 512 token 与新采集的同模式
+TP2 MemFabric Gather/resident 参考完全一致，不属于设备批处理。
+
+参考与 KVIO 的两个 D rank 均各执行 512 次真实 native replay，每条正式请求各
+128 次，排除 capture/warmup。KVIO 两个 rank 使用同一物理 CPU backing：
+`st_dev=64`、`st_ino=156963757`、48369664 字节；每 rank 提交 97413 条 GET。
+仅 owner 提交 32 条 PUT、2686976 字节；peer PUT 为零。52 个 owner 与
+20 个 peer 组件 hash 匹配，全 worker 无失败、无 MemFabric 加载、无遗留请求资源。
+
+同时修复共享 MC2 mask 的容量边界：按 TP 倍数向上预留，避免 token budget=1
+而 TP2 hidden/router 补齐到 2 行时，rank 1 得到空 mask。最多新增 TP−1 个 bool，
+保留 padding=false 和稳定地址，两个 backend 共用，不增加逐次 forward 工作。
+
+最终 1172 项 CPU、59 项 NPU 回归通过，含 BF16/C8 双卡动态 replay、CPU 源变化、
+owner PUT→peer GET 与失败保留 dirty。独立复核重新比对原始 token、逐请求/逐 rank
+replay、hash 与释放状态，并确认错误编译模式及缺失 replay 的参考被拒绝。
+14 文件范围 CI 通过；全仓仅遗留原有 7 处 C++ codespell 问题。
+
+本结果只验证 mode 0 的原生 FULL，mode 3 的 ShapeEnv 编译失败见 15.1。
+传输继续 mock，未形成图模式性能结论。更大 TP、TP2 预取/MTP/批处理、完整模型与
+原生 RDMA 分别验收。本地产物：
+`benchmarks/sparse_kv_offload/results/kvio_tp2_full_20261109`。

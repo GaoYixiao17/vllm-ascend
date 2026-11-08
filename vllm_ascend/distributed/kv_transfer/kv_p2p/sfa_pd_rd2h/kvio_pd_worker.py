@@ -74,8 +74,6 @@ def _options(config: Any) -> tuple[dict[str, Any], float, int]:
     ):
         if getattr(parallel, name, 1) != 1:
             raise ValueError("KVIO online P/D mock requires PP=PCP=DCP=1")
-    if getattr(parallel, "tensor_parallel_size", 1) == 2 and not config.model_config.enforce_eager:
-        raise ValueError("KVIO online P/D TP2 currently requires eager execution")
     extra = config.kv_transfer_config.kv_connector_extra_config or {}
     timeout = extra.get("pd_read_timeout_s", _DEFAULT_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or timeout <= 0:

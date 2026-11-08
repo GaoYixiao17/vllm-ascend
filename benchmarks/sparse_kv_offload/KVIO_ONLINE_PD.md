@@ -13,7 +13,7 @@ their timings do not measure native RDMA or KVIO transport performance.
 ## Supported scope
 
 - Dedicated P and D servers, PP=PCP=DCP=1; TP1 with independent DP/EP workers.
-- A separate symmetric TP2 eager pilot, with the restrictions below.
+- Symmetric TP2 eager/native FULL validation, with the restrictions below.
 - Eager P with chunked prefill; eager or native FULL Decode.
 - No MTP, or MTP3 enabled on both servers with real draft-layer weights.
 - Sparse offload and `turbo_lookup` on D; both prefetch options default off.
@@ -215,13 +215,13 @@ zero active requests, sessions, progress entries and active cancellation state
 on P. Only completed receipts contribute successful hash pairs; partial
 cancelled payloads are never counted as completed transfers.
 
-## Symmetric TP2 eager pilot
+## Symmetric TP2 eager/FULL validation
 
 `--tensor-parallel-size` is independent of the device lists. With
 `--prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2`, each
 role has TP2, DP1 and EP2. The device lists do not become two DP replicas.
-The initial TP2 stage requires exactly two cards per role, eager Decode,
-MTP0, capacity 1 and both KVIO prefetch flags disabled. The existing TP1
+The TP2 stage requires exactly two cards per role, eager or native FULL Decode,
+MTP0, capacity 1 and both KVIO prefetch flags disabled. Prefill remains eager. The existing TP1
 capacity-2/4, FULL and MTP paths keep their existing settings.
 
 The cold main KV segment is shared inside the D TP group. P rank 0 sends main
@@ -267,6 +267,29 @@ python3 benchmarks/sparse_kv_offload/run_online_pd.py \
 Prepare-only generation and CPU audit tests establish the test setup. Actual
 TP2 numerical correctness, shared-mapping visibility and transfer completion
 require the corresponding real model run and complete rank evidence.
+
+For native FULL, omit `--decode-eager` and select `--compilation-mode 0`.
+This retains `FULL_DECODE_ONLY` capture/replay while disabling the
+`torch.compile` frontend. The default mode 3 retains vLLM compilation.
+The matching reference must record the same compilation mode; legacy
+references without that field are accepted only as mode 3. Every D rank
+must record successful native `UpdatableGraph.replay` calls inside completed
+forwards for every formal request. Capture-only, eager and warmup calls
+cannot establish formal native replay.
+
+On the current PyTorch 2.10 runtime, mode 3 fails before capture in
+`ShapeEnv.produce_guards_verbose` with an empty symbol-source list.
+Disabling AOT and using a fresh cache do not resolve it. Mode 0 provides an
+explicit native FULL validation path; it does not establish correctness or
+performance of the unavailable compiled path. The system Torch remains
+unchanged. See the [Graph boundary analysis](../../docs/common/multi-stream-analysis/kvio-prefetch-decode.md).
+
+MC2 reserves its active mask rounded up to a TP multiple at initialization,
+matching the existing forward padding of hidden states and router logits.
+This fixes single-token TP2 profile runs where rank 1 received an empty mask
+for a nonempty hidden shard. It adds at most TP−1 boolean entries without
+adding per-step allocation, kernels or host readback. Both transfer backends
+use this initialization fix; TP1 and already aligned budgets are unchanged.
 
 ## Actual device batches of 2 or 4
 
@@ -700,3 +723,47 @@ GET/PUT. MemFabric remains supported on its existing branch. TP2 FULL,
 prefetch/MTP, device batching, larger or asymmetric TP, full-model online P/D
 and native RDMA remain separate work. This stage adds no graph performance
 claim.
+
+## TP2 native FULL acceptance (2026-11-09)
+
+The symmetric P2→D2 configuration passed with the same eight-main-layer GLM C8
+checkpoint, TP2/DP1/EP2 per role, MTP0, prefetch disabled and BS1. P is eager;
+D uses `FULL_DECODE_ONLY`, capture size 1 and explicit compilation mode 0.
+All 512 output tokens from four sequential requests (prompt lengths
+2177/4095/4096/4225, 128 outputs each) exactly matched a fresh same-mode TP2
+MemFabric Gather/resident reference. This is not device batching.
+
+Both reference and KVIO recorded 512 actual native Graph replay calls on each
+D rank, including 128 calls for each formal request. Warmup and capture events
+were excluded. Each KVIO D rank submitted 97413 GET descriptors and shared the
+same CPU backing (`st_dev=64`, `st_ino=156963757`, size 48369664 bytes). Only
+rank 0 submitted PUTs: 32 descriptors and 2686976 bytes; peer PUT counters
+were zero. All 52 owner and 20 peer component hashes matched. Every P/D worker
+recorded successful forwards, no loaded MemFabric modules, zero failures and
+released request allocations.
+
+A shared MC2 fix rounds reserved boolean-mask capacity up to a TP multiple.
+With a token budget of one, TP2 pads hidden states to two rows; the previous
+one-row mask left rank 1 with an empty router mask. The fix reserves at most
+TP−1 extra booleans, preserves false padding and reuses the same allocation.
+It applies to both backends without adding work to each forward.
+
+The final regression passed 1172 CPU tests and 59 NPU tests, including the
+new two-card BF16/C8 dynamic replay and failure tests. Independent review
+rechecked raw tokens, per-request/per-rank replay, hashes and resource release;
+negative golden-mode and incomplete replay evidence were rejected. Scoped CI
+passed for all 14 changed files. Full-repository CI retains the seven existing
+C++ codespell findings outside this change.
+
+Mode 3 remains blocked before capture by an installed PyTorch 2.10 ShapeEnv
+`IndexError` while producing shape guards. Disabling AOT with a fresh cache
+did not resolve it. Mode 0 retains native model ACLGraph capture/replay while
+disabling the compile frontend; this result does not validate mode 3 or its
+performance. No system Torch patch or guard removal was applied.
+
+Raw runs are retained in the validation container at
+`/tmp/kvio-tp2-full-20261109`; local evidence and frozen sources are archived
+under `benchmarks/sparse_kv_offload/results/kvio_tp2_full_20261109` and excluded
+from the code commit. Transport remains socket/mapped-host mock. MemFabric
+remains compatible. Larger TP, TP2 prefetch/MTP/batching, full-model P/D,
+native RDMA and graph performance are separate acceptance stages.

@@ -153,8 +153,6 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         if tp_size not in (1, 2):
             raise ValueError("KVIO online P/D supports only symmetric TP1 or TP2")
         if tp_size == 2:
-            if not vllm_config.model_config.enforce_eager:
-                raise ValueError("KVIO online P/D TP2 currently requires enforce_eager=true")
             if getattr(vllm_config, "speculative_config", None) is not None:
                 raise ValueError("KVIO online P/D TP2 currently requires MTP disabled")
             if any(

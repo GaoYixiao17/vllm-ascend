@@ -1553,8 +1553,6 @@ class SparseKVOffloadConfig:
                     raise ValueError(
                         "KVIO TP2 requires an explicit KVIO P/D connector; otherwise tensor_parallel_size=1"
                     )
-                if not vllm_config.model_config.enforce_eager:
-                    raise ValueError("KVIO TP2 currently requires enforce_eager=true")
                 if vllm_config.speculative_config is not None:
                     raise ValueError("KVIO TP2 currently requires MTP disabled")
                 if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:

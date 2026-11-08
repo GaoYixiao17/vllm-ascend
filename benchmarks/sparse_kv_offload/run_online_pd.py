@@ -35,8 +35,10 @@ from online_pd_cancel_probe import run_cancel_probe
 from online_pd_mtp import fetch_mtp_metrics, finish_mtp_acceptance, validate_mtp_acceptance
 from online_pd_topology import (
     collect_tp_execution_evidence,
+    collect_tp_native_replay_evidence,
     validate_shared_store_identity,
     validate_tp_execution_evidence,
+    validate_tp_native_replay_evidence,
     validate_worker_ranks,
 )
 
@@ -170,7 +172,18 @@ def request_plan(options):
 def plan_provenance(options):
     plan = request_plan(options)
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"request_scenarios": plan, "request_scenarios_sha256": digest}
+    return {
+        "request_scenarios": plan,
+        "request_scenarios_sha256": digest,
+        "compilation_mode": decoder_compilation_mode(options),
+    }
+
+
+def decoder_compilation_mode(options):
+    mode = getattr(options, "compilation_mode", 3)
+    if type(mode) is not int or mode not in (0, 3):
+        raise ValueError("compilation-mode must be 0 (native ACLGraph only) or 3 (vLLM compilation)")
+    return mode
 
 
 def validate_request_lengths(options, model):
@@ -409,6 +422,8 @@ def server_arguments(options, role):
                 size * (options.mtp_tokens + 1) for size in range(1, getattr(options, "max_num_seqs", 1) + 1)
             ],
         }
+    if not producer:
+        graph["mode"] = decoder_compilation_mode(options)
     args.extend(["--compilation-config", json.dumps(graph)])
     return args
 
@@ -421,6 +436,9 @@ def load_baseline(options):
         return None
     baseline = json.loads(path.read_text())
     config = baseline.get("config", {})
+    reference_mode = config.get("compilation_mode", 3)
+    if type(reference_mode) is not int or reference_mode != decoder_compilation_mode(options):
+        raise ValueError("Standalone baseline compilation_mode does not match the decoder compilation mode")
     plan = request_plan(options)
     explicit = getattr(options, "request_scenarios", None) is not None
     reference = baseline.get("reference_backend")
@@ -453,6 +471,9 @@ def load_baseline(options):
     }
     if explicit or "request_scenarios" in config:
         expected.update(plan_provenance(options))
+        # Historical baselines predate this field and used vLLM mode 3.
+        # The explicit comparison above prevents mode 0 accepting them.
+        expected.pop("compilation_mode")
     topology = parallel_topology(options)
     if topology["tensor_parallel_size"] > 1 or "parallel_topology" in config:
         expected["parallel_topology"] = topology
@@ -500,11 +521,14 @@ def load_baseline(options):
         validate_mtp_acceptance(baseline.get("mtp_acceptance_evidence"), rounds)
     if topology["tensor_parallel_size"] > 1:
         validate_tp_execution_evidence(baseline.get("tp_execution_evidence"), topology, rounds)
+        if not options.decode_eager:
+            validate_tp_native_replay_evidence(baseline.get("tp_native_replay_evidence"), topology, rounds)
     return baseline
 
 
 def prepare(options):
     """Validate the acceptance scope and prepare isolated P/D/proxy launches."""
+    decoder_compilation_mode(options)
     prefill_cards, decode_cards = devices(options.prefill_devices), devices(options.decode_devices)
     if set(prefill_cards) & set(decode_cards):
         raise ValueError("P and D must use disjoint device groups")
@@ -512,13 +536,12 @@ def prepare(options):
     if topology["tensor_parallel_size"] > 1 and (
         len(prefill_cards) != 2
         or len(decode_cards) != 2
-        or not options.decode_eager
         or options.mtp_tokens
         or getattr(options, "max_num_seqs", 1) != 1
         or getattr(options, "hidden_state_prefetch", False)
         or getattr(options, "indexshare_prefetch", False)
     ):
-        raise ValueError("TP2 acceptance requires two cards per role, eager/MTP0, capacity 1 and no prefetch")
+        raise ValueError("TP2 acceptance requires two cards per role, MTP0, capacity 1 and no prefetch")
     ports = [
         getattr(options, name)
         for name in (
@@ -572,6 +595,7 @@ def prepare(options):
         "snapshot_restore": False,
         "mtp_tokens": options.mtp_tokens,
         "decode_eager": options.decode_eager,
+        "compilation_mode": decoder_compilation_mode(options),
         "prompt_tokens": None if getattr(options, "request_scenarios", None) else options.prompt_tokens,
         "output_tokens": None if getattr(options, "request_scenarios", None) else options.output_tokens,
         "rounds": len(plan["requests"]),
@@ -619,7 +643,8 @@ def prepare(options):
             with (boot / "sitecustomize.py").open("a") as stream:
                 stream.write(
                     "from online_pd_topology import install_tp_execution_audit\n"
-                    f"install_tp_execution_audit({str(run / role)!r})\n"
+                    f"install_tp_execution_audit({str(run / role)!r}, "
+                    f"native_replay={role == 'decode' and not options.decode_eager!r})\n"
                 )
         args = server_arguments(options, role)
         config["commands"][role] = args
@@ -1043,6 +1068,13 @@ def main():
         help="Require real positive formal draft acceptance and metrics",
     )
     parser.add_argument("--decode-eager", action="store_true")
+    parser.add_argument(
+        "--compilation-mode",
+        type=int,
+        choices=(0, 3),
+        default=3,
+        help="Decoder compilation: 0 uses native ACLGraph only; 3 enables vLLM compilation (default)",
+    )
     parser.add_argument("--memory-utilization", type=float, default=0.85)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--hidden-state-prefetch", action="store_true", help="Predict and prefetch the next leader KV")
@@ -1109,6 +1141,11 @@ def main():
             if config["parallel_topology"]["tensor_parallel_size"] > 1
             else None
         )
+        tp_native_replay = (
+            collect_tp_native_replay_evidence(run, config["parallel_topology"], rounds)
+            if config["parallel_topology"]["tensor_parallel_size"] > 1 and not options.decode_eager
+            else None
+        )
         mtp_acceptance = (
             finish_mtp_acceptance(options, run, rounds, mtp_before) if options.require_mtp_acceptance else None
         )
@@ -1124,6 +1161,7 @@ def main():
             "rounds": rounds,
             "worker_audits": audits,
             "native_replay_observed": replay_observed,
+            "compilation_mode": config["compilation_mode"],
             "baseline_source": config["baseline_source"],
             "baseline_sha256": config["baseline_sha256"],
             "request_scenarios": config["request_scenarios"],
@@ -1140,6 +1178,7 @@ def main():
             "require_mtp_acceptance": config["require_mtp_acceptance"],
             "parallel_topology": config["parallel_topology"],
             "tp_execution_evidence": tp_execution,
+            "tp_native_replay_evidence": tp_native_replay,
             "shared_store_evidence": validate_shared_store_identity(audits["decode"], config["parallel_topology"])
             if config["parallel_topology"]["tensor_parallel_size"] > 1
             else None,
