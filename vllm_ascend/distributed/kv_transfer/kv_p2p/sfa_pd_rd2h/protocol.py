@@ -92,6 +92,8 @@ class SfaPDProducerReqMeta:
     # ratio == 1 (equal TP) degenerates to a single contributor.
     tp_ratio: int = 1
     group_member_idx: int = 0
+    # Allocation identity used only by the KVIO mock data plane.
+    kvio_generation: str = ""
 
 
 class SfaPDProducerMetadata(KVConnectorMetadata):
@@ -131,6 +133,7 @@ class SfaPDProducerMetadata(KVConnectorMetadata):
             prompt_len=prompt_len,
             local_transed_tokens=local_transed_tokens,
             trans_count=[],
+            kvio_generation=kv_transfer_params.get("kvio_generation", ""),
         )
 
 
@@ -147,23 +150,31 @@ class SfaPDConsumerReqMeta:
     req_id: str
     main_block_ids: list[int]
     indexer_block_ids: list[int]
+    kvio_generation: str = ""
+    num_tokens: int = 0
 
 
 class SfaPDConsumerMetadata(KVConnectorMetadata):
     def __init__(self) -> None:
         self.requests: list[SfaPDConsumerReqMeta] = []
+        self.finished_req_ids: set[str] = set()
 
     def add_request(
         self,
         request_id: str,
         main_block_ids: list[int],
         indexer_block_ids: list[int],
+        *,
+        kvio_generation: str = "",
+        num_tokens: int = 0,
     ) -> None:
         self.requests.append(
             SfaPDConsumerReqMeta(
                 req_id=request_id,
                 main_block_ids=list(main_block_ids),
                 indexer_block_ids=list(indexer_block_ids),
+                kvio_generation=kvio_generation,
+                num_tokens=num_tokens,
             )
         )
 

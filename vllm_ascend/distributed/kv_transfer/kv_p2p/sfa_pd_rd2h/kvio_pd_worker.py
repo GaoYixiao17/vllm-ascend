@@ -1,0 +1,770 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Online layer-wise P/D workers using the bounded TCP KVIO mock transport.
+
+P sends live cache bytes synchronously from eager execution. D copies them into
+its KVIO segment/indexer caches on a receiver-owned stream, before acknowledging
+each frame. No snapshot or MemFabric allocation participates in this path.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any
+
+import regex as re
+import torch
+from vllm.utils.network_utils import get_ip
+
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol import VERSION
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import Receiver, Sender, TransportError
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
+    get_external_request_id,
+    infer_sfa_component_group_ids,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+    get_sparse_kv_offload_manager,
+)
+
+_DEFAULT_TIMEOUT_SECONDS = 60.0
+_DEFAULT_CHUNK_BYTES = 1 << 20
+_MAX_REQUESTS = 1024
+_RECEIPT_LIMIT = 64
+_OPEN_RETRY_SECONDS = 0.01
+_LAYER_PATTERN = re.compile(r"layers\.(\d+)")
+
+
+def _retain_receipt(receipts: OrderedDict, key: str, receipt: dict[str, Any]) -> None:
+    receipts[key] = receipt
+    receipts.move_to_end(key)
+    while len(receipts) > _RECEIPT_LIMIT:
+        receipts.popitem(last=False)
+
+
+def _layer_number(name: str) -> str:
+    match = _LAYER_PATTERN.search(name)
+    if match is None:
+        raise ValueError(f"KVIO P/D layer has no transformer index: {name!r}")
+    return match.group(1)
+
+
+def _options(config: Any) -> tuple[dict[str, Any], float, int]:
+    parallel = config.parallel_config
+    for name in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+    ):
+        if getattr(parallel, name, 1) != 1:
+            raise ValueError("KVIO online P/D mock currently requires TP/PP/CP1")
+    extra = config.kv_transfer_config.kv_connector_extra_config or {}
+    timeout = extra.get("pd_read_timeout_s", _DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("pd_read_timeout_s must be a finite positive number")
+    chunk_bytes = extra.get("kvio_pd_max_chunk_bytes", _DEFAULT_CHUNK_BYTES)
+    if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, int) or chunk_bytes <= 0:
+        raise ValueError("kvio_pd_max_chunk_bytes must be a positive integer")
+    return extra, float(timeout), chunk_bytes
+
+
+@dataclass(frozen=True)
+class _Component:
+    tensor: torch.Tensor
+    group: int
+    block_size: int
+    token_bytes: int
+    byte_blocks: torch.Tensor
+
+    @classmethod
+    def create(cls, tensor: torch.Tensor, group: int, block_size: int, num_blocks: int) -> _Component:
+        if tensor.ndim < 2 or not tensor.is_contiguous() or num_blocks <= 0 or block_size <= 0:
+            raise ValueError("KVIO P/D requires contiguous paged cache tensors")
+        if tensor.shape[0] % num_blocks:
+            raise ValueError("KVIO cache kernel blocks must divide into scheduler blocks")
+        block_bytes = tensor.numel() * tensor.element_size() // num_blocks
+        if not block_bytes or block_bytes % block_size:
+            raise ValueError("KVIO cache scheduler block bytes must divide into token rows")
+        return cls(
+            tensor, group, block_size, block_bytes // block_size, tensor.view(torch.uint8).reshape(num_blocks, -1)
+        )
+
+
+def _components(
+    main: dict[str, tuple[torch.Tensor, ...]],
+    kv_caches: dict[str, Any],
+    cache_config: Any,
+) -> dict[tuple[str, str], _Component]:
+    main_group, indexer_group = infer_sfa_component_group_ids(cache_config)
+    groups = cache_config.kv_cache_groups
+    block_sizes = {index: group.kv_cache_spec.block_size for index, group in enumerate(groups)}
+    indexers = {_layer_number(name): caches for name, caches in kv_caches.items() if "indexer" in name.lower()}
+    result: dict[tuple[str, str], _Component] = {}
+    layers = set()
+    for name, tensors in main.items():
+        layer = _layer_number(name)
+        if layer in layers:
+            raise ValueError("KVIO P/D main cache layer indices must be unique, including MTP")
+        layers.add(layer)
+        planes = tuple(tensor for tensor in tensors if tensor.numel())
+        if not 1 <= len(planes) <= 2:
+            raise ValueError("KVIO P/D main cache must contain packed K or separate K/RoPE")
+        entries = [(component, tensor, main_group) for component, tensor in zip(("k", "v"), planes)]
+        indexer = indexers.get(layer)
+        if indexer is not None:
+            planes = indexer if isinstance(indexer, (tuple, list)) else (indexer,)
+            if not 1 <= len(planes) <= 2:
+                raise ValueError("KVIO P/D indexer must contain keys and optional quantization scales")
+            entries.extend(
+                (component, tensor, indexer_group) for component, tensor in zip(("indexer", "scale"), planes)
+            )
+        for component, tensor, group in entries:
+            result[layer, component] = _Component.create(tensor, group, block_sizes[group], cache_config.num_blocks)
+    if not result:
+        raise ValueError("KVIO P/D did not find main cache components")
+    devices = {entry.tensor.device for entry in result.values()}
+    if len(devices) != 1:
+        raise ValueError("KVIO P/D worker cache components must share one device")
+    return result
+
+
+def _fingerprint(components: dict[tuple[str, str], _Component]) -> str:
+    layout = [
+        (layer, name, str(component.tensor.dtype), component.token_bytes, component.block_size)
+        for (layer, name), component in sorted(components.items())
+    ]
+    return hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass
+class _ReceiveRequest:
+    internal_id: str
+    generation: str
+    num_tokens: int
+    main_ids: list[int]
+    indexer_ids: list[int]
+    deadline: float
+    producer_session: str | None = None
+    sequences: dict[tuple[str, str], int] = field(default_factory=dict)
+    covered: dict[tuple[str, str], int] = field(default_factory=dict)
+    complete: set[tuple[str, str]] = field(default_factory=set)
+    failed: str | None = None
+    reported: bool = False
+    hashes: dict[tuple[str, str], Any] = field(default_factory=dict)
+    allocation_ready: Any | None = None
+
+
+class KVIOPDConsumerWorker:
+    """Receive bounded frames and retain destination leases through device copy."""
+
+    def __init__(self, vllm_config: Any, use_layerwise: bool, kv_cache_config: Any):
+        _, self._timeout, self._chunk_bytes = _options(vllm_config)
+        self.vllm_config = vllm_config
+        self.kv_cache_config = kv_cache_config
+        self.use_layerwise = use_layerwise
+        self.tp_size = 1
+        self.session = uuid.uuid4().hex
+        self.side_channel_host = get_ip()
+        self.side_channel_port = vllm_config.kv_transfer_config.kv_port + getattr(
+            vllm_config.parallel_config, "data_parallel_rank", 0
+        )
+        self._lock = threading.RLock()
+        self._thread = threading.local()
+        self._requests: dict[str, _ReceiveRequest] = {}
+        self._owners: dict[tuple[int, int], str] = {}
+        self._cancelled_terminal: set[str] = set()
+        self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._components: dict[tuple[str, str], _Component] = {}
+        self._receiver: Receiver | None = None
+        self._closed = False
+        self._failure: Exception | None = None
+        self._audit = {"prepared": 0, "complete": 0, "cancelled": 0, "failed": 0, "bytes": 0}
+
+    def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
+        with self._lock:
+            if self._receiver is not None:
+                raise RuntimeError("KVIO P/D caches are already registered")
+            self.offload_manager = get_sparse_kv_offload_manager()
+            backend = getattr(self.offload_manager, "kvio_backend", None)
+            if backend is None:
+                raise RuntimeError("KVIO P/D consumer requires a registered KVIO backend")
+            main = {name: backend.remote_caches(name) for name in self.offload_manager.offload_layer_names}
+            self._components = _components(main, kv_caches, self.kv_cache_config)
+            self.layout_fingerprint = _fingerprint(self._components)
+            self._device = next(iter(self._components.values())).tensor.device
+        self._receiver = Receiver(
+            self.side_channel_host,
+            self.side_channel_port,
+            self._handle,
+            timeout_ms=max(1, int(self._timeout * 1000)),
+            max_payload_bytes=self._chunk_bytes,
+        ).start()
+        self.endpoint = self._receiver.endpoint
+
+    def _release(self, external: str, state: _ReceiveRequest) -> None:
+        for slot, owner in list(self._owners.items()):
+            if owner == external:
+                del self._owners[slot]
+
+    def _cancel(self, internal_ids: set[str]) -> None:
+        for external, state in list(self._requests.items()):
+            if state.internal_id in internal_ids:
+                self._remember(external, state, "complete" if state.reported else "cancelled")
+                self._release(external, state)
+                del self._requests[external]
+                if not state.reported:
+                    # Upstream retains cancelled async-load blocks until a
+                    # terminal receive signal. The lock has joined any copy.
+                    self._cancelled_terminal.add(state.internal_id)
+                self._audit["cancelled"] += 1
+
+    def _fail(self, external: str, state: _ReceiveRequest, message: str) -> None:
+        if state.failed is None:
+            state.failed = message
+            if self._failure is None:
+                self._failure = RuntimeError(f"{state.internal_id}: {message}")
+            self._release(external, state)
+            self._audit["failed"] += 1
+            self._remember(external, state, "failed")
+
+    def _remember(self, external: str, state: _ReceiveRequest, status: str) -> None:
+        _retain_receipt(
+            self._receipts,
+            f"{external}/{state.generation}",
+            {
+                "status": status,
+                "internal_id": state.internal_id,
+                "failed": state.failed,
+                "component_hashes": {
+                    f"{external}/{state.generation}/{layer}/{component}": digest.hexdigest()
+                    for (layer, component), digest in state.hashes.items()
+                },
+            },
+        )
+
+    def _expire(self) -> None:
+        now = time.monotonic()
+        for external, state in self._requests.items():
+            if not state.failed and len(state.complete) != len(self._components) and now >= state.deadline:
+                self._fail(external, state, "KVIO P/D receive timeout")
+
+    def start_load_kv(self, metadata: Any) -> None:
+        with self._lock:
+            if self._closed or not self._components:
+                raise RuntimeError("KVIO P/D receiver is not registered or is closed")
+            self._cancel(set(getattr(metadata, "finished_req_ids", set())))
+            self._expire()
+            self._raise_receive_failure()
+            main_group, indexer_group = infer_sfa_component_group_ids(self.kv_cache_config)
+            for request in getattr(metadata, "requests", []):
+                external = get_external_request_id(request.req_id)
+                generation = getattr(request, "kvio_generation", "")
+                total = getattr(request, "num_tokens", 0)
+                if (
+                    not isinstance(generation, str)
+                    or not generation
+                    or isinstance(total, bool)
+                    or not isinstance(total, int)
+                    or total <= 0
+                ):
+                    raise ValueError("KVIO P/D allocation requires generation and positive prompt token count")
+                main_ids, indexer_ids = list(request.main_block_ids), list(request.indexer_block_ids)
+                existing = self._requests.get(external)
+                if existing is not None:
+                    if (
+                        existing.internal_id == request.req_id
+                        and existing.generation == generation
+                        and existing.main_ids == main_ids
+                        and existing.indexer_ids == indexer_ids
+                        and existing.num_tokens == total
+                    ):
+                        continue
+                    raise RuntimeError("KVIO P/D external request is already active with different allocation")
+                if len(self._requests) >= _MAX_REQUESTS:
+                    raise RuntimeError("KVIO P/D pending request capacity exceeded")
+                for group, ids in ((main_group, main_ids), (indexer_group, indexer_ids)):
+                    if len(set(ids)) != len(ids) or any(
+                        isinstance(block, bool)
+                        or not isinstance(block, int)
+                        or not 0 <= block < self.kv_cache_config.num_blocks
+                        for block in ids
+                    ):
+                        raise ValueError("KVIO P/D destination block IDs are invalid")
+                    for block in ids:
+                        if (group, block) in self._owners:
+                            raise RuntimeError("KVIO P/D destination block is owned by another request")
+                for component in self._components.values():
+                    ids = main_ids if component.group == main_group else indexer_ids
+                    if len(ids) * component.block_size < total:
+                        raise ValueError("KVIO P/D allocation cannot hold the prompt")
+                state = _ReceiveRequest(
+                    request.req_id, generation, total, main_ids, indexer_ids, time.monotonic() + self._timeout
+                )
+                if self._device.type == "npu":
+                    # Async block zeroing/allocation is ordered on the engine
+                    # stream, not the receiver thread's private copy stream.
+                    state.allocation_ready = torch.npu.current_stream().record_event()
+                self._requests[external] = state
+                for group, ids in ((main_group, main_ids), (indexer_group, indexer_ids)):
+                    for block in ids:
+                        self._owners[group, block] = external
+                self._audit["prepared"] += 1
+
+    def _receiver_stream(self):
+        if self._device.type == "cpu":
+            return None
+        if not hasattr(self._thread, "stream"):
+            torch.npu.set_device(self._device)
+            self._thread.stream = torch.npu.Stream()
+        return self._thread.stream
+
+    @torch.inference_mode()
+    def _copy(self, destination: torch.Tensor, payload: bytes, allocation_ready: Any | None = None) -> bytes:
+        source = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        stream = self._receiver_stream()
+        if stream is None:
+            destination.copy_(source)
+            return destination.numpy().tobytes()
+        with torch.npu.stream(stream):
+            if allocation_ready is not None:
+                stream.wait_event(allocation_ready)
+            destination.copy_(source.to(self._device))
+            complete = stream.record_event()
+        # The request lock stays held through completion, so cancellation
+        # cannot release/reassign this block while the device copy is in flight.
+        complete.synchronize()
+        # Hash destination readback rather than trusting the received payload.
+        # Both staging and readback remain bounded by the transport chunk size.
+        return destination.cpu().numpy().tobytes()
+
+    def _handle(self, header: dict[str, Any], payload: bytes) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("KVIO P/D receiver is closed")
+            self._expire()
+            self._raise_receive_failure()
+            external = header["request_id"]
+            state = self._requests.get(external)
+            if state is None:
+                raise RuntimeError("KVIO P/D request is not registered yet")
+            if state.generation != header["generation"] or state.failed:
+                raise RuntimeError("KVIO P/D request generation is stale or failed")
+            operation = header.get("op")
+            if operation == "open":
+                if payload:
+                    raise ValueError("KVIO P/D open must not contain payload")
+                if header.get("layout_fingerprint") != self.layout_fingerprint:
+                    self._fail(external, state, "KVIO P/D component layout fingerprint differs, including MTP/scales")
+                    raise ValueError(state.failed)
+                if state.producer_session is None:
+                    state.producer_session = header["session"]
+                elif state.producer_session != header["session"]:
+                    raise RuntimeError("KVIO P/D producer session changed")
+                return {"receiver_session": self.session}
+            if (
+                not state.producer_session
+                or header["session"] != self.session
+                or header.get("producer_session") != state.producer_session
+            ):
+                raise RuntimeError("KVIO P/D session is stale")
+            if state.reported or len(state.complete) == len(self._components):
+                raise RuntimeError("KVIO P/D request already completed")
+            key = (header["layer"], header["component"])
+            try:
+                component = self._components[key]
+                sequence = state.sequences.get(key, 0)
+                if header["seq"] != sequence or key in state.complete:
+                    raise ValueError("KVIO P/D duplicate or out-of-order component sequence")
+                start, end = header.get("start_token"), header.get("end_token")
+                if any(isinstance(value, bool) or not isinstance(value, int) for value in (start, end)):
+                    raise ValueError("KVIO P/D token range must contain integers")
+                if start != state.covered.get(key, 0) or not start <= end <= state.num_tokens:
+                    raise ValueError("KVIO P/D component coverage is discontinuous or exceeds prompt")
+                final = header.get("final", False)
+                if not isinstance(final, bool):
+                    raise ValueError("KVIO P/D final must be boolean")
+                if final and end != state.num_tokens:
+                    raise ValueError("KVIO P/D component completed before the prompt end")
+                if operation == "data":
+                    if start == end or start // component.block_size != (end - 1) // component.block_size:
+                        raise ValueError("KVIO P/D frame must stay inside one scheduler block")
+                    if (
+                        header.get("dtype") != str(component.tensor.dtype)
+                        or header.get("token_bytes") != component.token_bytes
+                    ):
+                        raise ValueError("KVIO P/D source and destination component layouts differ")
+                    if len(payload) != (end - start) * component.token_bytes or len(payload) > self._chunk_bytes:
+                        raise ValueError("KVIO P/D payload does not match its bounded token range")
+                    main_group, _ = infer_sfa_component_group_ids(self.kv_cache_config)
+                    ids = state.main_ids if component.group == main_group else state.indexer_ids
+                    physical = ids[start // component.block_size]
+                    if self._owners.get((component.group, physical)) != external:
+                        raise RuntimeError("KVIO P/D destination lease was revoked")
+                    offset = (start % component.block_size) * component.token_bytes
+                    target = component.byte_blocks[physical, offset : offset + len(payload)]
+                    readback = self._copy(target, payload, state.allocation_ready)
+                    state.allocation_ready = None
+                    state.hashes.setdefault(key, hashlib.sha256()).update(readback)
+                    self._audit["bytes"] += len(payload)
+                elif operation != "finish" or payload or start != end or end != state.num_tokens or not final:
+                    raise ValueError("KVIO P/D invalid component completion frame")
+                if final:
+                    state.complete.add(key)
+                state.covered[key] = end
+                state.sequences[key] = sequence + 1
+                state.deadline = time.monotonic() + self._timeout
+                return {"complete": len(state.complete) == len(self._components)}
+            except Exception as error:
+                self._fail(external, state, str(error))
+                raise
+
+    def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
+        with self._lock:
+            self._cancel(finished_req_ids or set())
+            self._expire()
+            self._raise_receive_failure()
+            done = self._cancelled_terminal
+            self._cancelled_terminal = set()
+            for state in self._requests.values():
+                if not state.failed and not state.reported and len(state.complete) == len(self._components):
+                    state.reported = True
+                    self._audit["complete"] += 1
+                    self._remember(get_external_request_id(state.internal_id), state, "complete")
+                    done.add(state.internal_id)
+            return set(), done
+
+    def _raise_receive_failure(self) -> None:
+        if self._receiver is not None and self._receiver.error is not None and self._failure is None:
+            self._failure = self._receiver.error
+        if self._failure is not None:
+            # This decode-only backend cannot recompute a failed prompt.
+            # Invalid-block reporting without completion leaves upstream
+            # WAITING_FOR_REMOTE_KVS blocked; HMA recompute is unsupported too.
+            raise RuntimeError(f"KVIO P/D receive failed: {self._failure}; rebuild engine") from self._failure
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        with self._lock:
+            self._expire()
+            self._raise_receive_failure()
+            return set()  # Fatal transport failures never enter HMA recompute.
+
+    def get_num_cpu_blocks(self, req_ids: list[str]) -> dict[str, int] | None:
+        with self._lock:
+            result = {
+                state.internal_id: len(state.main_ids)
+                for state in self._requests.values()
+                if state.internal_id in req_ids
+            }
+            return result or None
+
+    def save_kv_layer(self, *args, **kwargs) -> None:
+        return
+
+    def wait_for_save(self) -> None:
+        return
+
+    def audit_state(self) -> dict[str, Any]:
+        with self._lock:
+            hashes = {
+                key: value for receipt in self._receipts.values() for key, value in receipt["component_hashes"].items()
+            }
+            hashes.update(
+                {
+                    f"{external}/{state.generation}/{layer}/{component}": digest.hexdigest()
+                    for external, state in self._requests.items()
+                    for (layer, component), digest in state.hashes.items()
+                }
+            )
+            return {
+                **self._audit,
+                "session": self.session,
+                "component_hashes": hashes,
+                "receipts": dict(self._receipts),
+                "requests": {
+                    key: {
+                        "generation": value.generation,
+                        "components": len(value.complete),
+                        "required": len(self._components),
+                        "failed": value.failed,
+                    }
+                    for key, value in self._requests.items()
+                },
+            }
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel({state.internal_id for state in self._requests.values()})
+        if self._receiver is not None:
+            self._receiver.stop()
+
+
+class KVIOPDProducerWorker:
+    """Synchronously stage and acknowledge live eager P cache components."""
+
+    def __init__(self, vllm_config: Any, kv_cache_config: Any, engine_id: str):
+        _, self._timeout, self._chunk_bytes = _options(vllm_config)
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("KVIO online P/D producer currently requires eager execution")
+        self.vllm_config = vllm_config
+        self.kv_cache_config = kv_cache_config
+        self.engine_id = engine_id
+        self.session = uuid.uuid4().hex
+        self._sender = Sender(timeout_ms=max(1, int(self._timeout * 1000)), max_payload_bytes=self._chunk_bytes)
+        self._components: dict[tuple[str, str], _Component] = {}
+        self._lock = threading.RLock()
+        self._sessions: dict[tuple[str, str, str], str] = {}
+        self._progress: dict[tuple[str, str, str, str], tuple[int, int, bool]] = {}
+        self._hashes: dict[tuple[str, str, str, str], Any] = {}
+        self._completed_requests: set[tuple[str, str]] = set()
+        self._request_generations: dict[str, str] = {}
+        self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._saved_layers: set[str] = set()
+        self._failure: Exception | None = None
+        self._closed = False
+        self._audit = {"prepared": 0, "complete": 0, "bytes": 0, "failed": 0}
+
+    def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
+        with self._lock:
+            main = {
+                name: caches if isinstance(caches, (tuple, list)) else (caches,)
+                for name, caches in kv_caches.items()
+                if "indexer" not in name.lower()
+            }
+            self._components = _components(main, kv_caches, self.kv_cache_config)
+            self.layout_fingerprint = _fingerprint(self._components)
+            if any(component.token_bytes > self._chunk_bytes for component in self._components.values()):
+                raise ValueError("KVIO P/D chunk budget cannot hold one token row")
+            self.stage_layer_names = list(main)
+
+    def _raise_failure(self) -> None:
+        if self._closed:
+            raise RuntimeError("KVIO P/D producer is closed")
+        if self._failure is not None:
+            raise RuntimeError("KVIO P/D producer send failed; source cache reuse is unsafe") from self._failure
+
+    def start_load_kv(self, metadata: Any) -> None:
+        with self._lock:
+            self._raise_failure()
+            self._saved_layers.clear()
+            for internal_id, request in getattr(metadata, "requests", {}).items():
+                if not getattr(request, "kvio_generation", ""):
+                    raise ValueError("KVIO P/D producer metadata requires a request generation")
+                for name in ("remote_tp_size", "remote_pcp_size", "remote_dcp_size"):
+                    if getattr(request, name, 1) not in (None, 1):
+                        raise ValueError("KVIO online P/D requires TP/CP1 on both peers")
+                previous = self._request_generations.get(internal_id)
+                if previous is not None and previous != request.kvio_generation:
+                    raise ValueError("KVIO P/D producer request generation changed before cleanup")
+                if previous is None:
+                    if len(self._request_generations) >= _MAX_REQUESTS:
+                        raise RuntimeError("KVIO P/D producer pending request capacity exceeded")
+                    self._request_generations[internal_id] = request.kvio_generation
+                    self._audit["prepared"] += 1
+
+    def _header(self, operation, request_id, generation, session, layer="", component="", seq=0):
+        return {
+            "version": VERSION,
+            "op": operation,
+            "session": session,
+            "request_id": request_id,
+            "generation": generation,
+            "layer": layer,
+            "component": component,
+            "seq": seq,
+        }
+
+    def _open(self, endpoint: str, request_id: str, generation: str) -> str:
+        key = (endpoint, request_id, generation)
+        if key not in self._sessions:
+            deadline = time.monotonic() + self._timeout
+            while True:
+                try:
+                    header = self._header("open", request_id, generation, self.session)
+                    header["layout_fingerprint"] = self.layout_fingerprint
+                    response = self._sender.send(endpoint, header)
+                    session = response.get("receiver_session")
+                    if not isinstance(session, str) or not session:
+                        raise RuntimeError("KVIO P/D receiver did not provide a session")
+                    self._sessions[key] = session
+                    break
+                except TransportError as error:
+                    # Only the idempotent OPEN is retried: the scheduler can
+                    # advertise D before its worker sees the allocation meta.
+                    if "not registered" not in str(error) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(_OPEN_RETRY_SECONDS)
+        return self._sessions[key]
+
+    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, connector_metadata, **kwargs) -> None:
+        del kv_layer, kwargs
+        with self._lock:
+            self._raise_failure()
+            if not getattr(connector_metadata, "requests", None) or "indexer" in layer_name.lower():
+                return
+            layer = _layer_number(layer_name)
+            if layer in self._saved_layers:
+                return
+            selected = [(key, component) for key, component in self._components.items() if key[0] == layer]
+            if not selected:
+                raise ValueError("KVIO P/D save refers to an unregistered layer")
+            event = getattr(attn_metadata, "reshape_cache_event", None)
+            if isinstance(attn_metadata, dict):
+                event = getattr(attn_metadata.get(layer_name), "reshape_cache_event", event)
+            if event is not None:
+                event.synchronize()
+            try:
+                for internal_id, request in connector_metadata.requests.items():
+                    self._send_layer(get_external_request_id(internal_id), request, selected)
+                self._saved_layers.add(layer)
+            except Exception as error:
+                self._failure = error
+                self._audit["failed"] += 1
+                raise
+
+    def _send_layer(self, request_id, request, components):
+        generation = request.kvio_generation
+        if not generation:
+            raise ValueError("KVIO P/D producer metadata requires a request generation")
+        host, port = request.remote_host, request.remote_port
+        if (
+            not isinstance(host, str)
+            or not host
+            or isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("KVIO P/D producer requires a valid destination endpoint")
+        endpoint = f"tcp://{host}:{port}"
+        session = self._open(endpoint, request_id, generation)
+        prompt = int(request.prompt_len)
+        end = min(int(request.local_computed_tokens), prompt)
+        if prompt <= 0 or end < 0:
+            raise ValueError("KVIO P/D producer token bounds are invalid")
+        for key, component in components:
+            progress_key = (request_id, generation, *key)
+            start, sequence, complete = self._progress.get(progress_key, (0, 0, False))
+            if complete:
+                continue
+            if end < start:
+                raise ValueError("KVIO P/D producer token range regressed")
+            ids = request.local_block_ids[component.group]
+            if len(ids) * component.block_size < end or any(
+                isinstance(block, bool)
+                or not isinstance(block, int)
+                or not 0 <= block < self.kv_cache_config.num_blocks
+                for block in ids
+            ):
+                raise ValueError("KVIO P/D producer source block IDs are invalid")
+            while start < end:
+                count = min(
+                    end - start,
+                    component.block_size - start % component.block_size,
+                    self._chunk_bytes // component.token_bytes,
+                )
+                offset = start % component.block_size * component.token_bytes
+                source = component.byte_blocks[
+                    ids[start // component.block_size], offset : offset + count * component.token_bytes
+                ]
+                payload = source.cpu().numpy().tobytes()
+                final = bool(request.chunk_finish) and start + count == prompt
+                header = self._header("data", request_id, generation, session, *key, sequence)
+                header.update(
+                    producer_session=self.session,
+                    start_token=start,
+                    end_token=start + count,
+                    dtype=str(component.tensor.dtype),
+                    token_bytes=component.token_bytes,
+                    final=final,
+                )
+                self._sender.send(endpoint, header, payload)
+                self._hashes.setdefault(progress_key, hashlib.sha256()).update(payload)
+                self._audit["bytes"] += len(payload)
+                start += count
+                sequence += 1
+                complete = final
+            if request.chunk_finish and end == prompt and not complete:
+                header = self._header("finish", request_id, generation, session, *key, sequence)
+                header.update(producer_session=self.session, start_token=end, end_token=end, final=True)
+                self._sender.send(endpoint, header)
+                sequence += 1
+                complete = True
+            self._progress[progress_key] = (start, sequence, complete)
+        request_key = (request_id, generation)
+        if request_key not in self._completed_requests and all(
+            self._progress.get((request_id, generation, *key), (0, 0, False))[2] for key in self._components
+        ):
+            self._completed_requests.add(request_key)
+            self._audit["complete"] += 1
+
+    def on_kv_cache_written(self, *args, **kwargs) -> None:
+        # Wait for the regular layer-end hook so main and indexer/scale writes
+        # are ready together; dispatching both hooks would duplicate frames.
+        return
+
+    def wait_for_layer_send(self, layer_idx: int) -> None:
+        del layer_idx
+        with self._lock:
+            self._raise_failure()
+
+    def wait_for_layer_reuse(self, layer_idx: int) -> None:
+        self.wait_for_layer_send(layer_idx)
+
+    def wait_for_save(self) -> None:
+        with self._lock:
+            self._raise_failure()
+
+    def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
+        with self._lock:
+            self._raise_failure()
+            for internal_id in finished_req_ids or set():
+                generation = self._request_generations.pop(internal_id, None)
+                if generation is None:
+                    continue
+                request = (get_external_request_id(internal_id), generation)
+                hashes = {"/".join(key): value.hexdigest() for key, value in self._hashes.items() if key[:2] == request}
+                _retain_receipt(
+                    self._receipts,
+                    "/".join(request),
+                    {
+                        "status": "complete" if request in self._completed_requests else "cancelled",
+                        "component_hashes": hashes,
+                    },
+                )
+                self._progress = {key: value for key, value in self._progress.items() if key[:2] != request}
+                self._hashes = {key: value for key, value in self._hashes.items() if key[:2] != request}
+                self._sessions = {key: value for key, value in self._sessions.items() if key[1:] != request}
+                self._completed_requests.discard(request)
+            return set(), set()  # Synchronous sends do not retain P blocks.
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        return set()
+
+    def get_num_cpu_blocks(self, req_ids: list[str]) -> None:
+        return None
+
+    def audit_state(self) -> dict[str, Any]:
+        with self._lock:
+            hashes = {
+                key: value for receipt in self._receipts.values() for key, value in receipt["component_hashes"].items()
+            }
+            hashes.update({"/".join(key): digest.hexdigest() for key, digest in self._hashes.items()})
+            return {
+                **self._audit,
+                "session": self.session,
+                "components": len(self._components),
+                "sent_components": sum(complete for _, _, complete in self._progress.values()),
+                "component_hashes": hashes,
+                "receipts": dict(self._receipts),
+            }
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True

@@ -24,7 +24,9 @@ Use TP1 with native FULL Graph or `--enforce-eager`. The implementation supports
 a decode consumer restored from an offline snapshot. Prefetch, TP greater
 than one and local prefill are rejected by configuration or runtime checks.
 The benchmark also disables asynchronous scheduling. The snapshot connector is
-a benchmark fixture; it does not implement online P/D.
+a benchmark fixture; it does not implement online P/D. The separate production
+connector path and its acceptance procedure are described in
+[Online KVIO P/D validation](KVIO_ONLINE_PD.md).
 
 ## Execution and storage
 
@@ -134,4 +136,5 @@ MemFabric Gather/resident-SFA baseline. The runtime and main operator bindings
 matched; the baseline used different prefetch settings and memory utilization.
 All workers recorded native replay, nonzero GET/writeback and no MemFabric
 imports. Mean FULL mock TPOT was 140.36 ms/token; this measures functional device
-copies, not transport performance. Online P/D remains outside this mock fixture.
+copies, not transport performance. Online P/D uses the separate connector path
+documented above.

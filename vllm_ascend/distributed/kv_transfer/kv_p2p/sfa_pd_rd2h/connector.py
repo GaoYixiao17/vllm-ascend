@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """PD-disaggregated SFA Remote D2H KV-transfer connector.
 
-This connector is dedicated to decode offload. On the Decode node
-(``kv_consumer``), remote Prefill exposes its KV and Decode pulls the bulk MLA
-KV directly into a CPU pinned offload pool; the indexer KV lands in HBM. The
-CPU pool and sparse resident-cache load path are owned by
-:class:`SparseKVOffloadManager`.
+This connector is dedicated to decode offload. MemFabric pulls Prefill KV into
+Decode's CPU pinned offload pool. KVIO mock sends live Prefill bytes into
+Decode's remote mock segment. Both paths place indexer KV in HBM and use
+:class:`SparseKVOffloadManager` for sparse resident-cache loads.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -28,10 +27,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
     SFAPDRD2HProducerScheduler,
     SFAPDRD2HScheduler,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (
-    SFAPDRD2HConsumerWorker,
-    SFAPDRD2HProducerWorker,
-)
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -44,11 +39,11 @@ _LAYER_IDX_RE = re.compile(r"layers\.(\d+)")
 class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     """Decode-offload Remote D2H connector branching on role and KV role.
 
-    * SCHEDULER + producer : P-side metadata for memfabric pull notifications.
+    * SCHEDULER + producer : P-side layerwise transfer metadata.
     * SCHEDULER + consumer : D-side vLLM block-id / advertisement tracking.
-    * WORKER + producer    : P-side layer-wise READ_READY notifications.
-    * WORKER + consumer    : D-side manager CPU-pool + memfabric pull read +
-      indexer/main split registration.
+    * WORKER + producer    : MemFabric READ_READY or synchronous KVIO sends.
+    * WORKER + consumer    : Selected backend's main/indexer registration and
+      completion handling.
     """
 
     supports_layerwise_buffer_reuse = True
@@ -75,7 +70,17 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         # AscendConfig may not be initialized yet at connector construction
         # time; init_ascend_config is idempotent (no-op if already done).
         init_ascend_config(vllm_config)
-        decode_offload_enabled = get_ascend_config().sparse_kv_offload_config.enabled
+        offload_config = get_ascend_config().sparse_kv_offload_config
+        decode_offload_enabled = offload_config.enabled
+        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+        backend = extra.get("transfer_backend", "memfabric")
+        self.transfer_backend = backend
+        if backend not in ("memfabric", "kvio"):
+            raise ValueError(f"Unsupported SFA P/D transfer backend: {backend!r}")
+        if self.is_consumer and getattr(offload_config, "transfer_backend", "memfabric") != backend:
+            raise ValueError("SFA consumer connector and sparse KV transfer backends must match")
+        if backend == "kvio":
+            self._validate_kvio_config(vllm_config, offload_config)
         if self.is_producer:
             assert not decode_offload_enabled, (
                 "SfaRemoteD2HConnector producer (P) must run with sparse_kv_offload_config.enabled=false."
@@ -103,14 +108,57 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = None
         else:
             self.connector_scheduler = None
-            if self.is_producer:
-                self.connector_worker = SFAPDRD2HProducerWorker(vllm_config, kv_cache_config, str(self.engine_id))
+            # Load only the selected worker: KVIO must not initialize or import
+            # the MemFabric data plane, including in scheduler processes.
+            if backend == "kvio":
+                from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker import (
+                    KVIOPDConsumerWorker,
+                    KVIOPDProducerWorker,
+                )
+
+                producer_class = KVIOPDProducerWorker
+                consumer_class = KVIOPDConsumerWorker
             else:
-                self.connector_worker = SFAPDRD2HConsumerWorker(
+                from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (
+                    SFAPDRD2HConsumerWorker,
+                    SFAPDRD2HProducerWorker,
+                )
+
+                producer_class = SFAPDRD2HProducerWorker
+                consumer_class = SFAPDRD2HConsumerWorker
+            if self.is_producer:
+                self.connector_worker = producer_class(vllm_config, kv_cache_config, str(self.engine_id))
+            else:
+                self.connector_worker = consumer_class(
                     vllm_config,
                     self.use_layerwise,
                     kv_cache_config,
                 )
+
+    def _validate_kvio_config(self, vllm_config: VllmConfig, offload_config: Any) -> None:
+        if self.is_producer == self.is_consumer:
+            raise ValueError("KVIO online P/D requires a dedicated producer or consumer role")
+        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+        if extra.get("kvio_mock") is not True:
+            raise ValueError("KVIO online P/D currently requires kvio_mock=true in connector extra config")
+        parallel = vllm_config.parallel_config
+        dimensions = (
+            "tensor_parallel_size",
+            "pipeline_parallel_size",
+            "prefill_context_parallel_size",
+            "decode_context_parallel_size",
+        )
+        if any(getattr(parallel, dimension, 1) != 1 for dimension in dimensions):
+            raise ValueError("KVIO online P/D currently requires TP=PP=PCP=DCP=1")
+        if not self.use_layerwise:
+            raise ValueError("KVIO online P/D requires use_layerwise=true")
+        if self.is_producer and not vllm_config.model_config.enforce_eager:
+            raise ValueError("KVIO online P/D producer currently requires enforce_eager=true")
+        scheduler = getattr(vllm_config, "scheduler_config", None)
+        if getattr(scheduler, "async_scheduling", False):
+            raise ValueError("KVIO online P/D currently requires async_scheduling=false")
+        if self.is_consumer and (offload_config.transfer_backend != "kvio" or not offload_config.kvio_mock):
+            raise ValueError("KVIO consumer connector and sparse KV backend must both select KVIO mock")
 
     # ------------------------------------------------------------------
     # Scheduler side
@@ -158,7 +206,7 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
-        if self.is_consumer:
+        if self.is_consumer or getattr(self, "transfer_backend", "memfabric") == "kvio":
             return self.connector_worker.get_finished(finished_req_ids)
         return self.connector_worker.get_finished()
 
