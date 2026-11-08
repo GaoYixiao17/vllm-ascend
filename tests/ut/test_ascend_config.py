@@ -775,6 +775,58 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
+    def test_kvio_is_explicit_and_preserves_memfabric_default(self):
+        default = SparseKVOffloadConfig()
+        self.assertEqual(default.transfer_backend, "memfabric")
+        self.assertFalse(default.kvio_mock)
+        self.assertFalse(default.use_gather_sfa)
+        kvio = SparseKVOffloadConfig(transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup")
+        self.assertTrue(kvio.use_gather_sfa)
+        for options in (
+            {"transfer_backend": "other"},
+            {"kvio_mock": True},
+            {"transfer_backend": "kvio", "lookup_backend": "turbo_lookup"},
+            {"transfer_backend": "kvio", "kvio_mock": True},
+            {"transfer_backend": "kvio", "kvio_mock": True, "lookup_backend": "fused_lookup_update"},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                SparseKVOffloadConfig(**options)
+        for option in ("prefetch_indexshare_kv", "enable_prefetch_with_hidden_states", "keep_device_kv_cache"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                SparseKVOffloadConfig(
+                    transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup", **{option: True}
+                )
+
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    def test_kvio_requires_tp1_eager_decode(self, _device):
+        vc = SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="int8"),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536, enforce_eager=True
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                pipeline_parallel_size=1,
+            ),
+            kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+            speculative_config=None,
+            use_v2_model_runner=False,
+        )
+        config = SparseKVOffloadConfig(
+            enabled=True, transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup"
+        )
+        config._validate_preconditions(vc)
+        self.assertEqual(config.topk, 2048)
+        vc.parallel_config.tensor_parallel_size = 2
+        with self.assertRaisesRegex(ValueError, "tensor_parallel_size=1"):
+            config._validate_preconditions(vc)
+        vc.parallel_config.tensor_parallel_size = 1
+        vc.model_config.enforce_eager = False
+        with self.assertRaisesRegex(ValueError, "enforce_eager=true"):
+            config._validate_preconditions(vc)
+
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
     def test_fused_lookup_accepts_one_million_context_and_rejects_larger(self, _device):
         vc = SimpleNamespace(

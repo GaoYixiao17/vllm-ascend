@@ -1477,6 +1477,9 @@ class SparseKVOffloadConfig:
     _NPU_FUSED_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 1024 * 1024
 
     enabled: bool = False
+    # MemFabric remains the default; KVIO currently provides an explicit mock.
+    transfer_backend: Literal["memfabric", "kvio"] = "memfabric"
+    kvio_mock: bool = False
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
     # Select the attention consumer; ignored when both prefetches force Gather + SFA.
@@ -1495,11 +1498,24 @@ class SparseKVOffloadConfig:
 
     @property
     def use_gather_sfa(self) -> bool:
-        """Both prefetches force independent Gather and resident-only SFA."""
-        return self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states
+        """KVIO and dual prefetch consume KV through Gather + resident SFA."""
+        return self.transfer_backend == "kvio" or (
+            self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states
+        )
 
     @model_validator(mode="after")
     def _validate_values(self):
+        if self.transfer_backend == "kvio":
+            if not self.kvio_mock:
+                raise ValueError("KVIO currently requires kvio_mock=true; native transport is not enabled")
+            if self.lookup_backend != "turbo_lookup":
+                raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
+            if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
+                raise ValueError("KVIO mock currently requires both prefetches disabled")
+            if self.keep_device_kv_cache:
+                raise ValueError("KVIO mock currently supports decode only, with keep_device_kv_cache=false")
+        elif self.kvio_mock:
+            raise ValueError("kvio_mock requires transfer_backend='kvio'")
         if self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
@@ -1527,6 +1543,12 @@ class SparseKVOffloadConfig:
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
+
+        if self.transfer_backend == "kvio":
+            if vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError("KVIO mock currently requires tensor_parallel_size=1")
+            if not vllm_config.model_config.enforce_eager:
+                raise ValueError("KVIO mock currently requires enforce_eager=true")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:

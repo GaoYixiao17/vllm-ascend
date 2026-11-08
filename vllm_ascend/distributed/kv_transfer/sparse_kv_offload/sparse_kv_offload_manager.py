@@ -216,6 +216,20 @@ def allocate_kv_offload_topk_profile_buffers(
                 torch.empty(workspace_bytes, dtype=torch.int8, device="npu"),
             )
         )
+        if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "kvio":
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import estimate_workspace_bytes
+
+            # Reserve fixed descriptors/ready/MR metadata during profiling.
+            # The remote segment itself is variable-sized and charged once
+            # per block by plan_sparse_kv_offload_memory, not allocated here.
+            buffers.append(
+                (
+                    torch.empty(
+                        estimate_workspace_bytes(rows, num_offload_layers, pools), dtype=torch.int8, device="npu"
+                    ),
+                    torch.empty(0, device="npu"),
+                )
+            )
         if sparse_kv_offload_config.prefetch_indexshare_kv:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import indexshare_plan_width
 
@@ -273,6 +287,8 @@ def _memfabric_offload():
 def empty_aligned_int8_cpu_tensors(
     sizes: list[int],
     alignment: int = _CPU_CACHE_ALIGNMENT,
+    *,
+    allocator: typing.Callable | None = None,
 ) -> list[torch.Tensor]:
     """
     Allocate multiple int8 tensors with specified sizes,
@@ -287,7 +303,8 @@ def empty_aligned_int8_cpu_tensors(
     """
     chunk_nums = [cdiv(size, alignment) for size in sizes]
     total_chunk_num = 1 + sum(chunk_nums)
-    raw_tensor = _memfabric_offload().empty([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
+    allocate = _memfabric_offload().empty if allocator is None else allocator
+    raw_tensor = allocate([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
     base_addr = raw_tensor.data_ptr()
     if base_addr % alignment:
         base_addr = (base_addr // alignment + 1) * alignment
@@ -351,7 +368,13 @@ def plan_sparse_kv_offload_memory(
     usable_dram_bytes = max(dram_limit_bytes - host_alignment_reserve_bytes, 0)
     dram_limit_blocks = usable_dram_bytes // host_page_size_bytes
 
-    npu_page_size_bytes = total_page_size_bytes if keep_device_kv_cache else device_page_size_bytes
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    sparse_config = additional.get("sparse_kv_offload_config", {}) if isinstance(additional, dict) else {}
+    mock_remote_on_device = sparse_config.get("transfer_backend", "memfabric") == "kvio"
+    # The mock remote segment consumes HBM in addition to resident caches.
+    npu_page_size_bytes = (
+        total_page_size_bytes if keep_device_kv_cache or mock_remote_on_device else device_page_size_bytes
+    )
     npu_limit_blocks = max(available_device_memory_bytes, 0) // npu_page_size_bytes
 
     max_blocks_per_request = max(
@@ -424,9 +447,14 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
     npu_kv_cache_allocate_func: typing.Callable,
 ):
     if tp_rank == 0:
+        sparse_config = get_ascend_config().sparse_kv_offload_config
+        allocator = (
+            {"allocator": torch.empty} if getattr(sparse_config, "transfer_backend", "memfabric") == "kvio" else {}
+        )
         [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
             [k_tensor_size, v_tensor_size],
             alignment,
+            **allocator,
         )
     else:
         k_tensor_cpu = None
@@ -601,6 +629,8 @@ class SparseKVOffloadManager:
         self.topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
+        self.kvio_backend = None
+        self.transfer_backend = getattr(sparse_kv_offload_config, "transfer_backend", "memfabric")
         self.indexshare_prefetch = None
         self.hidden_state_prefetch = None
         self.npu_width, self.npu_slot_count, self.npu_cache_stride = _npu_cache_geometry(
@@ -644,7 +674,7 @@ class SparseKVOffloadManager:
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
             if sparse_kv_offload_config.use_gather_sfa:
                 logger.info_once(
-                    "Both sparse KV prefetches are enabled: using independent Gather and resident SFA; "
+                    "Sparse KV transport/prefetch uses independent Gather and resident SFA; "
                     "attention_backend=%s is ignored.",
                     sparse_kv_offload_config.attention_backend,
                 )
@@ -652,6 +682,7 @@ class SparseKVOffloadManager:
                     self.lookup_backend,
                     use_gather_sfa=True,
                     cache_dtype=vllm_config.cache_config.cache_dtype,
+                    kvio_mock=self.transfer_backend == "kvio",
                 )
             else:
                 DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
@@ -676,6 +707,11 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config.dram_size_per_dp_GB,
             kv_cache_config.num_blocks,
         )
+        if getattr(self, "transfer_backend", "memfabric") == "kvio":
+            if self.tp_size != 1:
+                raise ValueError("KVIO mock requires TP1")
+            self.offload = None
+            return
         self.offload = _memfabric_offload()
         config = self.offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
@@ -861,6 +897,27 @@ class SparseKVOffloadManager:
             )
         return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
 
+    def gather_kv(self, layer_name: str, plan: _NpuFusedPlan, membership: torch.Tensor) -> torch.Tensor:
+        """Complete misses before resident SFA without changing the shared plan."""
+        if self.kvio_backend is None:
+            if self.indexshare_prefetch is None:
+                raise RuntimeError("Gather requires KVIO or dual prefetch state")
+            return self.indexshare_prefetch.gather_leader(layer_name, plan, membership)
+        producer = torch_npu.npu.current_stream()
+        self.kvio_stream.wait_event(producer.record_event())
+        layer = self._get_offload_layer_id(layer_name)
+        with torch_npu.npu.stream(self.kvio_stream):
+            ready = self.kvio_backend.gather(
+                layer_name,
+                plan,
+                membership,
+                self.topk_buffers_k[layer],
+                self.topk_buffers_v[layer],
+                self.block_size,
+            )
+        producer.wait_stream(self.kvio_stream)
+        return ready
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -951,6 +1008,35 @@ class SparseKVOffloadManager:
         self.gvas_k_bases: list[int] = []
         self.gvas_v_bases: list[int] = []
         self.cpu_block_lens: list[tuple[int, int]] = []
+        if getattr(self, "transfer_backend", "memfabric") == "kvio":
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+
+            self.kvio_backend = KVIOBackend(
+                self.offload_layer_names,
+                self.topk_buffers_k,
+                self.topk_buffers_v,
+                self.k_caches_cpu,
+                self.v_caches_cpu,
+                self.max_num_topk_rows,
+            )
+            self.kvio_stream = torch_npu.npu.Stream()
+            for layer_name in self.offload_layer_names:
+                remote_k, remote_v = self.kvio_backend.remote_caches(layer_name)
+                # Legacy tail bookkeeping consumes addresses, but KVIO mock
+                # supplies device views of its segment, never mapped Host.
+                self.gvas_k_bases.append(remote_k.data_ptr())
+                self.gvas_v_bases.append(remote_v.data_ptr())
+                self.cpu_block_lens.append(
+                    tuple(t.numel() * t.element_size() // self.kv_cache_config.num_blocks for t in (remote_k, remote_v))
+                )
+            logger.info(
+                "KVIO mock remote segment uses %.3f GiB of additional NPU memory; CPU pools are snapshot staging.",
+                self.kvio_backend.remote_pool_bytes / (1 << 30),
+            )
+            self._initialize_npu_lookup_states(device)
+            self._initialize_tail_pages(device)
+            self._validate_npu_maintain_capability(device)
+            return
         gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
         gvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
         cpu_block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
@@ -1266,7 +1352,11 @@ class SparseKVOffloadManager:
         from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
 
         layer = self._get_offload_layer_id(layer_name)
-        host_k, host_v = self.get_fused_overlap_cpu_kv_inputs(layer_name)
+        host_k, host_v = (
+            self.get_fused_overlap_cpu_kv_inputs(layer_name)
+            if getattr(self, "kvio_backend", None) is None
+            else self.kvio_backend.remote_caches(layer_name)
+        )
         for plane, (cache, host) in enumerate(
             ((self.topk_buffers_k[layer], host_k), (self.topk_buffers_v[layer], host_v))
         ):
@@ -1292,6 +1382,10 @@ class SparseKVOffloadManager:
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
         from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
 
+        kvio_backend = getattr(self, "kvio_backend", None)
+        dirty_before = self.tail_dirty.clone() if kvio_backend is not None else None
+        # KVIO's first mock reuses the accepted-page copy as an equivalent
+        # device-to-segment PUT. It does not claim to exercise PUT descriptors.
         commit_completed_tail_blocks(
             self.tail_addresses,
             self.tail_tags,
@@ -1307,6 +1401,8 @@ class SparseKVOffloadManager:
             self.block_size,
             self.tp_rank == 0,
         )
+        if kvio_backend is not None:
+            kvio_backend.record_mock_writeback(dirty_before, self.tail_dirty, self.block_size)
         if self.tp_size > 1:
             # HCCL orders TP0's mapped Host stores before any peer's Graph
             # reads. This is one visibility join per step, independent of layers.
@@ -1458,6 +1554,8 @@ class SparseKVOffloadManager:
         has_prefill: bool = False,
         capturing: bool = False,
     ) -> None:
+        if getattr(self, "kvio_backend", None) is not None:
+            raise RuntimeError("KVIO mock uses accepted tail-page writeback; local prefill offload is unsupported")
         if has_prefill and self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if k_cache_npu is None or v_cache_npu is None:
                 raise ValueError("NPU mixed/prefill offload requires device KV caches")

@@ -15,11 +15,13 @@ from benchmark_paths import INPUT as ROOT
 from benchmark_paths import RUN as LOG_ROOT
 from benchmark_paths import SNAPSHOT
 
-TARGETS = {
-    "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager",
-    "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker",
-    "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler",
-}
+TARGETS = frozenset(
+    {
+        "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler",
+    }
+)
 
 
 def patch(module):
@@ -64,11 +66,15 @@ def patch(module):
 
         cls.get_num_new_matched_tokens = match
         return
+    patch_worker(module.SFAPDRD2HConsumerWorker)
+
+
+def patch_worker(cls):
+    """Share snapshot validation with the benchmark-only KVIO connector."""
     import torch
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import infer_sfa_component_group_ids
 
-    cls = module.SFAPDRD2HConsumerWorker
     register = cls.register_kv_caches
     start = cls.start_load_kv
 
@@ -176,6 +182,9 @@ def patch(module):
                     if not self._staged_restored:
                         actual = target.index_select(0, index).cpu()
                         assert torch.equal(actual, source), (layer["layer"], key, "restore readback mismatch")
+            restore_remote = getattr(self, "restore_remote_snapshot", None)
+            if restore_remote is not None:
+                restore_remote(req)
             torch.npu.synchronize()
             self._staged_ready.add(req.req_id)
             self._staged_restored.add(req.req_id)
@@ -216,29 +225,37 @@ def patch(module):
 
 
 class Loader(importlib.abc.Loader):
-    def __init__(self, base):
+    def __init__(self, base, patch_module):
         self.base = base
+        self.patch_module = patch_module
 
     def create_module(self, spec):
         return self.base.create_module(spec)
 
     def exec_module(self, module):
         self.base.exec_module(module)
-        patch(module)
+        self.patch_module(module)
 
 
 class Finder(importlib.abc.MetaPathFinder):
+    def __init__(self, targets, patch_module):
+        self.targets = frozenset(targets)
+        self.patch_module = patch_module
+
     def find_spec(self, fullname, path=None, target=None):
-        if fullname not in TARGETS:
+        if fullname not in self.targets:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec and spec.loader:
-            spec.loader = Loader(spec.loader)
+            spec.loader = Loader(spec.loader, self.patch_module)
         return spec
 
 
-def install():
-    sys.meta_path.insert(0, Finder())
-    for target in TARGETS:
+def install(*, targets=TARGETS, patch_module=None):
+    """Install an isolated benchmark hook without changing module globals."""
+    patch_module = patch if patch_module is None else patch_module
+    finder = Finder(targets, patch_module)
+    sys.meta_path.insert(0, finder)
+    for target in finder.targets:
         if target in sys.modules:
-            patch(sys.modules[target])
+            patch_module(sys.modules[target])

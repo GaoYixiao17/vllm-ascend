@@ -111,6 +111,151 @@ def test_prefetch_arguments(controller, options, indexshare, prediction):
         assert offload["prefetch_top_k"] == 2048
 
 
+def test_kvio_arguments_select_mock_fixture_without_memfabric(controller, options):
+    options.transfer_backend = "kvio"
+    options.kvio_mock = True
+    options.enforce_eager = True
+    args, _ = controller.build_arguments(options)
+    offload = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
+    assert offload["transfer_backend"] == "kvio" and offload["kvio_mock"]
+    connector = json.loads(args[args.index("--kv-transfer-config") + 1])
+    assert connector["kv_connector"] == "KVIOMockSnapshotConnector"
+    assert connector["kv_connector_extra_config"]["transfer_backend"] == "kvio"
+    assert "memfabric" not in json.dumps(connector).lower()
+    assert "--enforce-eager" in args and "--no-async-scheduling" in args
+    assert json.loads(args[args.index("--compilation-config") + 1])["cudagraph_mode"] == "NONE"
+
+
+@pytest.mark.parametrize("field", ["kvio_mock", "enforce_eager"])
+def test_kvio_arguments_require_explicit_supported_mode(controller, options, field):
+    options.transfer_backend = "kvio"
+    options.kvio_mock = True
+    options.enforce_eager = True
+    setattr(options, field, False)
+    with pytest.raises(ValueError, match="--kvio-mock --enforce-eager"):
+        controller.build_arguments(options)
+
+
+def test_kvio_arguments_reject_prefetch(controller, options):
+    options.transfer_backend = "kvio"
+    options.kvio_mock = True
+    options.enforce_eager = True
+    options.prefetch_indexshare_kv = True
+    with pytest.raises(ValueError, match="prefetch"):
+        controller.build_arguments(options)
+
+
+def test_memfabric_arguments_reject_kvio_mock_flag(controller, options):
+    options.kvio_mock = True
+    with pytest.raises(ValueError, match="transfer-backend"):
+        controller.build_arguments(options)
+
+
+def test_kvio_prepare_uses_independent_bootstrap(controller, options, monkeypatch):
+    options.transfer_backend = "kvio"
+    options.kvio_mock = True
+    options.enforce_eager = True
+    monkeypatch.setattr(
+        controller.subprocess, "check_output", lambda *args, **kwargs: "test-head\n" if kwargs.get("text") else b""
+    )
+    run, config = controller.prepare(options)
+    assert config["transfer_backend"] == "kvio" and config["kvio_mock"] and config["enforce_eager"]
+    assert (run / "bootstrap/sitecustomize.py").read_bytes() == (SCRIPTS / "kvio_worker_bootstrap.py").read_bytes()
+
+
+@pytest.fixture
+def kvio_snapshot_module(monkeypatch, tmp_path):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if "memfabric" in name or name.endswith("sfa_pd_rd2h.worker"):
+            raise AssertionError(f"KVIO fixture imported {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setitem(sys.modules, "benchmark_paths", SimpleNamespace(RUN=tmp_path))
+    monkeypatch.setitem(sys.modules, "staged_kv_restore", SimpleNamespace(patch_worker=Mock()))
+    return load_script("kvio_snapshot_connector")
+
+
+def test_kvio_connector_imports_without_memfabric(kvio_snapshot_module):
+    assert not kvio_snapshot_module.KVIOMockSnapshotConnector.__abstractmethods__
+
+
+def test_kvio_snapshot_fixture_uploads_allocated_blocks(kvio_snapshot_module, tmp_path):
+    import torch
+
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+
+    name = "model.layers.0.self_attn"
+    local = torch.zeros((16, 8), dtype=torch.int8)
+    empty = torch.empty((0, 0), dtype=torch.int8)
+    host = torch.zeros((4, 4, 8), dtype=torch.int8)
+    backend = KVIOBackend([name], [local], [empty], [host], [empty], max_rows=1)
+    payload = torch.arange(64, dtype=torch.int8).reshape(2, 4, 8)
+    worker = kvio_snapshot_module.KVIOMockSnapshotWorker.__new__(kvio_snapshot_module.KVIOMockSnapshotWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    worker.offload_manager = SimpleNamespace(kvio_backend=backend)
+    worker._staged_manifest = {
+        "prompt_tokens": 8,
+        "layers": [{"layer": name, "components": {"k": {"external_block_size": 4, "scale": 1}}}],
+    }
+    worker._staged_payload = [{"k": payload}]
+    worker._staged_restored = set()
+    worker.restore_remote_snapshot(SimpleNamespace(main_block_ids=[3, 1]))
+    remote, _ = backend.remote_caches(name)
+    torch.testing.assert_close(remote[3], payload[0], rtol=0, atol=0)
+    torch.testing.assert_close(remote[1], payload[1], rtol=0, atol=0)
+    assert not remote[0].any()
+    audit = json.loads((tmp_path / "kvio-mock-dp0.json").read_text())
+    assert audit["mock"] and not audit["online_pd"]
+    assert audit["memfabric_modules"] == sorted(
+        name for name in sys.modules if name == "memfabric_hybrid" or name.startswith("memfabric_hybrid.")
+    )
+
+
+def test_kvio_snapshot_audit_records_loaded_memfabric_modules(kvio_snapshot_module, tmp_path, monkeypatch):
+    worker = kvio_snapshot_module.KVIOMockSnapshotWorker.__new__(kvio_snapshot_module.KVIOMockSnapshotWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    worker.offload_manager = SimpleNamespace(kvio_backend=SimpleNamespace(remote_pool_bytes=16, stats={}))
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", ModuleType("memfabric_hybrid"))
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid.transfer", ModuleType("memfabric_hybrid.transfer"))
+    worker.write_audit()
+    audit = json.loads((tmp_path / "kvio-mock-dp0.json").read_text())
+    assert "memfabric_hybrid" in audit["memfabric_modules"]
+    assert "memfabric_hybrid.transfer" in audit["memfabric_modules"]
+
+
+@pytest.mark.parametrize("already_imported", [False, True])
+def test_restore_custom_import_hook_preserves_default_targets(monkeypatch, tmp_path, already_imported):
+    import importlib
+
+    paths = ModuleType("benchmark_paths")
+    paths.INPUT = paths.RUN = paths.SNAPSHOT = tmp_path
+    monkeypatch.setitem(sys.modules, "benchmark_paths", paths)
+    restore = load_script("staged_kv_restore")
+    original_targets = restore.TARGETS
+    target = "kvio_snapshot_hook_test_target"
+    (tmp_path / f"{target}.py").write_text("value = 7\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.delitem(sys.modules, target, raising=False)
+    if already_imported:
+        importlib.import_module(target)
+
+    def patch_target(module):
+        module.value += 1
+
+    try:
+        restore.install(targets=(target,), patch_module=patch_target)
+        assert importlib.import_module(target).value == 8
+        assert restore.TARGETS is original_targets
+    finally:
+        sys.modules.pop(target, None)
+
+
 def test_reject_hidden_prediction_without_follower_prefetch(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sys,
@@ -441,7 +586,8 @@ def test_profile_rank_selection(tmp_path, monkeypatch, rank, selected):
 
 
 @pytest.mark.parametrize("profile", [True, False])
-def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile):
+@pytest.mark.parametrize("kvio", [True, False])
+def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio):
     run = tmp_path / "run"
     run.mkdir()
     for rank in range(16):
@@ -449,7 +595,28 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile):
     (run / "graph-bs3-dp0.json").write_text(
         json.dumps({"actual_requests": 3, "actual_tokens": 12, "graph_tokens": 12, "graph_mode": "FULL"})
     )
-    config = dict(port=8440, capacity=3, main_layers=78, model="model", input="input", profile_ranks=[0, 3])
+    config = dict(
+        port=8440,
+        capacity=3,
+        main_layers=78,
+        model="model",
+        input="input",
+        profile_ranks=[0, 3],
+        transfer_backend="kvio" if kvio else "memfabric",
+        kvio_mock=kvio,
+    )
+    if kvio:
+        for rank in range(16):
+            (run / f"kvio-mock-dp{rank}.json").write_text(
+                json.dumps(
+                    {
+                        "mock": True,
+                        "online_pd": False,
+                        "memfabric_modules": [],
+                        "stats": {"gather_calls": 1, "get_descriptors": 2, "mock_writeback_bytes": 128},
+                    }
+                )
+            )
     monkeypatch.setattr(controller, "check_inputs", Mock())
     monkeypatch.setattr(controller, "prepare", lambda options: (run, config))
     monkeypatch.setattr(controller, "fetch", lambda *args: b"healthy")
@@ -501,6 +668,8 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile):
     ]
     if not profile:
         argv.append("--no-profile")
+    if kvio:
+        argv.extend(["--transfer-backend", "kvio", "--kvio-mock", "--enforce-eager"])
     monkeypatch.setattr(sys, "argv", argv)
     controller.main()
     result = json.loads((run / "summary.json").read_text())
@@ -511,3 +680,7 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile):
     assert result["tokens_per_step"] == pytest.approx(3.4)
     assert len(labels) == 4 + int(profile)
     assert parsed == ([[0, 3]] if profile else [])
+    if kvio:
+        assert len(result["kvio_mock_audits"]) == 16
+        assert "not real RDMA" in result["performance_scope"]
+        assert result["graph_audit"]["enforce_eager"]

@@ -60,6 +60,33 @@ def _make_memory_plan_inputs(max_num_seqs=2):
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
+    def test_kvio_mock_budgets_remote_pool_on_device(self):
+        specs, config, reserve = _make_memory_plan_inputs()
+        config.additional_config = {"sparse_kv_offload_config": {"transfer_backend": "kvio", "kvio_mock": True}}
+        budget = plan_sparse_kv_offload_memory(
+            specs,
+            config,
+            available_device_memory_bytes=125 * (2048 + 512),
+            dram_limit_bytes=1000 * 2048 + reserve,
+            keep_device_kv_cache=False,
+        )
+        self.assertEqual(budget.npu_limit_blocks, 125)
+        self.assertEqual(budget.final_num_blocks, 125)
+        self.assertEqual(budget.planned_device_bytes, 125 * (2048 + 512))
+        self.assertEqual(budget.limiting_factor, "npu")
+
+    def test_kvio_snapshot_allocation_does_not_load_memfabric(self):
+        config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(transfer_backend="kvio"))
+        key, value = object(), object()
+        with (
+            patch.object(manager_module, "get_ascend_config", return_value=config),
+            patch.object(manager_module, "_memfabric_offload", side_effect=AssertionError("MemFabric imported")),
+            patch.object(manager_module, "empty_aligned_int8_cpu_tensors", return_value=(key, value)) as allocate,
+        ):
+            result = manager_module.allocate_kv_cache_tensors_for_sparse_kv_offload(128, 64, 32, 0, False, MagicMock())
+        allocate.assert_called_once_with([128, 64], 32, allocator=manager_module.torch.empty)
+        self.assertEqual(result, (None, None, key, value, 192))
+
     def test_memfabric_load_failure_preserves_cause(self):
         with (
             patch.dict(sys.modules, {"memfabric_hybrid": None}),
