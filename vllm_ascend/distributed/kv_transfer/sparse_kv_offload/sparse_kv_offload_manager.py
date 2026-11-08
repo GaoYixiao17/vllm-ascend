@@ -234,7 +234,7 @@ def allocate_kv_offload_topk_profile_buffers(
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import indexshare_plan_width
 
             followers = max(len(group) - 1 for group in groups)
-            ready_plans = followers + int(sparse_kv_offload_config.enable_prefetch_with_hidden_states)
+            ready_plans = followers + int(sparse_kv_offload_config.use_gather_sfa)
             workspace = (
                 ready_plans
                 * rows
@@ -897,26 +897,66 @@ class SparseKVOffloadManager:
             )
         return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
 
-    def gather_kv(self, layer_name: str, plan: _NpuFusedPlan, membership: torch.Tensor) -> torch.Tensor:
-        """Complete misses before resident SFA without changing the shared plan."""
+    def gather_kv(
+        self,
+        layer_name: str,
+        plan: _NpuFusedPlan,
+        membership: torch.Tensor,
+        *,
+        consumer_plan: torch.Tensor | None = None,
+        purpose: str = "demand",
+    ) -> torch.Tensor:
+        """Serialize KVIO descriptors and join completion on the calling stream.
+
+        Prefetch callers own separate ready plans. All callers share the same
+        transfer stream, so descriptor publication, GET and completion remain
+        ordered even while prediction and model computation overlap.
+        """
         if self.kvio_backend is None:
             if self.indexshare_prefetch is None:
                 raise RuntimeError("Gather requires KVIO or dual prefetch state")
             return self.indexshare_prefetch.gather_leader(layer_name, plan, membership)
         producer = torch_npu.npu.current_stream()
         self.kvio_stream.wait_event(producer.record_event())
+        for tensor in (
+            plan.topk,
+            membership,
+            plan.common_inputs.stable_prefix_lens,
+            plan.common_inputs.full_kv_block_table,
+            plan.block_table,
+        ):
+            tensor.record_stream(self.kvio_stream)
+        if consumer_plan is not None:
+            consumer_plan.record_stream(self.kvio_stream)
         layer = self._get_offload_layer_id(layer_name)
-        with torch_npu.npu.stream(self.kvio_stream):
-            ready = self.kvio_backend.gather(
-                layer_name,
-                plan,
-                membership,
-                self.topk_buffers_k[layer],
-                self.topk_buffers_v[layer],
-                self.block_size,
-            )
-        producer.wait_stream(self.kvio_stream)
+        try:
+            with torch_npu.npu.stream(self.kvio_stream):
+                ready = self.kvio_backend.gather(
+                    layer_name,
+                    plan,
+                    membership,
+                    self.topk_buffers_k[layer],
+                    self.topk_buffers_v[layer],
+                    self.block_size,
+                    consumer_plan=consumer_plan,
+                    purpose=purpose,
+                )
+        finally:
+            # An interrupted submission must also join before the caller's
+            # drain can release/reassign rows read by the transfer stream.
+            producer.wait_event(self.kvio_stream.record_event())
         return ready
+
+    def _initialize_npu_prefetch(self) -> None:
+        if self.sparse_kv_offload_config.prefetch_indexshare_kv:
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
+
+            self.indexshare_prefetch = DsaIndexSharePrefetch(self)
+        if self.sparse_kv_offload_config.enable_prefetch_with_hidden_states:
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaHiddenStatePrefetch
+
+            self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
+            self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
 
     def register_kv_caches(
         self,
@@ -1035,6 +1075,7 @@ class SparseKVOffloadManager:
             )
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
+            self._initialize_npu_prefetch()
             self._validate_npu_maintain_capability(device)
             return
         gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
@@ -1088,15 +1129,7 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
-            if self.sparse_kv_offload_config.prefetch_indexshare_kv:
-                from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
-
-                self.indexshare_prefetch = DsaIndexSharePrefetch(self)
-            if self.sparse_kv_offload_config.enable_prefetch_with_hidden_states:
-                from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaHiddenStatePrefetch
-
-                self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
-                self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
+            self._initialize_npu_prefetch()
             if self.lookup_backend == "turbo_lookup":
                 self._validate_npu_maintain_capability(device)
             return

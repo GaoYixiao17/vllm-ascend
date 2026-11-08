@@ -265,8 +265,9 @@ def server_arguments(options, role):
             keep_device_kv_cache=False,
             dram_size_per_dp_GB=1,
             topk_buffer_size=4096,
-            prefetch_indexshare_kv=False,
-            enable_prefetch_with_hidden_states=False,
+            prefetch_indexshare_kv=getattr(options, "indexshare_prefetch", False),
+            enable_prefetch_with_hidden_states=getattr(options, "hidden_state_prefetch", False),
+            prefetch_top_k=getattr(options, "prefetch_top_k", 2048),
         )
     args = [
         sys.executable,
@@ -453,6 +454,8 @@ def prepare(options):
         raise ValueError("The runtime environment script must exist")
     if options.binding_dir and not options.binding_dir.is_dir():
         raise ValueError("The operator binding directory must exist")
+    if not 1 <= getattr(options, "prefetch_top_k", 2048) <= 2048:
+        raise ValueError("prefetch-top-k must be in [1, 2048]")
     model = json.loads((options.model / "config.json").read_text())
     if "GlmMoeDsaForCausalLM" not in model.get("architectures", []):
         raise ValueError("This model runner requires a real GLM DSA checkpoint")
@@ -492,6 +495,11 @@ def prepare(options):
         else None,
         "commands": {},
         "cancel_probe": getattr(options, "cancel_probe", False),
+        "prefetch_flags": {
+            "hidden_state": getattr(options, "hidden_state_prefetch", False),
+            "indexshare": getattr(options, "indexshare_prefetch", False),
+            "prefetch_top_k": getattr(options, "prefetch_top_k", 2048),
+        },
         **plan_provenance(options),
     }
     for role, cards in (("prefill", prefill_cards), ("decode", decode_cards)):
@@ -750,6 +758,39 @@ def validate_native_replay(run, decode_eager):
     return True
 
 
+def validate_prefetch_evidence(options, audits):
+    """Require actual device descriptor work from each selected prefetch.
+
+    Counters are updated by Gather during eager execution and graph replay.
+    Device cases cover prediction reuse and fallback; flags or zero-descriptor
+    warmup calls are insufficient evidence of an active transfer pipeline.
+    """
+    enabled = {
+        "hidden_state": getattr(options, "hidden_state_prefetch", False),
+        "indexshare": getattr(options, "indexshare_prefetch", False),
+    }
+    counts = {
+        f"{purpose}_{field}": sum(
+            record.get("kvio_get_stats", {}).get(f"{purpose}_{field}", 0) for record in audits["decode"]
+        )
+        for purpose in ("demand", "hidden_state", "indexshare")
+        for field in ("gather_calls", "get_descriptors")
+    }
+    for purpose, active in enabled.items():
+        if active and (counts[f"{purpose}_gather_calls"] <= 0 or counts[f"{purpose}_get_descriptors"] <= 0):
+            raise RuntimeError(f"Enabled {purpose} prefetch has no actual device descriptor evidence")
+        if not active and counts[f"{purpose}_get_descriptors"]:
+            raise RuntimeError(f"Disabled {purpose} prefetch unexpectedly submitted descriptors")
+    if any(enabled.values()) and counts["demand_get_descriptors"] <= 0:
+        raise RuntimeError("Prefetch acceptance requires actual demand Gather/fallback descriptor evidence")
+    return {
+        "enabled": enabled,
+        "prefetch_top_k": getattr(options, "prefetch_top_k", 2048),
+        "device_counters": counts,
+        "scope": "actual descriptor submissions; device tests and exact model tokens check prediction reuse/fallback",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -778,6 +819,9 @@ def main():
     parser.add_argument("--decode-eager", action="store_true")
     parser.add_argument("--memory-utilization", type=float, default=0.85)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--hidden-state-prefetch", action="store_true", help="Predict and prefetch the next leader KV")
+    parser.add_argument("--indexshare-prefetch", action="store_true", help="Prefetch IndexShare follower KV")
+    parser.add_argument("--prefetch-top-k", type=int, default=2048)
     parser.add_argument(
         "--request-scenarios", type=Path, help="Ordered explicit request lengths/tokens and client queue groups"
     )
@@ -832,6 +876,7 @@ def main():
         cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
         wait_for_clean_audits(run)
         audits = validate_audits(run, config["rounds"])
+        prefetch = validate_prefetch_evidence(options, audits)
         replay_observed = validate_native_replay(run, options.decode_eager)
         result = {
             "status": "passed",
@@ -846,6 +891,8 @@ def main():
             "request_scenarios_sha256": config["request_scenarios_sha256"],
             "queue_evidence": json.loads((run / "queue-evidence.json").read_text()),
             "cancel_probe": cancel_probe,
+            "prefetch_flags": config["prefetch_flags"],
+            "prefetch_evidence": prefetch,
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     except Exception as error:

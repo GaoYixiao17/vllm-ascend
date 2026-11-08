@@ -791,11 +791,25 @@ class TestSparseKVOffloadConfig(TestBase):
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 SparseKVOffloadConfig(**options)
-        for option in ("prefetch_indexshare_kv", "enable_prefetch_with_hidden_states", "keep_device_kv_cache"):
-            with self.subTest(option=option), self.assertRaises(ValueError):
-                SparseKVOffloadConfig(
-                    transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup", **{option: True}
+        with self.assertRaises(ValueError):
+            SparseKVOffloadConfig(
+                transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup", keep_device_kv_cache=True
+            )
+
+    def test_kvio_accepts_independent_and_combined_prefetch(self):
+        for hidden, followers in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(hidden=hidden, followers=followers):
+                config = SparseKVOffloadConfig(
+                    transfer_backend="kvio",
+                    kvio_mock=True,
+                    lookup_backend="turbo_lookup",
+                    enable_prefetch_with_hidden_states=hidden,
+                    prefetch_indexshare_kv=followers,
+                    prefetch_top_k=256,
                 )
+                self.assertTrue(config.use_gather_sfa)
+                self.assertEqual(config.enable_prefetch_with_hidden_states, hidden)
+                self.assertEqual(config.prefetch_indexshare_kv, followers)
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
     def test_kvio_requires_tp1_and_accepts_graph_decode(self, _device):

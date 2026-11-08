@@ -31,6 +31,7 @@ _MAX_PLANES = 2
 _MR_WORDS = 2
 _TAIL_SLOTS = 2
 _GATHER_COUNTERS = 2
+_GATHER_PURPOSES = ("demand", "hidden_state", "indexshare")
 _ERROR_LATCH_WORDS = 1
 
 
@@ -45,7 +46,8 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     scalar_and_mr = (_SCALAR_RESERVE_WORDS + registration) * torch.int64.itemsize
     ready = rows * (_COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS) * torch.int16.itemsize
     audit = _MAX_PLANES * layers * pools * _TAIL_SLOTS * torch.int32.itemsize
-    graph_state = _GATHER_COUNTERS * torch.int64.itemsize + _ERROR_LATCH_WORDS * torch.int32.itemsize
+    graph_state = len(_GATHER_PURPOSES) * _GATHER_COUNTERS * torch.int64.itemsize
+    graph_state += _ERROR_LATCH_WORDS * torch.int32.itemsize
     return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state
 
 
@@ -122,6 +124,9 @@ class KVIOBackend:
         # requires a new context; neither a successful batch nor a read clears it.
         self.error_latch = torch.zeros(_ERROR_LATCH_WORDS, dtype=torch.int32, device=device)
         self.device_counters = torch.zeros(_GATHER_COUNTERS, dtype=torch.int64, device=device)
+        self.prefetch_counters = torch.zeros(
+            (len(_GATHER_PURPOSES) - 1, _GATHER_COUNTERS), dtype=torch.int64, device=device
+        )
         self._writeback_stats: dict[str, int] = {
             "mock_writeback_planes": 0,
             "mock_writeback_bytes": 0,
@@ -135,8 +140,18 @@ class KVIOBackend:
     def stats(self) -> dict[str, int]:
         """Read replay-updated counters once at an explicit host boundary."""
         self._require_host_boundary()
-        calls, descriptors = self.device_counters.cpu().tolist()
-        return {"gather_calls": int(calls), "get_descriptors": int(descriptors), **self._writeback_stats}
+        counters = torch.cat((self.device_counters.view(1, -1), self.prefetch_counters)).cpu().tolist()
+        classified = {
+            f"{purpose}_{name}": int(value)
+            for purpose, values in zip(_GATHER_PURPOSES, counters)
+            for name, value in zip(("gather_calls", "get_descriptors"), values)
+        }
+        return {
+            "gather_calls": sum(int(values[0]) for values in counters),
+            "get_descriptors": sum(int(values[1]) for values in counters),
+            **classified,
+            **self._writeback_stats,
+        }
 
     def check_step(self) -> None:
         """Reject a failed forward before accepted KV or tokens are published.
@@ -203,12 +218,36 @@ class KVIOBackend:
         key: torch.Tensor,
         value: torch.Tensor,
         page_size: int,
+        *,
+        consumer_plan: torch.Tensor | None = None,
+        purpose: str = "demand",
     ) -> torch.Tensor:
+        """Gather into a caller-owned stable plan, or the default demand plan.
+
+        All purposes share descriptor storage and must be submitted serially
+        on the owner's KVIO stream. Separate output plans preserve each
+        consumer's routes until its Attention has finished reading them.
+        """
         layer = self._layers[layer_name]
         rows = plan.topk.shape[0]
-        if plan.control_offset != _COMPACT_PLAN_CONTROL or rows > self.consumer_plan.shape[0]:
+        if plan.control_offset != _COMPACT_PLAN_CONTROL or not 0 < rows <= self.consumer_plan.shape[0]:
             raise ValueError("KVIO Gather requires a bounded compact turbo plan")
-        ready = self.consumer_plan[:rows]
+        if purpose not in _GATHER_PURPOSES:
+            raise ValueError("KVIO Gather purpose must be demand, hidden_state or indexshare")
+        ready = self.consumer_plan[:rows] if consumer_plan is None else consumer_plan
+        if (
+            not isinstance(ready, torch.Tensor)
+            or ready.shape != (rows, 1, _COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS)
+            or ready.shape != membership.shape
+            or ready.dtype != torch.int16
+            or ready.device != self.remote_pool.device
+            or not ready.is_contiguous()
+        ):
+            raise ValueError("KVIO consumer plan must be matching contiguous int16 [rows, 1, 2096] on the cache device")
+        if torch._C._is_alias_of(ready, membership):
+            raise ValueError("KVIO consumer plan must not alias membership")
+        purpose_index = _GATHER_PURPOSES.index(purpose)
+        counters = self.device_counters if purpose_index == 0 else self.prefetch_counters[purpose_index - 1]
         self.primitive.plan(
             plan.topk,
             membership,
@@ -227,7 +266,7 @@ class KVIOBackend:
         )
         self._latch_submission_error()
         self.primitive.transfer()
-        self._finalize_gather(ready, plan.block_table)
+        self._finalize_gather(ready, plan.block_table, counters)
         return ready
 
     def _latch_submission_error(self) -> None:
@@ -241,17 +280,17 @@ class KVIOBackend:
 
             latch_submission_error(error, self.error_latch)
 
-    def _finalize_gather(self, ready: torch.Tensor, physical_table: torch.Tensor) -> None:
+    def _finalize_gather(self, ready: torch.Tensor, physical_table: torch.Tensor, counters: torch.Tensor) -> None:
         workspace = self.primitive.workspace
         if self.remote_pool.device.type == "cpu":
             self._latch_submission_error()
-            self.device_counters[0] += 1
+            counters[0] += 1
             if int(self.error_latch[0]):
                 ready[..., _COMPACT_PLAN_CONTROL - TOPK : _COMPACT_PLAN_CONTROL].zero_()
                 ready[..., _COMPACT_PLAN_CONTROL + 4] = -1
                 physical_table.zero_()
             else:
-                self.device_counters[1] += workspace.io_nums[0]
+                counters[1] += workspace.io_nums[0]
         else:
             from vllm_ascend.ops.triton.kvio_graph import finalize_gather
 
@@ -259,7 +298,7 @@ class KVIOBackend:
                 workspace.error_code,
                 self.error_latch,
                 workspace.io_nums,
-                self.device_counters,
+                counters,
                 ready,
                 physical_table,
                 _COMPACT_PLAN_CONTROL,

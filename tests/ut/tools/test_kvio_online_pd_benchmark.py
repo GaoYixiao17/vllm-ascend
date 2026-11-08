@@ -665,3 +665,63 @@ def test_benchmark_observer_retains_only_completed_receipts_as_success(runner, t
     worker.get_finished()
     audit = json.loads((tmp_path / "worker-dp0.json").read_text())
     assert audit["completed_component_hashes"] == {"complete/k": "digest"}
+
+
+@pytest.mark.parametrize("hidden,indexshare", [(False, False), (True, False), (False, True), (True, True)])
+def test_prefetch_combinations_use_same_strict_golden_and_record_actual_flags(runner, options, hidden, indexshare):
+    resident_baseline(options)
+    options.hidden_state_prefetch, options.indexshare_prefetch, options.prefetch_top_k = hidden, indexshare, 256
+    run, config = runner.prepare(options)
+    assert runner.load_baseline(options)
+    assert config["prefetch_flags"] == {"hidden_state": hidden, "indexshare": indexshare, "prefetch_top_k": 256}
+    args = config["commands"]["decode"]
+    sparse = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
+    assert sparse["enable_prefetch_with_hidden_states"] is hidden
+    assert sparse["prefetch_indexshare_kv"] is indexshare
+    assert sparse["prefetch_top_k"] == 256
+    producer_args = config["commands"]["prefill"]
+    producer = json.loads(producer_args[producer_args.index("--additional-config") + 1])["sparse_kv_offload_config"]
+    assert producer == {"enabled": False}
+    assert (run / "baseline-input.json").is_file()
+
+
+@pytest.mark.parametrize("topk", [0, 2049])
+def test_invalid_prediction_width_is_rejected_before_launch(runner, options, topk):
+    options.prefetch_top_k = topk
+    with pytest.raises(ValueError, match="prefetch-top-k"):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("hidden,indexshare", [(True, False), (False, True), (True, True)])
+def test_prefetch_requires_actual_device_descriptors_from_every_enabled_pipeline(runner, options, hidden, indexshare):
+    options.hidden_state_prefetch, options.indexshare_prefetch = hidden, indexshare
+    stats = {
+        "demand_gather_calls": 8,
+        "demand_get_descriptors": 80,
+        "hidden_state_gather_calls": 4 if hidden else 0,
+        "hidden_state_get_descriptors": 20 if hidden else 0,
+        "indexshare_gather_calls": 6 if indexshare else 0,
+        "indexshare_get_descriptors": 60 if indexshare else 0,
+    }
+    audits = {"decode": [{"kvio_get_stats": stats}]}
+    result = runner.validate_prefetch_evidence(options, audits)
+    assert result["enabled"] == {"hidden_state": hidden, "indexshare": indexshare}
+    for purpose, active in (("hidden_state", hidden), ("indexshare", indexshare)):
+        if active:
+            previous = stats[f"{purpose}_get_descriptors"]
+            stats[f"{purpose}_get_descriptors"] = 0
+            with pytest.raises(RuntimeError, match="actual device descriptor"):
+                runner.validate_prefetch_evidence(options, audits)
+            stats[f"{purpose}_get_descriptors"] = previous
+
+
+def test_prefetch_flags_or_warmup_calls_alone_do_not_count_as_work(runner, options):
+    options.hidden_state_prefetch = True
+    audits = {"decode": [{"kvio_get_stats": {"hidden_state_gather_calls": 20, "hidden_state_get_descriptors": 0}}]}
+    with pytest.raises(RuntimeError, match="descriptor evidence"):
+        runner.validate_prefetch_evidence(options, audits)
+    options.hidden_state_prefetch = False
+    audits["decode"][0]["kvio_get_stats"]["hidden_state_get_descriptors"] = 1
+    with pytest.raises(RuntimeError, match="Disabled"):
+        runner.validate_prefetch_evidence(options, audits)

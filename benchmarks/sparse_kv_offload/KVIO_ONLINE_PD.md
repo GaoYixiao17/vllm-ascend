@@ -15,7 +15,7 @@ their timings do not measure native RDMA or KVIO transport performance.
 - Dedicated P and D servers, TP=PP=PCP=DCP=1; independent DP/EP workers.
 - Eager P with chunked prefill; eager or native FULL Decode.
 - No MTP, or MTP3 enabled on both servers with real draft-layer weights.
-- Sparse offload and `turbo_lookup` on D; both prefetch options disabled.
+- Sparse offload and `turbo_lookup` on D; both prefetch options default off.
 - Asynchronous scheduling and prefix caching disabled.
 - Both connector sides explicitly select `transfer_backend=kvio`,
   `kvio_mock=true` and layerwise operation. D sparse-offload configuration
@@ -214,6 +214,55 @@ zero active requests, sessions, progress entries and active cancellation state
 on P. Only completed receipts contribute successful hash pairs; partial
 cancelled payloads are never counted as completed transfers.
 
+## KVIO prefetch validation
+
+The online controller accepts independent `--hidden-state-prefetch` and
+`--indexshare-prefetch` flags. `--prefetch-top-k` controls prediction width in
+the range 1–2048 and defaults to 2048. All three preserve the default disabled
+behavior unless a prefetch flag is selected. P remains eager with sparse
+offload disabled; these options configure D.
+
+Use the same measured resident golden and request order to compare no
+prefetch, hidden-state only, IndexShare only, and both options. Prefetch flags
+are recorded in `config.json` and `summary.json`; they do not weaken or alter
+the model/input/MTP/execution-mode/request-order golden validation. For example,
+add the following to an otherwise identical scenario command:
+
+```bash
+--hidden-state-prefetch --indexshare-prefetch --prefetch-top-k 256
+```
+
+Enabling a flag is insufficient for acceptance. Every enabled pipeline must
+submit real device GET descriptors, and a disabled pipeline must submit none.
+The final audit records `demand_gather_calls`/`demand_get_descriptors`,
+`hidden_state_gather_calls`/`hidden_state_get_descriptors`, and
+`indexshare_gather_calls`/`indexshare_get_descriptors`. These counters update
+inside the existing Gather finalizer during eager execution and graph replay;
+zero-descriptor warmup calls cannot satisfy the gate. The legacy total counters
+sum all three purposes. `summary.prefetch_evidence` preserves the values.
+
+Run the independent device tests before interpreting model results:
+
+```bash
+python3 -m pytest -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_dsa_kvio_prefetch.py
+```
+
+These cases supply explicit predicted token IDs to real native prediction and
+reconcile Lookups. They check exact prediction hits, remaining demand misses,
+wrong and insufficient predictions, BF16/C8 payloads, caller-private ready
+plans, shared-workspace serialization, MTP verification rows, dynamic graph
+replay, and pool reuse after draining cancelled prediction work. Independent
+reference bytes and native resident SFA outputs must agree exactly. Hidden-state
+projection arithmetic is exercised by the actual online model instead of being
+simulated in this component fixture.
+
+Actual prefetch descriptor counters plus exact model tokens establish functional
+integration. Performance and compute/transfer overlap require separate timeline
+profiling after correctness passes. Device-copy mock timing does not measure
+native KVIO or RDMA performance, and enabling a transfer stream alone does not
+prove overlap.
+
 ## Validated results (2026-11-08)
 
 The real eight-main-layer model passed eager online P/D with a 4096-token
@@ -274,6 +323,76 @@ under `/tmp/kvio-online-scenarios` in the dedicated validation container. All
 NPU processes were released. This remains mock validation on one card per role,
 with MTP acceptance zero on the reduced model; full-model online P/D, device
 batching, native RDMA and MTP acceptance above zero remain outside this evidence.
+
+## Prefetch acceptance (2026-11-08)
+
+Hidden-state only, IndexShare only and dual prefetch each passed the four-request
+scenario in both eager/MTP0 and FULL/MTP3. Every configuration generated
+4 × 128 tokens exactly matching its separately measured same-mode resident
+golden. Prompt lengths were 2177, 4095, 4096 and 4225, with actual client
+queueing evidence and device `max_num_seqs=1`. Prediction budget was 256.
+
+This used the real eight-main-layer GLM-5.2 W4A8C8 checkpoint. FULL additionally
+loaded the original MTP layer's unchanged payload under layer 8. P and D ran
+on independent single cards/processes, each with TP/PP/CP1. All three FULL
+configurations recorded actual native replay. Enabled pipelines submitted
+nonzero device GET descriptors; disabled pipelines submitted zero. Completed
+component send/readback hashes matched, with no transfer failures or
+MemFabric modules on either role.
+
+Hidden-state eager and FULL also passed an independent in-flight HTTP
+cancellation/recovery probe:
+
+| D mode | Received bytes at disconnect | Recovery tokens | Matching recovery component pairs |
+| --- | --- | --- | --- |
+| eager/MTP0 | 167936 | 128 | 13 |
+| FULL/MTP3 | 251904 | 128 | 15 |
+
+Both roles recorded one cancellation, zero failures, unchanged sessions and
+zero final active requests/resources. Recovery results establish lifecycle
+and byte integrity, with no additional token-golden claim. The actual MTP
+draft ran but accepted zero tokens; acceptance above zero still requires
+separate model evidence. Ten NPU prefetch cases and 834 combined CPU tests
+passed, including private plans, shared-workspace ordering, prediction
+hits/misses, Graph replay and pool reuse.
+
+One unprofiled four-request observation measured mean inter-token latency
+from Prometheus delta sum/count (508 intervals): eager off 34.362792 ms versus
+dual 37.594059 ms (+9.4034%); FULL off 68.214820 ms, hidden 68.965177 ms
+(+1.1000%), IndexShare 64.980492 ms (-4.7414%) and dual 66.186778 ms (-2.9730%).
+Eager uses MTP0 and FULL uses MTP3, so their values cannot be compared across
+modes. These are single-run mock observations without a statistical speedup
+claim. Both prefetch options remain disabled by default.
+
+Separate invasive profiles of off-eager, dual-eager and dual-full passed all
+four golden requests, profiling only the first 2177-prompt/128-output request.
+Copy interval overlap with selected matmul/prolog kernels on other streams
+was 0% of copy union for off-eager, 28.245% for dual-eager and 3.286% for
+dual-full. Eager plan/copy calls increased from 1024 to 1152 (+12.5%); native
+task count increased from 44814 to 48270. These observations establish
+selected cross-stream overlap and extra work, without proving a shorter main
+critical path, CPU bound behavior or bandwidth contention. `_copy` includes
+zero-work batches and uses the same name for GET/PUT, so valid purpose-specific
+GET counts come from the device counters instead. Profile timing is excluded
+from the latency comparison, and FULL/MTP3 kernel costs are not compared
+against eager/MTP0.
+
+For the complete Plan + Validate + Copy pipeline, the corresponding overlap
+ratios were 0%, 2.9317% and 7.9596% of pipeline interval union. Eager dual added
+384 pipeline tasks (+12.5%) and 205167.491 µs of pipeline interval union
+(+12.36%). These pipeline measurements include planning, validation and
+zero-work calls; they establish real concurrency and its extra work rather
+than pure-transfer overlap or a wall-clock speedup.
+
+The local evidence archive is
+`benchmarks/sparse_kv_offload/results/kvio_prefetch_20261108`; it is not included
+in this code commit. See the tracked
+[multi-stream analysis](../../docs/common/multi-stream-analysis/kvio-prefetch-decode.md).
+Raw container runs are under `/tmp/kvio-prefetch-20261108`.
+This validates reduced-model mock integration, without extending the claim to
+the full 78-layer model, multi-card P/D or native RDMA.
+Task-owned NPU processes were released; final device state is recorded in the
+container's `/tmp/kvio-prefetch-20261108/cleanup/npu-smi-final.txt`.
 
 ## Failure and ownership
 

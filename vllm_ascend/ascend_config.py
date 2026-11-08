@@ -1510,8 +1510,6 @@ class SparseKVOffloadConfig:
                 raise ValueError("KVIO currently requires kvio_mock=true; native transport is not enabled")
             if self.lookup_backend != "turbo_lookup":
                 raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
-            if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
-                raise ValueError("KVIO mock currently requires both prefetches disabled")
             if self.keep_device_kv_cache:
                 raise ValueError("KVIO mock currently supports decode only, with keep_device_kv_cache=false")
         elif self.kvio_mock:

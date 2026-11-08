@@ -1066,7 +1066,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             kvio_backend = getattr(manager, "kvio_backend", None)
             if prefetch is None and kvio_backend is None:
                 raise RuntimeError("Dual prefetch requires IndexShare Gather state")
-            if kvio_backend is not None or layer_name == plan.group[0]:
+            if prefetch is None or layer_name == plan.group[0]:
                 membership = manager.gather_kv(layer_name, plan, membership)
             elif membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")

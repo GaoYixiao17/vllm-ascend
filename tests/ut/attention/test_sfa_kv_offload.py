@@ -754,7 +754,8 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
 
 
 @pytest.mark.parametrize("leader", [False, True])
-def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
+@pytest.mark.parametrize("exact_prefetch,predicted", [(False, False), (True, False), (False, True), (True, True)])
+def test_kvio_prefetch_uses_ready_followers_and_completes_leader_misses(leader, exact_prefetch, predicted):
     impl = _make_fused_overlap_impl()
     impl.lookup_backend = "turbo_lookup"
     impl.use_gather_sfa = True
@@ -769,6 +770,7 @@ def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
     table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     member = torch.zeros(2, 1, 2096, dtype=torch.int16)
     ready = torch.ones_like(member)
+    private = torch.full_like(member, 2)
     plan = SimpleNamespace(
         topk=topk,
         membership=member,
@@ -780,14 +782,18 @@ def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
     cache = torch.zeros(2, 8, 1, 3, dtype=torch.int8)
     calls = []
     gather = MagicMock(side_effect=lambda *args: calls.append("get_wait") or ready)
+    prefetch = MagicMock()
+    prefetch.consume.return_value = member if leader else ready
+    predictor = MagicMock()
+    predictor.consume.return_value = private
     manager = SimpleNamespace(
         prepare_npu_fused_plan=MagicMock(return_value=plan),
         topk_buffers_k=[cache],
         topk_buffers_v=[cache[..., :0]],
         _get_offload_layer_id=lambda _: 0,
         get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache[..., :0]),
-        indexshare_prefetch=None,
-        hidden_state_prefetch=None,
+        indexshare_prefetch=prefetch if exact_prefetch else None,
+        hidden_state_prefetch=predictor if predicted else None,
         kvio_backend=SimpleNamespace(guard_attention_output=lambda output: calls.append("guard") or output),
         gather_kv=gather,
         plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
@@ -809,7 +815,18 @@ def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
             impl._execute_npu_fused_overlap_offload_decode(query, rope, topk, metadata, cumulative, lengths, layer)
             is query
         )
-    gather.assert_called_once_with(layer, plan, member)
+    if leader or not exact_prefetch:
+        gather.assert_called_once_with(layer, plan, private if leader and predicted else member)
+    else:
+        gather.assert_not_called()
     convert.assert_called_once_with(topk, ready, table, 2080)
-    assert calls == ["get_wait", "sfa", "guard", "finish"]
+    assert calls == [*(["get_wait"] if leader or not exact_prefetch else []), "sfa", "guard", "finish"]
+    if predicted:
+        if leader:
+            predictor.consume.assert_called_once_with(layer, plan)
+        else:
+            predictor.consume.assert_not_called()
+        predictor.submit_transfer.assert_called_once_with(
+            layer, prefetch.submit_group.return_value if exact_prefetch else None
+        )
     fused.assert_not_called()

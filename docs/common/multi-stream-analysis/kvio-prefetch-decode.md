@@ -1,0 +1,555 @@
+# KVIO 预取 Decode 多流分析报告
+
+## 1. 分析范围
+
+- 模型/阶段：GLM-5.2 DSA decode，包括 MTP verify/draft 行；当前 KVIO mock 限 TP/PP/CP1。
+- 执行模式：eager 与 `npugraph_ex` / FULL aclgraph，使用显式 NPU stream/event。
+- 分析对象：hidden-state 预测、IndexShare 跨层预取与 KVIO Gather 的接入。
+- 整网位置：既有输入/Embedding → 各层主计算与 Attention → LM Head/采样 → accepted-tail 提交。
+  下文只展开本轮涉及的 Decode KV 子路径；Embedding、MLP/MoE、LM Head 保持既有实现。
+- KVIO 数据面仍为接口 mock：远端段是独立 NPU 内存池；不据此证明真实 RDMA/URMA 性能。
+- 代码入口：
+  [Attention](../../../vllm_ascend/attention/sfa_kv_offload.py)、
+  [manager](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py)、
+  [prefetch](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py)、
+  [Lookup](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_plan_backend.py)、
+  [KVIO backend](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_backend.py)。
+- API 依据：[官方 npugraph_ex 多流说明](https://github.com/Ascend/torchair/blob/master/docs/zh/npugraph_ex/advanced/multi_stream.md)。
+  本轮不混用 GE 图内 stream API，不增加控核配置。
+
+## 2. 目标优化点
+
+- 在源 leader 主计算期间预测下一 leader 的历史 TopK；在目标层真正消费前取回部分 KV。
+- 在源 leader Attention 后，提前为同组 follower 取回精确历史 KV。
+- 预测有 miss 时，正式 Lookup 保留未解决 miss，leader demand Gather 补读后再执行 resident Attention。
+- 预期缩短消费点等待；是否出现实际 overlap、是否抵消额外预测和事件开销，必须通过 profile 判断。
+- 本轮不修改算子 ABI、Attention 数学实现、预测系数、多卡拓扑或在线 P/D 协议。
+
+## 3. 整网模块清单
+
+`l` 是当前源 leader，`t` 是其预测目标 leader。M3 按 demand/indexshare/hidden_state 复用，
+所有实例共享一个 KVIO 描述符 workspace。
+
+| module_id | module_name | module_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| M0 | 正式 Q/KV 与 Indexer | compute/state | 当前层 hidden states、位置、缓存 | Q、正式 TopK、当前 KV | 写当前主 KV/Indexer 缓存 | Cube、Vector、HBM |
+| M1 | 下一 leader 预测与预留 | compute/state | 源层 hidden states、目标历史 Indexer | 预测 TopK、prediction plan | 预留目标 resident slots | Cube、Vector、HBM |
+| M2 | 正式 Lookup 与预测协调 | state | 正式 TopK、请求身份、预测状态 | membership、leader membership、页表 | 更新 Lookup 状态 | Vector、HBM |
+| M3 | KVIO Gather | transfer/state | TopK、membership、页表、远端段 | 私有 ready plan、热缓存 KV | GET、错误锁存、设备计数 | mock 为 Vector/HBM 搬运 |
+| M4 | Resident Attention | compute | Q、ready plan、热缓存 KV | Attention 输出 | 完成后开放 follower/预测传输窗口 | Cube、Vector、HBM |
+| M5 | 步骤收尾与请求池复用 | state/control | accepted 数、dirty tail、pending 状态 | 已提交 KV、可复用 pool | 写回、错误检查、drain/reset | Vector、HBM、边界同步 |
+
+## 4. 整网模块依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| 源层输入 | M0、M1 | data | 共同输入；M0 与 M1 之间没有直接数据边 |
+| M0 | M2 | data | 正式 TopK 决定本次真正使用的 token |
+| M1 | M3 hidden_state | data/event | `prediction.plan_ready` 后才允许读预测描述符输入 |
+| M4(l) | M3 indexshare | event | leader 输出及前组读者完成后，才能复用 follower ready/cache |
+| M3 indexshare | M3 hidden_state | event | `after_event` 规定两类传输的提交顺序 |
+| M3 hidden_state | M2(t) | state/event | `payload_ready` 后才能协调、消费预测槽位 |
+| M2 | M3 demand | data | 仅补齐正式计划仍为 miss 的 KV |
+| M3 demand | M4 leader | state/event | GET/完成已结束，才能读 ready 与热缓存 |
+| M3 indexshare | M4 follower | state/event | follower `consume` 等待自己的 done event |
+| M4 与既有采样路径 | M5 | data/event | 使用最终 accepted 数，且所有 reader 必须结束 |
+| M5 | 下一步骤 M2 | state/event | pool 重分配前 drain 预取、完成必要 reset/写回等待 |
+
+## 5. 整网模块 DAG
+
+实线标注 `data/state`，虚线标注 `event`；未展开的既有层后计算保持原依赖。
+
+```mermaid
+flowchart LR
+    X["源层输入 / 既有上游"]
+    A["M0(l) 正式 Q/KV / Indexer"]
+    L["M2(l) 正式 Lookup"]
+    G["M3 demand(l)"]
+    S["M4(l) Resident Attention"]
+    N["既有层后计算与后续层"]
+    P["M1 目标 t 预测 / 预留"]
+    F["M3 indexshare(l) 所有 follower"]
+    H["M3 hidden_state(t)"]
+    T["M0(t) 正式 Q/KV / Indexer"]
+    R["M2(t) 协调预测与正式 Lookup"]
+    D["M3 demand(t) 补读 miss"]
+    V["M4(t) Resident Attention"]
+    O["既有剩余层 / LM Head / 采样"]
+    C["M5 accepted-tail / 复用边界"]
+    X -->|data| A
+    X -->|data| P
+    A -->|data| L
+    L -->|data| G
+    G -.->|event: caller join| S
+    S -->|data| N
+    S -.->|event: leader complete| F
+    F -.->|event: after_event| H
+    P -.->|event: plan_ready| H
+    F -.->|event: follower consume| N
+    N -->|data| T
+    T -->|data| R
+    H -.->|event: payload_ready| R
+    R -->|data| D
+    D -.->|event: caller join| V
+    V -->|data| O
+    O -->|data| C
+```
+
+M3 的三类实例在同一 `kvio_stream` 内 FIFO 串行。图中没有宣称三类 GET 彼此并行。
+
+## 6. 模块级并行性结论
+
+### 6.1 主串行链
+
+正式 Q/KV/Indexer → 正式 Lookup/协调 → demand Gather → resident Attention → 既有层后计算。
+正式结果不能跳过 demand 补读直接消费预测结果。
+
+### 6.2 可并行模块组
+
+- 组 A：M1 预测可与源层及中间层主计算并行，至目标层 Indexer 写缓存前通过 `keys_read` 汇合。
+- 组 B：M3 follower/预测搬运可与其后不读取这些目标缓存的主计算并行，至实际消费者汇合。
+
+### 6.3 待验证模块组
+
+- mock GET 与预测 Indexer 会使用 HBM/计算资源；当前 profile 尚未证明资源争用是性能变化的根因。
+- FULL Graph fork/join、多个请求、MTP 行与重复 replay 已有功能证据；稳定净收益仍待重复测量及关键路径分析。
+
+### 6.4 建议流分组
+
+- `main`：正式层计算、Lookup/协调、resident Attention、步骤收尾。
+- `hidden.stream`：预测 Q/Indexer、预测 Lookup。
+- `indexshare.stream`：follower 提交及完成事件。
+- `hidden.transfer_stream`：预测传输提交、`payload_ready` 发布。
+- `manager.kvio_stream`：唯一的描述符 plan → GET → wait/finalize 执行流。
+
+## 7. 模块拆解结论
+
+- 三类 Gather 共享可写描述符，必须串行；private ready 仅解决各消费者输出的保存期限。
+- 预测计算与主计算、提前 GET 与后续计算具有并行窗口；窗口大小和资源收益尚待实测。
+- leader 使用正式协调后的 membership 补读；follower 使用已经完成的私有 ready，避免重复 Gather。
+- 优先验收一组 leader/follower 和一个预测目标，再覆盖 FULL Graph、多请求与 pool 复用。
+
+## 8. 每个模块的算子级拆解
+
+### 8.1 M0 正式 Q/KV 与 Indexer
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| A0 | Native / Prolog Q/KV 预处理 | compute | hidden states、权重、位置 | Q、当前 KV | 可能融合 cache write | Cube、Vector |
+| A1 | 当前 KV/Indexer cache write | state | 当前 KV/Indexer key | 更新后的缓存 | 写本层缓存 | HBM |
+| A2 | 正式 Indexer TopK | compute | Q、历史 Indexer | 正式 TopK | 既有共享索引状态 | Cube、Vector |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| 预测 `keys_read` | A1 | event | 目标层写 Indexer 前等待预测读者 |
+| A0 | A1 | data | 当前 KV/key 来源 |
+| A1 | A2 | state | 正式 TopK 可读本步骤新写的 key |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    K["预测 keys_read"] -.->|event| W["A1 cache write"]
+    Q["A0 Q/KV preprocess"] -->|data| W
+    W -->|state| I["A2 正式 TopK"]
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：既有预处理 → cache write → 正式 TopK；融合路径不强行拆分。
+- 模块内可并行算子组：本轮未新增。
+- 模块内待验证算子组：预测读者与正式写者的等待是否形成拖尾。
+- 模块内建议流分组：保持 `main`，在 `before_layer` 等待 `keys_read`。
+
+#### 模块内结论
+
+保留既有计算编排；本轮只增加预测读缓存完成后的显式写保护。
+
+### 8.2 M1 下一 leader 预测与预留
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| P0h | 历史范围/anchor 整理 | compute | 请求长度、query 数 | history、MTP anchor | 排除本轮 query/draft | Vector |
+| P0 | hidden 仿射预测 | compute | 源 hidden、alpha/beta | predicted hidden | 无 | Vector/HBM |
+| P1 | Q projection / RMSNorm / Indexer | compute | predicted hidden、历史 key | candidates | 只读目标 Indexer | Cube、Vector |
+| P2 | TopK 预算整理 | compute | candidates、预算 | prediction indices | 使用稳定 scratch | Vector |
+| P3 | `dsa_lookup_prepare_plan` predict | state | prediction indices、请求状态 | prediction plan | 预留槽位，不替代正式 Lookup | Vector/HBM |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| main 源输入 ready | P0 | event | 预测流先等待输入生产者 |
+| P0h | P1 | data | Indexer 仅搜索本轮 query/draft 之前的历史 |
+| P0 | P1 | data | 预测 Q/Indexer 使用预测 hidden |
+| P1 | P2 | data | 整理预算内候选，MTP 仅预测保证有效的 anchor 行 |
+| P2 | P3 | data | Lookup 预留最终 resident slots |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    E["main input ready"] -.->|event| P0["P0 affine"]
+    E -.->|event| B["P0h history / anchor"]
+    B -->|data| P1["P1 predicted Q / TopK"]
+    P0 -->|data| P1["P1 predicted Q / TopK"]
+    P1 -->|data| P2["P2 budget"]
+    P2 -->|data| P3["P3 prediction Lookup"]
+    P1 -.->|event| K["keys_read"]
+    P3 -.->|event| R["plan_ready"]
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：P0 → P1 → P2 → P3。
+- 模块内可并行算子组：本轮不把预测内部再拆到额外流。
+- 模块内待验证算子组：P1 对主路径 Cube/Vector 的资源影响。
+- 模块内建议流分组：`hidden.stream`；`keys_read` 与 `plan_ready` 分别发布不同依赖。
+
+#### 模块内结论
+
+预测仅处理可承诺的历史范围，不包含本次尚未接受的 query/draft KV；正式 Lookup 仍处理全部行。
+
+### 8.3 M2 正式 Lookup 与预测协调
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| L0 | Lookup 状态等待 | control | maintain/payload events | 可读写的状态 | 消费对应 generation event | stream event |
+| L1 | 正式 prepare/reconcile | state | 正式 TopK、反向表/空闲表 | shared plan、leader membership | 更新 resident 状态 | Vector/HBM |
+| L2 | token-row 元数据视图 | metadata | packed plan | prefix、页表、有效长度 | 无 | host shape/view |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| L0 | L1 | event/state | 预测 payload/前次 maintain 可见后才协调槽位 |
+| L1 | L2 | data | packed plan 提供正式 token-row 元数据 |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    E["maintain_done / payload_ready"] -.->|event| L0["L0 state wait"]
+    L0 -->|state| L1["L1 formal prepare / reconcile"]
+    L1 -->|data| L2["L2 token-row plan views"]
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：状态等待 → Lookup/协调 → 元数据视图。
+- 模块内可并行算子组：无；共享反向表和 free-list 不允许并发更新。
+- 模块内待验证算子组：跨 capture-generation 的等待/reset 边界。
+- 模块内建议流分组：正式调用在 `main`；预测调用在 `hidden.stream`，沿用状态事件协议。
+
+#### 模块内结论
+
+命中的预测槽位在协调后可直接成为 ready；剩余 miss 必须进入 demand Gather。
+
+### 8.4 M3 KVIO Gather
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| G0 | 描述符 plan | state | membership、TopK、页表 | dense 描述符、private ready | 复用共享 workspace | Vector/HBM |
+| G1 | 提交错误锁存 | state | plan error、context latch | sticky status | 禁止失败后的 GET | Vector |
+| G2 | mock GET / 完成 | transfer | 描述符、MR、远端段 | 热缓存 payload | 写目标 resident KV | Vector/HBM |
+| G3 | finalize | state | status、io_nums、private ready | 可消费 plan | sticky error、目的分类计数 | Vector |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| caller input event | G0 | event | `kvio_stream.wait_event(caller.record_event())` |
+| G0 | G1 | state | 先发布描述符/plan error |
+| G1 | G2 | state | poisoned context 不执行后续搬运 |
+| G2 | G3 | state | payload 完成后发布最终 ready/status |
+| G3 | caller 后续任务 | event | `finally` 中 caller 等待 KVIO 完成事件 |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    C["caller record"] -.->|event| G0["G0 plan"]
+    G0 -->|state| G1["G1 latch"]
+    G1 -->|state| G2["G2 GET / complete"]
+    G2 -->|state| G3["G3 finalize"]
+    G3 -.->|event: finally handoff| J["caller wait"]
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：G0 → G1 → G2 → G3；不同 Gather 同样串行。
+- 模块内可并行算子组：无；只允许与模块外、不消费目标缓存的主计算并行。
+- 模块内待验证算子组：mock 数据面与计算争用、真实数据面替换后的时延分布。
+- 模块内建议流分组：全部在唯一 `manager.kvio_stream`。
+
+#### 模块内结论
+
+`consumer_plan` 必须为独立、连续、同设备 `int16[rows,1,2096]`，禁止与 membership 共享 storage。
+purpose 为 `demand`、`hidden_state`、`indexshare`，只选择现有 finalize 的计数输出；不增加并行 workspace。
+
+### 8.5 M4 Resident Attention
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| S0 | `resident_plan_inputs` | compute | private ready、pool table | resident indices/页表 | 无 | Vector |
+| S1 | 原生 Sparse Attention | compute | Q、热缓存、resident metadata | Attention 输出 | 无 | Cube、Vector、HBM |
+| S2 | KVIO output guard | compute | 输出、sticky error | 输出或有限零值 | 错误最终由 host boundary 拒绝 | Vector |
+| S3 | follower/预测传输提交 | control | leader complete、prediction plan | done/payload events | 生成后续跨流依赖 | host/event |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| Gather done | S0 | event/state | ready 和热缓存均完成 |
+| S0 | S1 | data | SFA 使用驻留槽位和页表 |
+| S1 | S2 | data | guard 清除失败时可能出现的 NaN |
+| S2 | S3 | event | leader reader 完成后开放后续传输与 ready 复用 |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    R["consumer wait: demand / follower"] -.->|event| S0["S0 resident metadata"]
+    S0 -->|data| S1["S1 native SFA"]
+    S1 -->|data| S2["S2 guard"]
+    S2 -.->|event| S3["S3 submit followers / prediction"]
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：ready 等待 → resident metadata → SFA → guard。
+- 模块内可并行算子组：无；本轮不拆分原生 Attention。
+- 模块内待验证算子组：后续预取能否覆盖 O projection/MLP/下一层计算窗口。
+- 模块内建议流分组：消费者在 `main`，S3 仅提交到对应预取控制流。
+
+#### 模块内结论
+
+leader 补读后才消费；follower 直接消费其 private ready。缺失 follower pending 时显式失败，避免读取未完成数据。
+
+### 8.6 M5 步骤收尾与请求池复用
+
+#### 算子清单
+
+| op_id | op_name | op_type | inputs | outputs | side_effect | resource_hint |
+| --- | --- | --- | --- | --- | --- | --- |
+| C0 | step 错误边界 | control | sticky status | 允许提交或 engine error | 错误不自动清除 | host 边界同步 |
+| C1 | accepted-tail commit | state | accepted 数、dirty/valid 标记 | 已确认 KV 页 | 更新远端段与 dirty 状态 | Vector/HBM |
+| C2 | pending drain / pool reset | control/state | pending、pool owner、writeback event | 可复用 pool | 等待预取、必要时 reset | stream/event |
+
+#### 算子依赖清单
+
+| from | to | dependency_type | reason |
+| --- | --- | --- | --- |
+| 已完成前向/采样 | C0、C1 | data/event | accepted 边界必须真实有效 |
+| C0 | C1 | state | poisoned forward 不发布 accepted KV |
+| 预取控制流 | C2 | event | drain 传递等待 Gather 的 finally handoff |
+| C1 | C2 | state/event | owner 改变前满足 tail writeback 等待条件 |
+
+#### 算子 DAG
+
+```mermaid
+flowchart LR
+    C0["C0 check step"] -->|state| C1["C1 accepted-tail commit"]
+    C1 -.->|event: writeback_done if needed| C2["C2 pool reuse / reset"]
+    P["pending prefetch streams"] -.->|event: drain| C2
+```
+
+#### 算子并行性结论
+
+- 模块内主串行链：错误检查 → accepted commit；有复用条件时再等待写回/drain。
+- 模块内可并行算子组：本轮未新增。
+- 模块内待验证算子组：中断前向、取消请求、capture 放弃后的复用边界。
+- 模块内建议流分组：保持既有步骤边界；不能以 Python `pending.clear()` 替代设备等待。
+
+#### 模块内结论
+
+图内事件和 allocator 生命周期解决不同问题；异常退出仍需完成传输汇合，再允许 owner 重分配。
+
+## 9. 实施记录
+
+### 9.1 方案选择
+
+- 主 API：`torch_npu.npu.Stream/stream`、`record_event/wait_event/wait_stream`、`record_stream`。
+- 开关：`transfer_backend="kvio"`、`kvio_mock=true`、`use_gather_sfa`、
+  `prefetch_indexshare_kv`、`enable_prefetch_with_hidden_states` 与 `prefetch_top_k`。
+- 回退：关闭预取时保留原 KVIO demand Gather；MemFabric 路径保留原自定义 Gather 调用。
+- 关键同步：caller → KVIO → caller 的双向事件；follower done、keys_read、plan_ready、payload_ready 分别承担不同依赖。
+- 本轮使能 KV 预取，不增加控核或 stream limit。
+
+### 9.2 关键改动
+
+| 状态 | 内容 | 文件 |
+| --- | --- | --- |
+| 已实现 | caller-private ready、三类设备计数，额外计数常驻内存 32 B | `kvio_backend.py` |
+| 已实现 | KVIO 分支初始化两类预取；统一串行 Gather，finally 回传完成事件 | `sparse_kv_offload_manager.py` |
+| 已实现 | 预取分支经 manager 提交，保留独立输出与既有事件 | `dsa_prefetch.py` |
+| 已实现 | leader demand 补读、follower 直接消费已完成私有 ready | `sfa_kv_offload.py` |
+
+### 9.3 当前实现结论
+
+- 时间线已观察到完整 KVIO 管线及 copy 与所选不同流计算 kernel 重叠，详见第 11.4 节；尚未证明主路径等待改善。
+- 同一个 Gather 内部、不同目的的共享描述符提交均不并行。
+- manager 输入与显式 private 输出向 KVIO 流 `record_stream`；预取侧继续记录其计算/控制流使用。
+  注册 MR、remote pool、描述符及默认 ready 是 worker 常驻对象。
+- 主机提交由现有单个模型执行线程驱动；本轮没有提供多主机线程并发提交的互斥协议。
+
+## 10. 调试记录
+
+### 10.1 依赖 / 同步问题
+
+- 已静态核对：Gather 的 `finally` 在 backend 提交异常时也发布回 caller 的事件。
+- indexshare/hidden transfer 的完成事件位于该等待之后，故其 drain 能传递等待 KVIO work。
+- Capture finalizer 将预取流汇回捕获主流；跨 generation 的状态沿用 Lookup 的事件/reset 协议。
+
+### 10.2 精度 / 功能问题
+
+- private ready 不得别名 shared membership；不同目的不能覆写其他未消费输出。
+- 预测 miss 仍由正式 Lookup/demand Gather 处理；错误锁存在所有目的间共享。
+- 与参考比较须使用相同 resident Attention 路径、checkpoint、请求顺序和 warmup 条件。
+
+### 10.3 性能无收益问题
+
+无 profile 的单轮观察中，dual eager 的平均 ITL 比关闭预取慢 9.4034%；FULL 下各预取配置的变化见第 11.3 节。
+三类设备计数只能证明 work 执行，不能证明 overlap；这些单轮变化不构成稳定性能收益结论。
+
+### 10.4 图模式 / runtime 限制
+
+只采用 aclgraph 显式流方式；不在 replay 热路径读回 `io_nums` 或按 host 数值分支。
+统计在捕获外合并读取；稳定输出 buffer 地址与动态设备有效数保持分离。
+
+### 10.5 当前调试结论
+
+- Backend CPU 回归已覆盖独立输出、双行、共享 workspace、三类计数、全命中、边界拒绝与 sticky error。
+- 834 项组合 CPU 回归、10 项设备用例已通过。真实模型的 hidden/indexshare/dual 六种 eager/FULL 配置均已严格匹配。
+- hidden eager/FULL 在 KV 仍加载时断开 HTTP 后，都完成资源释放并继续健康服务。
+- Profile 已确认 eager dual 增加 128 次相关管线调用，并观察到跨流 copy/计算重叠；尚不能完整归因墙钟变化。
+- 下一步：重复无 profiler 测量并分析关键路径；默认保持预取关闭。
+
+## 11. 验收结果
+
+### 11.1 功能验收
+
+2026-11-08 在 GLM-5.2 W4A8C8 reduced checkpoint 上通过：8 个 main layer；FULL/MTP3
+额外使用原始 checkpoint 的真实 MTP 权重，将 layer 78 改名为 8，tensor payload 不变。
+P/D 为独立进程与独立 NPU，每个 role 一张卡，TP/PP/CP1；P eager，D 按表运行。
+这不是完整 78 层模型或原生 RDMA 验收。
+
+每种配置使用同模式、同 checkpoint、同请求顺序的独立 resident golden。
+四个请求的 prompt 分别为 2177、4095、4096、4225 token，每个输出 128 token，逐 token ID 严格匹配。
+最后两个客户端存在实际 `running=1, waiting=1` 队列证据，设备 `max_num_seqs=1`。
+本轮 `prefetch_top_k=256`。
+
+| D 模式 | 预取 | 严格匹配 | hidden GET 描述符 | IndexShare GET 描述符 | native replay |
+| --- | --- | --- | --- | --- | --- |
+| eager / MTP0 | hidden | 4 × 128 | 1254 | 0 | 不适用 |
+| eager / MTP0 | indexshare | 4 × 128 | 0 | 47774 | 不适用 |
+| eager / MTP0 | dual | 4 × 128 | 998 | 47774 | 不适用 |
+| FULL / MTP3 | hidden | 4 × 128 | 1248 | 0 | 已观察到 |
+| FULL / MTP3 | indexshare | 4 × 128 | 0 | 148438 | 已观察到 |
+| FULL / MTP3 | dual | 4 × 128 | 992 | 148438 | 已观察到 |
+
+上述为设备 finalizer 的实际累计；hidden 两行包含正式比较之外的取消/恢复请求，不能据此比较 GET 节省率。
+启用的 pipeline 均有真实 GET，关闭的 pipeline 为零；完成请求的发送/目标读回 component SHA256 全部匹配，
+P/D 无 MemFabric 模块、无传输失败。FULL 真正产生 draft token，但接受数为 0，覆盖拒绝/回退而非接受数大于 0 的模型路径。
+
+分层验证为 834 项 CPU 回归及 10 项 NPU 用例；设备用例覆盖 BF16/C8、rows 1/4、eager/Graph、
+预测 hit/miss 协调、私有 ready、共享 workspace、原生 resident SFA 对照及取消后的 pool 复用。
+本地证据归档为 `benchmarks/sparse_kv_offload/results/kvio_prefetch_20261108`，不随本次代码提交发布。
+原始容器目录为 `/tmp/kvio-prefetch-20261108`。
+
+### 11.2 同步验收
+
+静态 review 与设备/模型功能验收均通过；三类描述符在同一 KVIO 流串行提交，caller-private ready
+在各自消费者前等待完成。三个 FULL 预取配置均有原生 replay 证据。设备 case 的 rows 固定为 1/4，
+replay 改变预测 token 的有效数及描述符数量，覆盖动态预测/有效描述符与重复 replay。
+
+hidden eager/FULL 的独立 HTTP probe 分别在 D 已收 167936 / 251904 字节且 KV 组件未完成时断开。
+两侧各记录一次取消、0 次失败、session 不变；随后分别完成 128-token 健康请求，13 / 15 对 component hash 匹配。
+最终 D active requests/owned blocks 与 P active requests/sessions/progress/cancelled state 全部归零。
+该恢复请求只证明生命周期与字节完整性，不计入四请求 golden 或性能结论。
+
+前序 `test_dsa_kvio_mock_tail.py` 有独立 accepted-tail 边界证据；本轮预取模型实际接受数为 0，
+不把旧用例作为本轮接受数大于 0 的新模型证据。多卡、设备 batching、完整模型和原生传输尚未覆盖。
+
+### 11.3 性能验收
+
+| 场景 | 预取关闭平均 ITL/ms | 预取开启平均 ITL/ms | 相对变化 | 配置 |
+| --- | --- | --- | --- | --- |
+| eager / MTP0 | 34.362792 | 37.594059 | +9.4034% | dual |
+| FULL / MTP3 | 68.214820 | 68.965177 | +1.1000% | hidden |
+| FULL / MTP3 | 68.214820 | 64.980492 | -4.7414% | indexshare |
+| FULL / MTP3 | 68.214820 | 66.186778 | -2.9730% | dual |
+
+这是无 profiler 的单轮四请求观察：Prometheus ITL `sum`/`count` 的前后增量，共 `4 × 127 = 508` 个间隔。
+hidden FULL 由原始增量 `35.034309809983824 s / 508` 换算，不以包含取消/恢复的后续指标计算。
+正值代表变慢；eager MTP0 与 FULL MTP3 不能跨模式比较。
+没有重复轮次/置信区间，也没有真实 RDMA 数据面性能证据；不声明稳定收益或 eager 提升，默认关闭两类预取。
+
+### 11.4 Profile 验收
+
+三组独立侵入式采集均退出成功，每组四请求仍为 `4 × 128` golden 严格匹配。
+仅采集 D 的首条 `2177 prompt × 128 output` 请求；其余三条仍做正式输出比较。
+原始目录分别为 `/tmp/kvio-prefetch-20261108/off-eager-profile-r1`、
+`/tmp/kvio-prefetch-20261108/dual-eager-profile-r1`、
+`/tmp/kvio-prefetch-20261108/dual-full-profile-r1`，不纳入第 11.3 节的收益计时。
+
+下表将 `_copy` 时间区间求并集，再与不同流上选定的 matmul/prolog 等计算 kernel 求交集。
+比例的分母为 copy 时间并集，不是整网时间，也不是所有主路径工作。
+
+| Profile | native task 条数 | copy 次数 | copy union/µs | 有交集的 copy 次数 | 交集 union/µs | 交集占 copy union |
+| --- | --- | --- | --- | --- | --- | --- |
+| off eager/MTP0 | 44814 | 1024 | 6748.746 | 0 | 0 | 0% |
+| dual eager/MTP0 | 48270 | 1152 | 7592.363 | 255 | 2144.487 | 28.245% |
+| dual FULL/MTP3 | 90554 | 1536 | 11194.464 | 113 | 367.827 | 3.286% |
+
+off eager 的 copy 在 stream 41、主计算在 stream 47，但所选计算区间交集为 0，说明分流本身不等于 overlap。
+FULL 的一个实测区间为 stream 11 `_copy [1958879.358,1958885.478] µs`，与 stream 13
+`MatMulV2 [1958877.258,1958883.758] µs` 交集 4.4 µs。
+
+进一步将完整 KVIO 管线的 Plan + Validate + Copy native interval 求并集，
+再与同一 device、不同 stream 上的所选计算区间求交集；该指标包含算法/校验工作，不能称为纯传输 overlap。
+
+| Profile | pipeline task 条数 | pipeline union/µs | 有交集的 pipeline task | 交集 union/µs | 交集占 pipeline union |
+| --- | --- | --- | --- | --- | --- |
+| off eager/MTP0 | 3072 | 1659545.200 | 0 | 0 | 0% |
+| dual eager/MTP0 | 3456 | 1864712.691 | 638 | 54668.193 | 2.9317% |
+| dual FULL/MTP3 | 4608 | 5550570.735 | 880 | 441805.756 | 7.9596% |
+
+eager dual 增加 384 个 pipeline task（12.5%），pipeline 活动时间并集增加 205167.491 µs（12.36%）。
+这同时证明实际并行窗口与额外设备工作；活动时间并集的增量不等于整网墙钟或关键路径增量。
+原始分析分别保存在本地各 profile 目录的 `native-pipeline-overlap.json`。
+
+eager off → dual 的 plan 调用数为 1024 → 1152，增加 12.5%；累计 plan 为
+914.308 → 1026.967 ms，validate 为 738.488 → 830.153 ms，copy 为 6.749 → 7.592 ms。
+单次 plan/validate median 几乎不变，已证实存在额外管线工作。
+FULL/MTP3 的 plan 累计为 4426.315 ms、median 3495.670 µs；validate 为 1113.062 ms、median
+724.275 µs；copy 为 11.194 ms、median 6.060 µs。FULL/MTP3 与 eager/MTP0 不做算子成本横比。
+
+`_copy` 包含零 `io_nums` 调用，GET/PUT 也共用名称，不能按该 kernel 名归因单个 purpose 或有效 GET。
+有效目的分类使用第 11.1 节的设备计数。各 kernel duration 总和不等于关键路径；本轮未证明主路径等待缩短，
+也未证明 CPU bound 或带宽冲突的根因。已证明的范围是所选 kernel 的跨流区间重叠与额外工作数量。
+
+本轮 NPU 验证进程已释放，最终设备状态保存在容器
+`/tmp/kvio-prefetch-20261108/cleanup/npu-smi-final.txt`。
+
+## 12. 最终结论
+
+- 本轮切入点是目标 KV 消费前的独立预测与提前搬运窗口。
+- 模块级依赖通过明确事件汇合；算子级 Gather 保持 plan → GET → completion 串行。
+- 方案保留可关闭开关与 demand 补读，以正式 TopK 和 accepted 边界决定最终消费/提交。
+- eager/FULL 的功能、字节完整性、请求队列和取消后继续服务已通过当前 TP1 reduced-model mock 验收。
+- 默认保持预取关闭：eager 单轮变慢，FULL 的小幅变化尚无重复测量和 profile 归因，不能推广为稳定收益。
+- Profile 证实完整 KVIO 管线及所选 copy/计算区间 overlap，同时 eager dual 增加设备工作；未证明主路径等待改善。
+- 后续先完成重复对照及关键路径归因，再决定是否调节编排；完整模型、多卡和原生 RDMA 需独立验证。

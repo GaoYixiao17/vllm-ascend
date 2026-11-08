@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import make_dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,6 +14,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_prefetch as module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as manager_module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaAttentionInputs
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import estimate_workspace_bytes
 from vllm_ascend.utils import AscendDeviceType
 
 
@@ -95,10 +96,14 @@ def test_group_gathers_use_exact_plan_and_independent_ready_buffers(backend, con
         assert gather.call_count == count
 
 
-def test_partial_capture_joins_auxiliary_work_before_scope_exit():
+@pytest.mark.parametrize("kvio", [False, True])
+def test_partial_capture_joins_auxiliary_work_before_scope_exit(kvio):
     manager, plan = inputs("turbo_lookup")
     context = SimpleNamespace(capturing=True)
     gather = MagicMock()
+    if kvio:
+        manager.kvio_backend = object()
+        manager.gather_kv = gather
     with (
         patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace(dsa_kv_gather=gather))),
         patch.object(module, "get_forward_context", return_value=context),
@@ -118,9 +123,13 @@ def test_partial_capture_joins_auxiliary_work_before_scope_exit():
 
 
 @pytest.mark.parametrize("failed_copy", [0, 1, 2])
-def test_interrupted_group_copy_is_registered_for_pool_reuse(failed_copy):
+@pytest.mark.parametrize("kvio", [False, True])
+def test_interrupted_group_copy_is_registered_for_pool_reuse(failed_copy, kvio):
     manager, plan = inputs("turbo_lookup")
     gather = MagicMock(side_effect=[object()] * failed_copy + [RuntimeError("interrupted")])
+    if kvio:
+        manager.kvio_backend = object()
+        manager.gather_kv = gather
     context = SimpleNamespace(capturing=True)
     with (
         patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace(dsa_kv_gather=gather))),
@@ -164,6 +173,122 @@ def test_prefetch_requires_native_gather():
         module.DsaIndexSharePrefetch(manager)
 
 
+def test_kvio_followers_use_manager_on_prefetch_stream_without_native_gather():
+    manager, plan = inputs("turbo_lookup")
+    plan.common_inputs = DsaAttentionInputs(*(torch.empty(4) for _ in range(6)))
+    manager.kvio_backend = object()
+    plan.membership.fill_(-7)
+    active = []
+    destinations = []
+
+    @contextmanager
+    def stream_context(stream):
+        active.append(stream)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def gather(name, formal_plan, membership, *, consumer_plan, purpose):
+        assert active == [prefetch.stream]
+        assert name in plan.group[1:]
+        assert formal_plan is plan and membership is plan.membership
+        assert purpose == "indexshare"
+        assert consumer_plan.shape == membership.shape
+        assert consumer_plan.data_ptr() != membership.data_ptr()
+        destinations.append(consumer_plan.data_ptr())
+        consumer_plan.copy_(membership.abs())
+        return consumer_plan
+
+    manager.gather_kv = MagicMock(side_effect=gather)
+    with (
+        patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace())),
+        patch.object(module, "get_forward_context", return_value=SimpleNamespace(capturing=False)),
+        patch.object(module.torch_npu.npu, "Stream"),
+        patch.object(module.torch_npu.npu, "stream", side_effect=stream_context),
+        patch.object(module.torch_npu.npu, "current_stream") as current,
+        patch.object(module, "wait_for_kv_layer_from_connector") as connector,
+        patch.object(torch.Tensor, "record_stream") as record_stream,
+    ):
+        prefetch = module.DsaIndexSharePrefetch(manager)
+        done = [object() for _ in plan.group[1:]]
+        prefetch.stream.record_event.side_effect = done
+        assert prefetch.submit_group(plan.group[0], plan) is done[-1]
+        prefetch.stream.wait_event.assert_called_once_with(current.return_value.record_event.return_value)
+        assert record_stream.call_count == 2 + len(plan.common_inputs)
+        assert len(set(destinations)) == len(plan.group) - 1
+        assert [call.args[0] for call in connector.call_args_list] == list(plan.group[1:])
+        for ordinal, name in enumerate(plan.group[1:]):
+            ready = prefetch.consume(name, plan)
+            assert ready.data_ptr() == destinations[ordinal]
+            assert bool((ready == 7).all())
+            current.return_value.wait_event.assert_called_with(done[ordinal])
+        assert bool((plan.membership == -7).all())
+        manager.get_fused_overlap_cpu_kv_inputs.assert_not_called()
+        assert not prefetch.pending
+
+
+def test_kvio_hidden_only_transfer_publishes_completion_on_its_stream():
+    predictor = object.__new__(module.DsaHiddenStatePrefetch)
+    manager, plan = inputs("turbo_lookup", 1)
+    plan.common_inputs = DsaAttentionInputs(*(torch.empty(4) for _ in range(6)))
+    manager.kvio_backend = object()
+    manager.indexshare_prefetch = None
+    manager.plan_backend.set_npu_payload_ready = MagicMock()
+    predictor.manager = manager
+    predictor.stream, predictor.transfer_stream = MagicMock(), MagicMock()
+    predictor.pairs = {"source": "target"}
+    target = module._PredictionTarget(None, 1.0, 0.0, 0, torch.empty_like(plan.membership), None)
+    predictor.targets = {"target": target}
+    plan_ready, payload_ready, source_done = object(), object(), object()
+    predictor.pending = {"target": module._PendingPrediction(None, plan, plan_ready=plan_ready)}
+    active = []
+    operations = []
+
+    @contextmanager
+    def stream_context(stream):
+        active.append(stream)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def gather(name, prediction, membership, *, consumer_plan, purpose):
+        assert active == [predictor.transfer_stream]
+        assert name == "target" and prediction is plan and membership is plan.membership
+        assert consumer_plan.data_ptr() == target.consumer_plan.data_ptr()
+        assert purpose == "hidden_state"
+        operations.append("gather")
+
+    def record_event():
+        assert active == [predictor.transfer_stream]
+        operations.append("completion")
+        return payload_ready
+
+    manager.gather_kv = MagicMock(side_effect=gather)
+    predictor.transfer_stream.record_event.side_effect = record_event
+    with (
+        patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace())),
+        patch.object(module.torch_npu.npu, "stream", side_effect=stream_context),
+        patch.object(module.torch_npu.npu, "current_stream") as current,
+        patch.object(torch.Tensor, "record_stream") as record_stream,
+    ):
+        current.return_value.record_event.return_value = source_done
+        predictor.submit_transfer("source")
+    assert operations == ["gather", "completion"]
+    assert [call.args[0] for call in predictor.transfer_stream.wait_event.call_args_list] == [
+        plan_ready,
+        source_done,
+    ]
+    assert record_stream.call_count == 2 + len(plan.common_inputs)
+    manager.plan_backend.set_npu_payload_ready.assert_called_once_with(plan, payload_ready)
+    manager.get_fused_overlap_cpu_kv_inputs.assert_not_called()
+    predictor.drain()
+    predictor.stream.synchronize.assert_called_once_with()
+    predictor.transfer_stream.synchronize.assert_called_once_with()
+    assert not predictor.pending
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_cache_registration_initializes_optional_prefetch(enabled):
     cache = torch.empty((1, 128, 1, 16), dtype=torch.bfloat16)
@@ -183,6 +308,11 @@ def test_cache_registration_initializes_optional_prefetch(enabled):
         kv_cache_config=SimpleNamespace(num_blocks=1),
     )
     manager._as_cache_tuple.side_effect = tuple
+
+    def initialize_prefetch():
+        manager_module.SparseKVOffloadManager._initialize_npu_prefetch(manager)
+
+    manager._initialize_npu_prefetch.side_effect = initialize_prefetch
     with (
         patch.object(manager_module.torch, "empty"),
         patch.object(manager_module.torch, "zeros"),
@@ -195,6 +325,7 @@ def test_cache_registration_initializes_optional_prefetch(enabled):
         manager_module.SparseKVOffloadManager.register_kv_caches(manager, {"layer.0": (cache,) * 6})
     manager._initialize_npu_lookup_states.assert_called_once_with(cache.device)
     manager._validate_npu_maintain_capability.assert_called_once_with(cache.device)
+    manager._initialize_npu_prefetch.assert_called_once_with()
     assert prefetch.call_count == int(enabled)
     if enabled:
         assert manager.indexshare_prefetch is prefetch.return_value
@@ -206,18 +337,28 @@ def test_private_plan_budget_covers_all_mtp_rows(backend, width):
 
 
 @pytest.mark.parametrize(
-    "backend,width,hidden",
-    [("turbo_lookup", 2096, False), ("fused_lookup_update", 16400, False), ("turbo_lookup", 2096, True)],
+    "backend,width,hidden,kvio",
+    [
+        ("turbo_lookup", 2096, False, False),
+        ("fused_lookup_update", 16400, False, False),
+        ("turbo_lookup", 2096, True, False),
+        ("turbo_lookup", 2096, False, True),
+        ("turbo_lookup", 2096, True, True),
+    ],
 )
-def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
+def test_profile_budget_accounts_for_ready_plans(backend, width, hidden, kvio):
     group = tuple(f"layer.{i}" for i in range(4))
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=65536, hf_text_config=SimpleNamespace(hidden_size=6144)),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
         cache_config=SimpleNamespace(block_size=128),
     )
-    options = SimpleNamespace(
-        lookup_backend=backend, prefetch_indexshare_kv=True, enable_prefetch_with_hidden_states=hidden
+    options = SparseKVOffloadConfig(
+        lookup_backend=backend,
+        prefetch_indexshare_kv=True,
+        enable_prefetch_with_hidden_states=hidden,
+        transfer_backend="kvio" if kvio else "memfabric",
+        kvio_mock=kvio,
     )
     empty = torch.empty
 
@@ -234,7 +375,10 @@ def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
         buffers = manager_module.allocate_kv_offload_topk_profile_buffers(
             {name: SimpleNamespace(store_on_host=True) for name in group}, config, options
         )
-    assert buffers[-2 if hidden else -1][0].numel() == (3 + int(hidden)) * 8 * width * torch.int16.itemsize
+    assert len(buffers) == len(group) + 2 + int(kvio) + int(hidden)
+    assert buffers[-2 if hidden else -1][0].numel() == (3 + int(hidden or kvio)) * 8 * width * torch.int16.itemsize
+    if kvio:
+        assert buffers[len(group) + 1][0].numel() == estimate_workspace_bytes(8, len(group), 2)
 
 
 @pytest.mark.parametrize("exact", [False, True])
@@ -285,7 +429,9 @@ def test_prediction_key_reads_join_before_real_key_writes(captured):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(interrupted):
+@pytest.mark.parametrize("kvio", [False, True])
+def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(interrupted, kvio):
+    """Keep MTP prediction history-only and drain either data plane after an interrupted transfer."""
     predictor = object.__new__(module.DsaHiddenStatePrefetch)
     predictor.pending = {}
     predictor.stream, predictor.transfer_stream = MagicMock(), MagicMock()
@@ -330,6 +476,9 @@ def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(inter
         topk_buffers_k=[torch.empty(1)],
         topk_buffers_v=[torch.empty(0)],
     )
+    if kvio:
+        predictor.manager.kvio_backend = object()
+        predictor.manager.gather_kv = MagicMock()
     context = SimpleNamespace(capturing=False, attn_metadata={"target": metadata})
     candidates = torch.arange(8).view(2, 1, 4)
     hidden = torch.arange(24, dtype=torch.float32).reshape(8, 3)
@@ -341,9 +490,10 @@ def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(inter
         patch.object(module.torch_npu.npu, "stream", return_value=nullcontext()),
         patch.object(module.DsaHiddenStatePrefetch, "_query_lora", return_value=torch.empty(2, 1)),
         patch.object(indexer, "compute_topk", return_value=candidates) as compute_topk,
-        patch.object(module.torch.ops._C_ascend, "dsa_kv_gather", create=True) as gather,
+        patch.object(module.torch.ops._C_ascend, "dsa_kv_gather", create=True) as native_gather,
         patch.object(torch.Tensor, "record_stream"),
     ):
+        gather = predictor.manager.gather_kv if kvio else native_gather
         if interrupted:
             gather.side_effect = RuntimeError("transfer interrupted")
             with pytest.raises(RuntimeError, match="transfer interrupted"):
@@ -363,13 +513,31 @@ def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(inter
     indexer.write_cache.assert_not_called()
     backend._maintain_npu_plan.assert_not_called()
     backend._submit_npu_maintain.assert_not_called()
-    assert gather.call_args.args[1] is plan.membership
-    assert gather.call_args.args[4] is predictor.manager.topk_buffers_k[0]
-    assert gather.call_args.args[9:] == (128, 2080, 32)
+    if kvio:
+        assert gather.call_args.args == ("target", plan, plan.membership)
+        assert gather.call_args.kwargs["consumer_plan"].data_ptr() == target.consumer_plan.data_ptr()
+        assert gather.call_args.kwargs["consumer_plan"].shape == plan.membership.shape
+        assert gather.call_args.kwargs["purpose"] == "hidden_state"
+        native_gather.assert_not_called()
+        predictor.manager.get_fused_overlap_cpu_kv_inputs.assert_not_called()
+        if interrupted:
+            backend.set_npu_payload_ready.assert_not_called()
+        else:
+            backend.set_npu_payload_ready.assert_called_once_with(
+                plan, predictor.transfer_stream.record_event.return_value
+            )
+    else:
+        assert gather.call_args.args[1] is plan.membership
+        assert gather.call_args.args[4] is predictor.manager.topk_buffers_k[0]
+        assert gather.call_args.args[9:] == (128, 2080, 32)
     assert predictor.pending["target"].plan is plan
     indices = backend.prepare_npu_prediction_plan.call_args.args[1]
     torch.testing.assert_close(indices[:, :2], candidates.reshape(2, 4)[:, :2].int())
     assert bool((indices[:, 2:] == -1).all())
+    predictor.drain()
+    predictor.stream.synchronize.assert_called_once_with()
+    predictor.transfer_stream.synchronize.assert_called_once_with()
+    assert not predictor.pending
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
@@ -448,7 +616,8 @@ def test_prediction_selection_reuses_device_dispatch_without_key_writes(quantize
 
 @pytest.mark.parametrize("size", [1, 4])
 @pytest.mark.parametrize("predicted", [False, True])
-def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicted):
+@pytest.mark.parametrize("kvio", [False, True])
+def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicted, kvio):
     manager, plan = inputs("turbo_lookup", size)
     manager.sparse_kv_offload_config = SparseKVOffloadConfig(
         lookup_backend="turbo_lookup",
@@ -456,20 +625,31 @@ def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicte
         enable_prefetch_with_hidden_states=True,
     )
     private = torch.ones_like(plan.membership) if predicted else plan.membership
+    if kvio:
+        manager.kvio_backend = object()
+        manager.gather_kv = MagicMock()
     with (
         patch.object(module.torch_npu.npu, "Stream"),
         patch.object(module.torch.ops._C_ascend, "dsa_kv_gather", create=True) as gather,
     ):
         prefetch = module.DsaIndexSharePrefetch(manager)
         output = prefetch.gather_leader(plan.group[0], plan, private)
-        assert output is gather.return_value
-        args = gather.call_args.args
-        assert args[0] is plan.topk and args[1] is private
-        assert args[8].data_ptr() == prefetch.leader_consumer_plan.data_ptr()
-        assert args[8].data_ptr() != private.data_ptr()
-        assert args[8].shape == plan.membership.shape
-        assert args[2] is plan.common_inputs.stable_prefix_lens
-        assert args[3] is plan.common_inputs.full_kv_block_table
+        if kvio:
+            assert output is manager.gather_kv.return_value
+            assert manager.gather_kv.call_args.args == (plan.group[0], plan, private)
+            ready = manager.gather_kv.call_args.kwargs["consumer_plan"]
+            gather.assert_not_called()
+            manager.get_fused_overlap_cpu_kv_inputs.assert_not_called()
+        else:
+            assert output is gather.return_value
+            args = gather.call_args.args
+            assert args[0] is plan.topk and args[1] is private
+            ready = args[8]
+            assert args[2] is plan.common_inputs.stable_prefix_lens
+            assert args[3] is plan.common_inputs.full_kv_block_table
+        assert ready.data_ptr() == prefetch.leader_consumer_plan.data_ptr()
+        assert ready.data_ptr() != private.data_ptr()
+        assert ready.shape == plan.membership.shape
         if size > 1:
             with pytest.raises(ValueError, match="group leader"):
                 prefetch.gather_leader(plan.group[1], plan, private)
