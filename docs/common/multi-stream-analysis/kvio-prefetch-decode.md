@@ -554,7 +554,7 @@ FULL/MTP3 的 plan 累计为 4426.315 ms、median 3495.670 µs；validate 为 11
 - Profile 证实完整 KVIO 管线及所选 copy/计算区间 overlap，同时 eager dual 增加设备工作；未证明主路径等待改善。
 - 后续先完成重复对照及关键路径归因，再决定是否调节编排；完整模型、多卡和原生 RDMA 需独立验证。
 
-## 12. 功能闭环补充：accepted-tail 描述符 PUT
+## 13. 功能闭环补充：accepted-tail 描述符 PUT
 
 本节补充后续功能闭环，前述预取性能数字保留为对应历史实现的观测，不能作为本次 PUT 的性能结果。
 整网 M0–M4 的流分组与消费者私有 ready plan 不变，M5 改为以下有序提交：
@@ -590,7 +590,7 @@ FULL 模型的 Attention 使用原生 Graph replay，步骤收尾由 manager 提
 
 mock PUT opcode `0x45` 仅为本实现约定，远端段仍是设备内存模拟，不能据此宣称原生 URMA PUT 已验证。
 
-### 12.1 功能验收结果
+### 13.1 功能验收结果
 
 最终代码通过 911 项 CPU 回归、55 项 NPU 回归。设备验证包含 BF16/C8、多请求与不等宽输入、
 换池复用、有效 sampled 宽度 0–4（含 bonus）、Wait 失败保留 dirty，以及相同 Graph 的动态 PUT replay。
