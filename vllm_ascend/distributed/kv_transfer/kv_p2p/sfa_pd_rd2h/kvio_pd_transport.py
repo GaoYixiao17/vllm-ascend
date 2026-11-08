@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Request/reply TCP byte transport for KVIO functional tests, not RDMA."""
 
+import errno
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -20,10 +22,21 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol imp
 )
 
 _POLL_INTERVAL_MS = 50
+_RETRYABLE_NETWORK_ERRORS = frozenset(
+    (errno.ECONNREFUSED, errno.ECONNRESET, errno.ENOTCONN, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH)
+)
 
 
 class TransportError(RuntimeError):
     """Startup, communication, remote handler or shutdown failed."""
+
+
+class RetryableTransportError(TransportError):
+    """Transient communication failure; delivery or ACK may already have occurred.
+
+    Callers may retry only when their request protocol can identify and
+    acknowledge the exact same frame without applying its payload twice.
+    """
 
 
 def _validate_limits(timeout_ms: int, max_header_bytes: int, max_payload_bytes: int) -> None:
@@ -59,7 +72,12 @@ class Sender:
         self.max_header_bytes = max_header_bytes
         self.max_payload_bytes = max_payload_bytes
 
-    def send(self, endpoint: str, header: dict[str, Any], payload: bytes = b"") -> dict[str, Any]:
+    def send(
+        self, endpoint: str, header: dict[str, Any], payload: bytes = b"", *, timeout_ms: int | None = None
+    ) -> dict[str, Any]:
+        timeout = self.timeout_ms if timeout_ms is None else timeout_ms
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ValueError("KVIO send timeout must be a positive integer in milliseconds")
         validate_header(header)
         if not isinstance(payload, bytes):
             raise ProtocolError("KVIO chunk payload must be bytes")
@@ -71,9 +89,14 @@ class Sender:
         context = zmq.Context()
         socket = context.socket(zmq.REQ)
         try:
-            _configure(socket, self.timeout_ms, max(self.max_header_bytes, self.max_payload_bytes))
+            deadline = time.monotonic() + timeout / 1000
+            _configure(socket, timeout, max(self.max_header_bytes, self.max_payload_bytes))
             socket.connect(endpoint)
             socket.send_multipart([encoded, payload])
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                raise RetryableTransportError(f"KVIO chunk timed out after {timeout} ms: {endpoint}")
+            socket.setsockopt(zmq.RCVTIMEO, remaining)
             frames = socket.recv_multipart()
             if len(frames) != 1:
                 raise ProtocolError("KVIO reply must contain exactly one header frame")
@@ -83,10 +106,12 @@ class Sender:
                 raise TransportError(f"KVIO remote error: {reply.get('error', 'unspecified failure')}")
             return reply
         except zmq.Again as exc:
-            raise TransportError(f"KVIO chunk timed out after {self.timeout_ms} ms: {endpoint}") from exc
+            raise RetryableTransportError(f"KVIO chunk timed out after {timeout} ms: {endpoint}") from exc
         except ProtocolError as exc:
             raise TransportError(f"KVIO received an invalid reply: {exc}") from exc
         except zmq.ZMQError as exc:
+            if exc.errno in _RETRYABLE_NETWORK_ERRORS:
+                raise RetryableTransportError(f"KVIO communication interrupted: {endpoint}: {exc}") from exc
             raise TransportError(f"KVIO communication failed: {endpoint}: {exc}") from exc
         finally:
             socket.close(linger=0)

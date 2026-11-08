@@ -17,7 +17,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol imp
     encode_header,
     validate_header,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import Receiver, Sender, TransportError
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import (
+    Receiver,
+    RetryableTransportError,
+    Sender,
+    TransportError,
+)
 
 GENERATION = "a" * 32
 
@@ -140,12 +145,43 @@ def test_sender_timeout_does_not_poison_its_next_request(remote_receiver):
     port = unavailable.bind_to_random_port("tcp://127.0.0.1")
     sender = Sender(timeout_ms=200)
     try:
-        with pytest.raises(TransportError, match="timed out"):
+        with pytest.raises(RetryableTransportError, match="timed out"):
             sender.send(f"tcp://127.0.0.1:{port}", header("timeout"), b"pending")
         assert sender.send(remote_receiver, header("after-timeout"), b"fresh")["status"] == "ACK"
     finally:
         unavailable.close(linger=0)
         context.term()
+
+
+def test_temporary_disconnect_can_reconnect_to_the_same_endpoint():
+    instance = Receiver("127.0.0.1", 0, lambda envelope, payload: {"bytes": len(payload)}).start()
+    endpoint = instance.endpoint
+    port = int(endpoint.rsplit(":", 1)[1])
+    sender = Sender(timeout_ms=2000)
+    assert sender.send(endpoint, header("before-disconnect"), b"one")["bytes"] == 3
+    instance.stop()
+    with pytest.raises(RetryableTransportError, match="after 40 ms"):
+        sender.send(endpoint, header("disconnected"), b"two", timeout_ms=40)
+    with receiver(lambda envelope, payload: {"bytes": len(payload)}, port=port) as restarted:
+        assert restarted.endpoint == endpoint
+        assert sender.send(endpoint, header("after-reconnect"), b"three")["bytes"] == 5
+    assert sender.timeout_ms == 2000  # The short attempt did not change future calls.
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, 0.5])
+def test_per_attempt_timeout_requires_positive_integer(timeout):
+    with pytest.raises(ValueError, match="positive integer"):
+        Sender().send("tcp://127.0.0.1:1", header(), timeout_ms=timeout)
+
+
+def test_remote_handler_error_is_never_classified_as_retryable():
+    def reject(envelope, payload):
+        raise ValueError("layout mismatch")
+
+    with receiver(reject) as instance:
+        with pytest.raises(TransportError, match="layout mismatch") as caught:
+            Sender().send(instance.endpoint, header(), b"bad")
+        assert not isinstance(caught.value, RetryableTransportError)
 
 
 @pytest.mark.parametrize(
@@ -174,7 +210,8 @@ def test_sender_rejects_oversized_header_payload_and_non_bytes():
 
 @contextmanager
 def receiver(handler, **options):
-    instance = Receiver("127.0.0.1", 0, handler, **options).start()
+    port = options.pop("port", 0)
+    instance = Receiver("127.0.0.1", port, handler, **options).start()
     try:
         yield instance
     finally:

@@ -6,6 +6,8 @@ import importlib.util
 import json
 import shlex
 import sys
+import threading
+import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -15,7 +17,8 @@ SCRIPT = Path(__file__).resolve().parents[3] / "benchmarks/sparse_kv_offload/run
 
 
 @pytest.fixture
-def runner():
+def runner(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
     spec = importlib.util.spec_from_file_location("run_online_pd", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -131,6 +134,9 @@ def make_audits(path):
         }
         if role == "decode":
             audit["kvio_get_stats"] = {"get_descriptors": 4}
+            audit.update(active_requests=0, owned_blocks=0)
+        else:
+            audit.update(active_requests=0, sessions=0, progress_entries=0, cancelled_requests=0)
         (path / role / "worker-dp0.json").write_text(json.dumps(audit))
 
 
@@ -394,3 +400,268 @@ def test_resident_reference_whitelist_rejects_arbitrary_memfabric_or_mismatched_
     options.baseline_results.write_text(json.dumps(baseline))
     with pytest.raises(ValueError):
         runner.load_baseline(options)
+
+
+def write_scenarios(options, concurrency=2):
+    options.request_scenarios = options.model.parent / "scenarios.json"
+    source = {
+        "client_concurrency": concurrency,
+        "max_num_seqs": 1,
+        "requests": [
+            {
+                "request_id": f"scenario-{index}",
+                "prompt_tokens": length,
+                "output_tokens": 128,
+                "group": index if index < 2 or concurrency == 1 else 2,
+            }
+            for index, length in enumerate((2177, 4095, 4096, 4225))
+        ],
+    }
+    options.request_scenarios.write_text(json.dumps(source))
+    return source
+
+
+def scenario_baseline(runner, options):
+    baseline = standalone_baseline(options)
+    plan = runner.request_plan(options)
+    baseline["config"].update(
+        prompt_tokens=None, output_tokens=None, rounds=len(plan["requests"]), **runner.plan_provenance(options)
+    )
+    baseline["rounds"] = [
+        {
+            "round": index,
+            **request,
+            "prompt_token_ids": request.get("prompt_token_ids", list(range(request["prompt_tokens"]))),
+            "output_token_ids": list(range(request["output_tokens"])),
+        }
+        for index, request in enumerate(plan["requests"])
+    ]
+    baseline["queue_evidence"] = (
+        []
+        if plan["client_concurrency"] == 1
+        else [
+            {
+                "first": 2,
+                "queued": 3,
+                "group": 2,
+                "running_before_submit": {"running": 1, "waiting": 0},
+                "queue_observed": {"running": 1, "waiting": 1},
+            }
+        ]
+    )
+    options.baseline_results.write_text(json.dumps(baseline))
+    return baseline
+
+
+def test_non_aligned_scenarios_record_actual_client_queue_scope(runner, options):
+    write_scenarios(options)
+    options.prepare_only = True
+    run, config = runner.prepare(options)
+    plan = config["request_scenarios"]
+    assert [request["prompt_tokens"] for request in plan["requests"]] == [2177, 4095, 4096, 4225]
+    assert plan["client_concurrency"] == 2 and plan["max_num_seqs"] == 1
+    assert plan["execution_scope"] == "client_queue_only_device_max_num_seqs_1"
+    assert config["rounds"] == 4 and config["prompt_tokens"] is None
+    assert len(config["request_scenarios_sha256"]) == 64
+    args = config["commands"]["decode"]
+    assert args[args.index("--max-num-seqs") + 1] == "1"
+    assert (run / "config.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["duplicate_id", "group_order", "unsupported_batch", "short", "context", "input_length", "fractional_concurrency"],
+)
+def test_invalid_scenarios_are_rejected_before_launch(runner, options, failure):
+    source = write_scenarios(options)
+    if failure == "duplicate_id":
+        source["requests"][1]["request_id"] = source["requests"][0]["request_id"]
+    elif failure == "group_order":
+        source["requests"][0]["group"] = 1
+    elif failure == "unsupported_batch":
+        source["max_num_seqs"] = 2
+    elif failure == "short":
+        source["requests"][0]["prompt_tokens"] = 2048
+    elif failure == "context":
+        source["requests"][0]["output_tokens"] = 8192
+    elif failure == "input_length":
+        source["requests"][0]["prompt_token_ids"] = [1, 2]
+    else:
+        source["client_concurrency"] = 1.5
+    options.request_scenarios.write_text(json.dumps(source))
+    with pytest.raises(ValueError):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("failure", ["order", "digest", "ids", "group", "prompt_ids", "output_length", "queue"])
+def test_scenario_golden_requires_exact_order_inputs_and_queue_evidence(runner, options, failure):
+    source = write_scenarios(options)
+    source["requests"][0]["prompt_token_ids"] = [7] * 2177
+    options.request_scenarios.write_text(json.dumps(source))
+    baseline = scenario_baseline(runner, options)
+    assert runner.load_baseline(options) == baseline
+    if failure == "order":
+        baseline["config"]["request_scenarios"]["requests"].reverse()
+    elif failure == "digest":
+        baseline["config"]["request_scenarios_sha256"] = "wrong"
+    elif failure == "ids":
+        baseline["rounds"][0]["request_id"] = "other"
+    elif failure == "group":
+        baseline["rounds"][0]["group"] = 2
+    elif failure == "prompt_ids":
+        baseline["rounds"][0]["prompt_token_ids"][0] = 9
+    elif failure == "output_length":
+        baseline["rounds"][0]["output_token_ids"].pop()
+    else:
+        baseline["queue_evidence"] = []
+    options.baseline_results.write_text(json.dumps(baseline))
+    with pytest.raises(ValueError):
+        runner.load_baseline(options)
+
+
+def test_sequential_variable_requests_use_each_measured_prompt_and_limit(runner, options, monkeypatch):
+    write_scenarios(options, concurrency=1)
+    baseline = scenario_baseline(runner, options)
+    run, _ = runner.prepare(options)
+    calls = []
+
+    def post(url, body):
+        number = len(calls)
+        calls.append(body)
+        assert url.endswith(f":{options.proxy_port}/v1/completions")
+        assert body["prompt"] == baseline["rounds"][number]["prompt_token_ids"]
+        return {"choices": [{"token_ids": list(range(body["max_tokens"]))}]}
+
+    monkeypatch.setattr(runner, "post", post)
+    rounds = runner.run_requests(options, run)
+    assert len(rounds) == 4
+    assert [len(call["prompt"]) for call in calls] == [2177, 4095, 4096, 4225]
+    assert json.loads((run / "queue-evidence.json").read_text()) == []
+
+
+def test_ordered_clients_prove_one_running_one_waiting_and_keep_results_ordered(runner, options):
+    write_scenarios(options)
+    plan = runner.request_plan(options)
+    lock, release = threading.Lock(), threading.Event()
+    state, entered, peak = {}, [], 0
+
+    def invoke(number, _):
+        nonlocal peak
+        with lock:
+            entered.append(number)
+            state[number] = "waiting" if state else "running"
+            peak = max(peak, len(state))
+        if number == 2:
+            assert release.wait(2)
+        elif number == 3:
+            deadline = time.monotonic() + 2
+            while True:
+                with lock:
+                    if 2 not in state:
+                        break
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        with lock:
+            state.pop(number)
+        return number
+
+    def metrics():
+        with lock:
+            result = {name: sum(value == name for value in state.values()) for name in ("running", "waiting")}
+            if result["waiting"]:
+                release.set()
+            return result
+
+    records, evidence = runner.run_ordered_requests(plan, invoke, metrics)
+    assert entered == records == [0, 1, 2, 3]
+    assert peak == 2 and not state
+    runner.validate_queue_evidence(plan, evidence)
+    assert [(record["first"], record["queued"]) for record in evidence] == [(2, 3)]
+
+
+def test_fast_requests_cannot_be_misreported_as_verified_queue_overlap(runner, options):
+    write_scenarios(options)
+    with pytest.raises(RuntimeError, match="overlap"):
+        runner.run_ordered_requests(
+            runner.request_plan(options), lambda number, _: number, lambda: {"running": 0, "waiting": 0}
+        )
+
+
+def test_cancelled_partial_hashes_do_not_count_as_successful_payloads(runner, tmp_path):
+    make_audits(tmp_path)
+    for role in ("prefill", "decode"):
+        path = tmp_path / role / "worker-dp0.json"
+        record = json.loads(path.read_text())
+        record["receipts"] = {
+            "healthy": {"status": "complete", "component_hashes": {"healthy/k": "matching"}},
+            "cancelled": {"status": "cancelled", "component_hashes": {"cancelled/k": role}},
+        }
+        path.write_text(json.dumps(record))
+    assert runner.validate_audits(tmp_path, 3)
+    path = tmp_path / "decode/worker-dp0.json"
+    record = json.loads(path.read_text())
+    record["receipts"]["healthy"]["component_hashes"]["healthy/k"] = "different"
+    path.write_text(json.dumps(record))
+    with pytest.raises(RuntimeError, match="hashes differ"):
+        runner.validate_audits(tmp_path, 3)
+
+
+@pytest.mark.parametrize(
+    "role,field",
+    [
+        ("decode", "active_requests"),
+        ("decode", "owned_blocks"),
+        ("prefill", "active_requests"),
+        ("prefill", "sessions"),
+        ("prefill", "progress_entries"),
+        ("prefill", "cancelled_requests"),
+    ],
+)
+def test_finished_http_does_not_hide_retained_worker_resources(runner, tmp_path, role, field):
+    make_audits(tmp_path)
+    path = tmp_path / role / "worker-dp0.json"
+    record = json.loads(path.read_text())
+    record[field] = 1
+    path.write_text(json.dumps(record))
+    with pytest.raises(RuntimeError, match="retained"):
+        runner.validate_audits(tmp_path, 3)
+
+
+def test_clean_audit_boundary_requires_no_remaining_ownership(runner, tmp_path):
+    make_audits(tmp_path)
+    runner.wait_for_clean_audits(tmp_path, timeout=0.1)
+    path = tmp_path / "decode/worker-dp0.json"
+    record = json.loads(path.read_text())
+    record["owned_blocks"] = 1
+    path.write_text(json.dumps(record))
+    with pytest.raises(TimeoutError, match="release"):
+        runner.wait_for_clean_audits(tmp_path, timeout=0.001)
+
+
+def test_benchmark_observer_retains_only_completed_receipts_as_success(runner, tmp_path, monkeypatch):
+    module = ModuleType(runner.WORKER_MODULE)
+
+    class Worker:
+        def __init__(self):
+            self.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+            self.receipts = {
+                "complete": {"status": "complete", "component_hashes": {"complete/k": "digest"}},
+                "cancelled": {"status": "cancelled", "component_hashes": {"cancelled/k": "partial"}},
+            }
+
+        def audit_state(self):
+            return {"receipts": dict(self.receipts), "component_hashes": {}}
+
+        def get_finished(self):
+            self.receipts.clear()
+            return set(), set()
+
+    module.KVIOPDProducerWorker = Worker
+    monkeypatch.setitem(sys.modules, runner.WORKER_MODULE, module)
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    runner.install_online_audit("prefill", tmp_path)
+    worker = Worker()
+    worker.get_finished()
+    audit = json.loads((tmp_path / "worker-dp0.json").read_text())
+    assert audit["completed_component_hashes"] == {"complete/k": "digest"}

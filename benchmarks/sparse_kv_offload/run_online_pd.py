@@ -8,6 +8,7 @@ the real model but is not acceptance of the full 78-layer GLM checkpoint.
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import importlib.abc
@@ -22,6 +23,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from online_pd_cancel_probe import run_cancel_probe
+
 REPO = Path(__file__).resolve().parents[2]
 WORKER_MODULE = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker"
 PROXY = REPO / "examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
@@ -32,6 +35,221 @@ def devices(value):
     if not result or len(set(result)) != len(result) or any(item < 0 for item in result):
         raise ValueError("Device lists must contain distinct nonnegative integers")
     return result
+
+
+def request_plan(options):
+    """Normalize explicit request order without implying device batch support."""
+    path = getattr(options, "request_scenarios", None)
+    source = json.loads(path.read_text()) if path else {}
+    if not isinstance(source, dict) or set(source) - {"requests", "client_concurrency", "max_num_seqs"}:
+        raise ValueError("Request scenarios must contain requests, client_concurrency and max_num_seqs only")
+    concurrency = source.get("client_concurrency", 1)
+    maximum = getattr(options, "max_num_seqs", 1)
+    configured_maximum = source.get("max_num_seqs", maximum)
+    if type(maximum) is not int or maximum != 1 or type(configured_maximum) is not int or configured_maximum != 1:
+        raise ValueError("Online scenarios currently require max_num_seqs=1; client concurrency is queueing only")
+    if type(concurrency) is not int or concurrency not in (1, 2):
+        raise ValueError("client_concurrency must be 1 or 2")
+    entries = (
+        source.get("requests")
+        if path
+        else [
+            {
+                "request_id": f"round-{number}",
+                "prompt_tokens": options.prompt_tokens,
+                "output_tokens": options.output_tokens,
+                "group": number,
+            }
+            for number in range(options.rounds)
+        ]
+    )
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Request scenarios require a nonempty requests list")
+    requests, identifiers, previous_group = [], set(), -1
+    for number, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) - {
+            "request_id",
+            "prompt_tokens",
+            "output_tokens",
+            "prompt_token_ids",
+            "group",
+        }:
+            raise ValueError(
+                "Each request must explicitly describe its id, input/output lengths and optional token IDs/group"
+            )
+        identifier = entry.get("request_id", f"request-{number}")
+        if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+            raise ValueError("Scenario request IDs must be nonempty and unique")
+        identifiers.add(identifier)
+        tokens = entry.get("prompt_token_ids")
+        prompt = entry.get("prompt_tokens", len(tokens) if isinstance(tokens, list) else None)
+        output, group = entry.get("output_tokens", options.output_tokens), entry.get("group", number // concurrency)
+        if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in (prompt, output)):
+            raise ValueError("Scenario prompt/output token lengths must be positive integers")
+        if (
+            isinstance(group, bool)
+            or not isinstance(group, int)
+            or group < 0
+            or group not in (previous_group, previous_group + 1)
+        ):
+            raise ValueError("Scenario groups must be contiguous and ordered from zero")
+        previous_group = group
+        record = {"request_id": identifier, "prompt_tokens": prompt, "output_tokens": output, "group": group}
+        if tokens is not None:
+            if (
+                not isinstance(tokens, list)
+                or len(tokens) != prompt
+                or any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in tokens)
+            ):
+                raise ValueError("Explicit scenario prompt token IDs must exactly match prompt_tokens")
+            record["prompt_token_ids"] = tokens
+        requests.append(record)
+    if concurrency == 2 and not any(a["group"] == b["group"] for a, b in zip(requests, requests[1:])):
+        raise ValueError("Two-client scenarios require at least one group containing multiple requests")
+    return {
+        "schema_version": 1,
+        "max_num_seqs": 1,
+        "client_concurrency": concurrency,
+        "admission_policy": "ordered_running_then_waiting" if concurrency == 2 else "sequential",
+        "execution_scope": "client_queue_only_device_max_num_seqs_1",
+        "requests": requests,
+    }
+
+
+def plan_provenance(options):
+    plan = request_plan(options)
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"request_scenarios": plan, "request_scenarios_sha256": digest}
+
+
+def validate_request_lengths(options, model):
+    plan = request_plan(options)
+    for request in plan["requests"]:
+        if request["prompt_tokens"] <= model.get("index_topk", 2048):
+            raise ValueError("Every prompt must exceed sparse TopK to exercise remote GET")
+        if request["prompt_tokens"] + request["output_tokens"] + options.mtp_tokens >= options.max_model_len:
+            raise ValueError("max-model-len must leave room for every prompt, output and draft tokens")
+    return plan
+
+
+def metric_gauges(url):
+    with urllib.request.urlopen(url, timeout=5) as response:
+        lines = response.read().decode().splitlines()
+    return {
+        name: sum(
+            float(line.rsplit(" ", 1)[1])
+            for line in lines
+            if line.startswith(f"vllm:num_requests_{name}{{") or line.startswith(f"vllm:num_requests_{name} ")
+        )
+        for name in ("running", "waiting")
+    }
+
+
+def run_ordered_requests(plan, invoke, read_metrics=None, *, admission_timeout=30):
+    """Bound client overlap while proving the first request reached D first.
+
+    With device max_num_seqs=1, observe running before submitting its successor,
+    then require waiting while the first future remains incomplete. This
+    verifies queueing; it does not test simultaneous device batch execution.
+    """
+    records, evidence = [None] * len(plan["requests"]), []
+    if plan["client_concurrency"] == 1:
+        for number, request in enumerate(plan["requests"]):
+            records[number] = invoke(number, request)
+        return records, evidence
+    if read_metrics is None:
+        raise ValueError("Concurrent client scenarios require actual Decode metrics")
+
+    def observe(name, pending):
+        deadline = time.monotonic() + admission_timeout
+        while time.monotonic() < deadline:
+            if pending.done():
+                pending.result()
+                raise RuntimeError("Request finished before actual client queue overlap could be proved")
+            gauges = read_metrics()
+            if gauges.get(name, 0) >= 1 and (name != "running" or gauges.get("waiting", 0) == 0):
+                return gauges
+            time.sleep(0.05)
+        raise TimeoutError(f"Decode did not report requests {name}; ordered client overlap is unverified")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        pending, group = [], None
+        for number, request in enumerate(plan["requests"]):
+            if request["group"] != group:
+                for index, future in pending:
+                    records[index] = future.result()
+                pending, group = [], request["group"]
+                deadline = time.monotonic() + admission_timeout
+                while True:
+                    idle = read_metrics()
+                    if idle.get("running", 0) == idle.get("waiting", 0) == 0:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Decode did not become idle before the next ordered group")
+                    time.sleep(0.05)
+            if pending:
+                gauges = observe("running", pending[0][1])
+            future = pool.submit(invoke, number, request)
+            if pending:
+                queued = observe("waiting", pending[0][1])
+                evidence.append(
+                    {
+                        "first": pending[0][0],
+                        "queued": number,
+                        "group": group,
+                        "running_before_submit": gauges,
+                        "queue_observed": queued,
+                    }
+                )
+            pending.append((number, future))
+            if len(pending) == 2:
+                index, first = pending.pop(0)
+                records[index] = first.result()
+        for index, future in pending:
+            records[index] = future.result()
+    return records, evidence
+
+
+def validate_queue_evidence(plan, evidence):
+    expected = [
+        (number - 1, number, request["group"])
+        for number, request in enumerate(plan["requests"])
+        if number and request["group"] == plan["requests"][number - 1]["group"]
+    ]
+    if plan["client_concurrency"] == 1:
+        expected = []
+    if not isinstance(evidence, list) or len(evidence) != len(expected):
+        raise ValueError("Every concurrent scenario pair requires actual running/waiting queue evidence")
+    for record, (first, queued, group) in zip(evidence, expected):
+        if any(record.get(key) != value for key, value in (("first", first), ("queued", queued), ("group", group))):
+            raise ValueError("Queue evidence does not match the exact scenario admission order")
+        running, waiting = record.get("running_before_submit", {}), record.get("queue_observed", {})
+        if running.get("running", 0) < 1 or running.get("waiting", 0) != 0 or waiting.get("waiting", 0) < 1:
+            raise ValueError("Queue evidence must prove running before submission and waiting after it")
+
+
+def request_tokens(request, number, tokenize_url, *, send=None):
+    if "prompt_token_ids" in request:
+        return request["prompt_token_ids"]
+    text = f"Context for request {number}: the answer is seven. " * request["prompt_tokens"]
+    tokens = (post if send is None else send)(tokenize_url, {"model": "kvio-online", "prompt": text})["tokens"][
+        : request["prompt_tokens"]
+    ]
+    if len(tokens) != request["prompt_tokens"]:
+        raise RuntimeError("Tokenizer did not produce the exact scenario prompt length")
+    return tokens
+
+
+def completion_body(request, tokens):
+    return {
+        "model": "kvio-online",
+        "prompt": tokens,
+        "max_tokens": request["output_tokens"],
+        "temperature": 0,
+        "ignore_eos": True,
+        "return_token_ids": True,
+        "stream": False,
+    }
 
 
 def server_arguments(options, role):
@@ -77,7 +295,7 @@ def server_arguments(options, role):
         "--max-model-len",
         str(options.max_model_len),
         "--max-num-seqs",
-        "1",
+        str(getattr(options, "max_num_seqs", 1)),
         "--block-size",
         "128",
         "--max-num-batched-tokens",
@@ -141,6 +359,8 @@ def load_baseline(options):
         return None
     baseline = json.loads(path.read_text())
     config = baseline.get("config", {})
+    plan = request_plan(options)
+    explicit = getattr(options, "request_scenarios", None) is not None
     reference = baseline.get("reference_backend")
     configured_reference = config.get("reference_backend")
     if reference is None and configured_reference is None:
@@ -160,15 +380,17 @@ def load_baseline(options):
         "model_config_sha256": hashlib.sha256((options.model / "config.json").read_bytes()).hexdigest(),
         "mtp_tokens": options.mtp_tokens,
         "decode_eager": options.decode_eager,
-        "prompt_tokens": options.prompt_tokens,
-        "output_tokens": options.output_tokens,
-        "rounds": options.rounds,
+        "prompt_tokens": None if explicit else options.prompt_tokens,
+        "output_tokens": None if explicit else options.output_tokens,
+        "rounds": len(plan["requests"]),
         "max_model_len": options.max_model_len,
         "seed": 1024,
         "kv_cache_dtype": "int8",
         "indexer_kv_dtype": "int8",
         "snapshot_restore": False,
     }
+    if explicit or "request_scenarios" in config:
+        expected.update(plan_provenance(options))
     if (
         not valid_reference
         or baseline.get("status") != "passed"
@@ -178,12 +400,20 @@ def load_baseline(options):
     if not options.decode_eager and baseline.get("native_replay_observed") is not True:
         raise ValueError("Standalone FULL baseline has no actual native replay evidence")
     rounds = baseline.get("rounds", [])
-    if not isinstance(rounds, list) or len(rounds) != options.rounds:
+    if not isinstance(rounds, list) or len(rounds) != len(plan["requests"]):
         raise ValueError("Standalone baseline must contain every complete round")
     for number, record in enumerate(rounds):
+        request = plan["requests"][number]
         if record.get("round") != number:
             raise ValueError("Standalone baseline round indices must be contiguous")
-        for field, length in (("prompt_token_ids", options.prompt_tokens), ("output_token_ids", options.output_tokens)):
+        if (explicit or "request_scenarios" in config) and any(
+            record.get(key) != request[key] for key in ("request_id", "group", "prompt_tokens", "output_tokens")
+        ):
+            raise ValueError("Baseline request identity, order and lengths must match the scenario")
+        for field, length in (
+            ("prompt_token_ids", request["prompt_tokens"]),
+            ("output_token_ids", request["output_tokens"]),
+        ):
             tokens = record.get(field)
             if (
                 not isinstance(tokens, list)
@@ -191,6 +421,10 @@ def load_baseline(options):
                 or any(isinstance(token, bool) or not isinstance(token, int) or token < 0 for token in tokens)
             ):
                 raise ValueError("Standalone baseline contains incomplete or invalid token IDs")
+        if "prompt_token_ids" in request and record["prompt_token_ids"] != request["prompt_token_ids"]:
+            raise ValueError("Baseline prompt token IDs differ from the explicit request scenario")
+    if plan["client_concurrency"] == 2:
+        validate_queue_evidence(plan, baseline.get("queue_evidence", []))
     return baseline
 
 
@@ -222,10 +456,9 @@ def prepare(options):
     model = json.loads((options.model / "config.json").read_text())
     if "GlmMoeDsaForCausalLM" not in model.get("architectures", []):
         raise ValueError("This model runner requires a real GLM DSA checkpoint")
-    if options.prompt_tokens <= model.get("index_topk", 2048):
-        raise ValueError("Prompt must exceed the sparse TopK to exercise remote GET")
-    if options.prompt_tokens + options.output_tokens + options.mtp_tokens >= options.max_model_len:
-        raise ValueError("max-model-len must leave room for prompt, output and draft tokens")
+    plan = validate_request_lengths(options, model)
+    if plan["client_concurrency"] == 2 and (len(prefill_cards) != 1 or len(decode_cards) != 1):
+        raise ValueError("Ordered client queue scenarios currently require one device per role")
     if options.mtp_tokens not in (0, 3):
         raise ValueError("Supported validation stages are no MTP or MTP3")
     if options.mtp_tokens and not model.get("num_nextn_predict_layers"):
@@ -245,9 +478,9 @@ def prepare(options):
         "snapshot_restore": False,
         "mtp_tokens": options.mtp_tokens,
         "decode_eager": options.decode_eager,
-        "prompt_tokens": options.prompt_tokens,
-        "output_tokens": options.output_tokens,
-        "rounds": options.rounds,
+        "prompt_tokens": None if getattr(options, "request_scenarios", None) else options.prompt_tokens,
+        "output_tokens": None if getattr(options, "request_scenarios", None) else options.output_tokens,
+        "rounds": len(plan["requests"]),
         "prefill_batch_tokens": options.prefill_batch_tokens,
         "prefill_devices": list(prefill_cards),
         "decode_devices": list(decode_cards),
@@ -258,6 +491,8 @@ def prepare(options):
         if baseline is not None
         else None,
         "commands": {},
+        "cancel_probe": getattr(options, "cancel_probe", False),
+        **plan_provenance(options),
     }
     for role, cards in (("prefill", prefill_cards), ("decode", decode_cards)):
         boot = run / role / "bootstrap"
@@ -342,6 +577,13 @@ def install_online_audit(role, directory):
             hashes.update(audit.get("component_hashes", {}))
             self._benchmark_component_hashes = hashes
             audit["component_hashes"] = dict(hashes)
+            completed = getattr(self, "_benchmark_completed_component_hashes", {})
+            for record in (before, audit):
+                for receipt in record.get("receipts", {}).values():
+                    if receipt.get("status") == "complete":
+                        completed.update(receipt.get("component_hashes", {}))
+            self._benchmark_completed_component_hashes = completed
+            audit["completed_component_hashes"] = dict(completed)
             audit["memfabric_modules"] = sorted(
                 name
                 for name in tuple(sys.modules)
@@ -390,46 +632,69 @@ def post(url, body, timeout=600):
 
 def run_requests(options, run):
     proxy = f"http://127.0.0.1:{options.proxy_port}"
-    rounds = []
     baseline_path = run / "baseline-input.json"
     if not baseline_path.is_file():
         raise RuntimeError("Online model acceptance requires an explicit measured --baseline-results")
     baseline = json.loads(baseline_path.read_text())
-    for number in range(options.rounds):
-        tokens = baseline["rounds"][number]["prompt_token_ids"]
-        if len(tokens) != options.prompt_tokens:
-            raise RuntimeError("Tokenizer did not produce the requested prompt length")
-        body = {
-            "model": "kvio-online",
-            "prompt": tokens,
-            "max_tokens": options.output_tokens,
-            "temperature": 0,
-            "ignore_eos": True,
-            "return_token_ids": True,
-            "stream": False,
-        }
+    plan = request_plan(options)
+
+    def invoke(number, request):
+        reference = baseline["rounds"][number]
+        tokens = reference["prompt_token_ids"]
         expected = {
-            "choices": [{"token_ids": baseline["rounds"][number]["output_token_ids"]}],
+            "choices": [{"token_ids": reference["output_token_ids"]}],
             "baseline_source": baseline.get("reference_backend", "same_mode_standalone"),
         }
-        actual = post(proxy + "/v1/completions", body)
+        actual = post(proxy + "/v1/completions", completion_body(request, tokens))
         (run / f"round-{number}.json").write_text(
-            json.dumps({"baseline": expected, "online_pd": actual}, indent=2) + "\n"
+            json.dumps({"request": request, "baseline": expected, "online_pd": actual}, indent=2) + "\n"
         )
-        old = expected["choices"][0]["token_ids"]
-        new = actual["choices"][0]["token_ids"]
-        rounds.append(
-            {
-                "round": number,
-                "prompt_tokens": len(tokens),
-                "output_tokens": len(new),
-                "tokens_match": old == new,
-                "first_difference": next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), None),
-            }
-        )
-        if len(new) != options.output_tokens or len(old) != options.output_tokens or old != new:
+        old, new = reference["output_token_ids"], actual["choices"][0]["token_ids"]
+        if len(new) != request["output_tokens"] or len(old) != request["output_tokens"] or old != new:
             raise RuntimeError(f"Online P/D differs from its same-mode reference; see round-{number}.json")
+        return {
+            "round": number,
+            "request_id": request["request_id"],
+            "group": request["group"],
+            "prompt_tokens": len(tokens),
+            "output_tokens": len(new),
+            "tokens_match": True,
+            "first_difference": None,
+        }
+
+    rounds, evidence = run_ordered_requests(
+        plan, invoke, lambda: metric_gauges(f"http://127.0.0.1:{options.decode_port}/metrics")
+    )
+    validate_queue_evidence(plan, evidence)
+    (run / "queue-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
     return rounds
+
+
+def resources_idle(role, record):
+    fields = (
+        ("active_requests", "owned_blocks")
+        if role == "decode"
+        else ("active_requests", "sessions", "progress_entries", "cancelled_requests")
+    )
+    return all(record.get(field) == 0 for field in fields)
+
+
+def wait_for_clean_audits(run, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            records = {
+                role: [json.loads(path.read_text()) for path in (run / role).glob("worker-dp*.json")]
+                for role in ("prefill", "decode")
+            }
+            if all(
+                entries and all(resources_idle(role, record) for record in entries) for role, entries in records.items()
+            ):
+                return
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass  # The worker may be replacing its audit at this boundary.
+        time.sleep(0.05)
+    raise TimeoutError("Online workers did not release request ownership, sessions and progress after HTTP completion")
 
 
 def validate_audits(run, rounds):
@@ -441,13 +706,26 @@ def validate_audits(run, rounds):
             raise RuntimeError(f"Missing {role} audit or MemFabric was loaded")
         if any(record.get("failed", 0) for record in records):
             raise RuntimeError(f"{role} reported an online P/D failure")
+        if any(not resources_idle(role, record) for record in records):
+            raise RuntimeError(f"{role} retained active requests or allocation resources")
         if sum(record.get("complete", 0) for record in records) < rounds or not sum(
             record.get("bytes", 0) for record in records
         ):
             raise RuntimeError(f"{role} did not complete real online payload transfers")
         hashes = {}
         for record in records:
-            for key, digest in record.get("component_hashes", {}).items():
+            if "completed_component_hashes" in record:
+                completed = record["completed_component_hashes"]
+            elif "receipts" in record:
+                completed = {
+                    key: digest
+                    for receipt in record["receipts"].values()
+                    if receipt.get("status") == "complete"
+                    for key, digest in receipt.get("component_hashes", {}).items()
+                }
+            else:
+                completed = record.get("component_hashes", {})
+            for key, digest in completed.items():
                 if key in hashes and hashes[key] != digest:
                     raise RuntimeError(f"Conflicting component hash for {key}")
                 hashes[key] = digest
@@ -500,6 +778,15 @@ def main():
     parser.add_argument("--decode-eager", action="store_true")
     parser.add_argument("--memory-utilization", type=float, default=0.85)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument(
+        "--request-scenarios", type=Path, help="Ordered explicit request lengths/tokens and client queue groups"
+    )
+    parser.add_argument("--max-num-seqs", type=int, default=1, help="Device sequence capacity; only 1 is validated")
+    parser.add_argument(
+        "--cancel-probe",
+        action="store_true",
+        help="After formal requests, cancel an in-flight HTTP load and verify recovery",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     options = parser.parse_args()
     if not options.prepare_only and options.baseline_results is None:
@@ -542,7 +829,9 @@ def main():
                         raise TimeoutError("Online P/D startup timed out")
                     time.sleep(1)
         rounds = run_requests(options, run)
-        audits = validate_audits(run, options.rounds)
+        cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
+        wait_for_clean_audits(run)
+        audits = validate_audits(run, config["rounds"])
         replay_observed = validate_native_replay(run, options.decode_eager)
         result = {
             "status": "passed",
@@ -553,6 +842,10 @@ def main():
             "native_replay_observed": replay_observed,
             "baseline_source": config["baseline_source"],
             "baseline_sha256": config["baseline_sha256"],
+            "request_scenarios": config["request_scenarios"],
+            "request_scenarios_sha256": config["request_scenarios_sha256"],
+            "queue_evidence": json.loads((run / "queue-evidence.json").read_text()),
+            "cancel_probe": cancel_probe,
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     except Exception as error:

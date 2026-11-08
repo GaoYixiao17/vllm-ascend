@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Live P/D worker tests with CPU caches and the real bounded TCP transport."""
 
+import copy
 import threading
 import time
 from types import SimpleNamespace
@@ -235,42 +236,32 @@ def test_cancel_releases_lease_and_rejects_late_generation(peers):
     consumer._handle(old, payload)
     consumer.start_load_kv(d_metadata("new-generation", finished={D_ID}, internal="online" + "N" * 9))
     before = next(iter(consumer._components.values())).tensor.clone()
-    with pytest.raises(RuntimeError, match="stale"):
-        consumer._handle(old, payload)
+    assert consumer._handle(old, payload)["cancelled"] is True
     torch.testing.assert_close(next(iter(consumer._components.values())).tensor, before, rtol=0, atol=0)
     assert consumer.get_finished() == (set(), {D_ID})  # Cancelled async allocation can be freed.
     assert consumer.get_finished() == (set(), set())
 
 
-def test_cancel_during_live_transfer_requires_producer_rebuild(peers):
+def test_cancel_during_live_transfer_does_not_poison_producer(peers):
     producer, consumer, _, _ = peers
     consumer.start_load_kv(d_metadata())
     send(producer, p_metadata(consumer, end=3, final=False))
-    assert consumer.get_finished() == (set(), set())
     before_cancel = {key: component.tensor.clone() for key, component in consumer._components.items()}
-
-    # Cancellation joins the active copy, revokes leases and releases the
-    # scheduler's delayed blocks exactly once, without declaring KV success.
     assert consumer.get_finished({D_ID}) == (set(), {D_ID})
     assert consumer.get_finished() == (set(), set())
-    assert not consumer._requests and not consumer._owners
-
-    # P already holds the OPEN session. Its next DATA sees the cancellation
-    # through the real TCP transport; this is intentionally not a recoverable
-    # cross-peer cancellation handshake in the current implementation.
-    with pytest.raises(module.TransportError, match="not registered"):
-        send(producer, p_metadata(consumer))
+    send(producer, p_metadata(consumer))
     for key, component in consumer._components.items():
         torch.testing.assert_close(component.tensor, before_cancel[key], rtol=0, atol=0)
-    assert consumer.get_finished() == (set(), set())
-    assert consumer._failure is None
-    assert producer.audit_state()["failed"] == 1
+    assert producer.audit_state()["failed"] == 0
+    assert producer.audit_state()["cancelled"] == 1
     assert producer.audit_state()["complete"] == 0
-    for operation in (producer.wait_for_save, lambda: producer.wait_for_layer_reuse(0)):
-        with pytest.raises(RuntimeError, match="source cache reuse is unsafe"):
-            operation()
-    with pytest.raises(RuntimeError, match="source cache reuse is unsafe"):
-        producer.start_load_kv(p_metadata(consumer, generation="new-generation"))
+    producer.wait_for_save()
+    producer.wait_for_layer_reuse(0)
+    producer.get_finished({P_ID})
+    consumer.start_load_kv(d_metadata("next-generation"))
+    send(producer, p_metadata(consumer, generation="next-generation"))
+    assert consumer.get_finished() == (set(), {D_ID})
+    assert producer.audit_state()["complete"] == 1
 
 
 @pytest.mark.parametrize("bad", ["seq", "length", "layout"])
@@ -355,3 +346,368 @@ def test_only_tp_pp_cp1_eager_producer_is_supported():
     unsupported.model_config.enforce_eager = False
     with pytest.raises(ValueError, match="eager"):
         module.KVIOPDProducerWorker(unsupported, layouts(), "p")
+
+
+def test_interleaved_requests_cancel_one_and_finish_other(peers):
+    producer, consumer, _, _ = peers
+    second_d = "other" + "D" * 9
+    second_p = "other" + "P" * 9
+    allocation = d_metadata()
+    allocation.requests.extend(d_metadata("other-generation", main=(0, 4), indexer=(0, 4), internal=second_d).requests)
+    consumer.start_load_kv(allocation)
+    partial = p_metadata(consumer, end=3, final=False)
+    partial.requests[second_p] = copy.copy(partial.requests[P_ID])
+    partial.requests[second_p].kvio_generation = "other-generation"
+    send(producer, partial)
+    assert consumer.get_finished({D_ID}) == (set(), {D_ID})
+    final = p_metadata(consumer)
+    final.requests[second_p] = copy.copy(final.requests[P_ID])
+    final.requests[second_p].kvio_generation = "other-generation"
+    send(producer, final)
+    assert consumer.get_finished() == (set(), {second_d})
+    assert consumer.audit_state()["cancelled"] == producer.audit_state()["cancelled"] == 1
+    assert consumer.audit_state()["complete"] == producer.audit_state()["complete"] == 1
+    assert producer.audit_state()["failed"] == 0
+    producer.get_finished({P_ID, second_p})
+    consumer.get_finished({second_d})
+    assert not producer._progress and not producer._sessions and not producer._request_generations
+    assert not consumer._requests and not consumer._owners
+
+
+def test_cancel_before_open_is_acknowledged_without_writing(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    assert consumer.get_finished({D_ID}) == (set(), {D_ID})
+    send(producer, p_metadata(consumer))
+    assert consumer.audit_state()["bytes"] == producer.audit_state()["bytes"] == 0
+    assert producer.audit_state()["cancelled"] == 1
+    assert producer._failure is None
+
+
+def test_cancel_tombstone_requires_same_bound_producer_session(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    old, payload = frame(consumer)
+    consumer.get_finished({D_ID})
+    assert consumer._handle(old, payload)["cancelled"] is True
+    changed = dict(old, producer_session=producer.session)
+    with pytest.raises(RuntimeError, match="producer session"):
+        consumer._handle(changed, payload)
+    assert consumer._failure is None
+
+
+def test_cancellation_joins_in_flight_copy_before_release(peers):
+    _, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    header, payload = frame(consumer)
+    copying, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+    original_copy = consumer._copy
+    errors = []
+
+    def blocked_copy(*args):
+        copying.set()
+        assert release.wait(2)
+        return original_copy(*args)
+
+    def receive():
+        try:
+            consumer._handle(header, payload)
+        except Exception as error:
+            errors.append(error)
+
+    def cancel():
+        consumer.get_finished({D_ID})
+        cancelled.set()
+
+    with patch.object(consumer, "_copy", side_effect=blocked_copy):
+        receiving = threading.Thread(target=receive)
+        receiving.start()
+        assert copying.wait(1)
+        cancelling = threading.Thread(target=cancel)
+        cancelling.start()
+        assert not cancelled.wait(0.02)
+        release.set()
+        receiving.join(2)
+        cancelling.join(2)
+    assert not errors and cancelled.is_set()
+    assert not receiving.is_alive() and not cancelling.is_alive()
+    assert not consumer._owners
+    assert consumer._handle(header, payload)["cancelled"] is True
+
+
+@pytest.mark.parametrize("last_frame", [False, True], ids=["data", "final-after-cleanup"])
+def test_lost_ack_retries_same_bytes_without_duplicate_copy(peers, last_frame):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    original_send = producer._sender.send
+    lost = []
+    attempts = []
+
+    def lose_ack(endpoint, header, payload=b"", **kwargs):
+        response = original_send(endpoint, header, payload, **kwargs)
+        attempts.append((dict(header), payload))
+        final = all(state.complete == set(consumer._components) for state in consumer._requests.values())
+        if header["op"] == "data" and not lost and (not last_frame or final):
+            lost.append((dict(header), payload))
+            if last_frame:
+                assert consumer.get_finished() == (set(), {D_ID})
+                consumer.get_finished({D_ID})
+            raise module.RetryableTransportError("simulated lost ACK after destination commit")
+        return response
+
+    with patch.object(producer._sender, "send", side_effect=lose_ack):
+        send(producer, p_metadata(consumer))
+    assert len(lost) == 1
+    assert sum(header == lost[0][0] and payload == lost[0][1] for header, payload in attempts) == 2
+    assert producer.audit_state()["retries"] == 1
+    assert consumer.audit_state()["bytes"] == producer.audit_state()["bytes"]
+    assert consumer.audit_state()["component_hashes"] == producer.audit_state()["component_hashes"]
+    assert producer.audit_state()["complete"] == 1
+
+
+@pytest.mark.parametrize("changed", ["payload", "header"])
+def test_same_last_frame_is_acknowledged_again_but_changed_duplicate_is_fatal(peers, changed):
+    _, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    header, payload = frame(consumer)
+    reply = consumer._handle(header, payload)
+    transferred = consumer.audit_state()["bytes"]
+    assert consumer._handle(dict(reversed(list(header.items()))), payload) == reply
+    assert consumer.audit_state()["bytes"] == transferred
+    with pytest.raises(ValueError, match="duplicate"):
+        if changed == "payload":
+            consumer._handle(header, bytes([24]) * len(payload))
+        else:
+            consumer._handle(dict(header, unexpected_field="modified"), payload)
+    with pytest.raises(RuntimeError, match="rebuild engine"):
+        consumer.get_finished()
+
+
+def test_older_than_last_frame_duplicate_is_fatal(peers):
+    _, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    header, payload = frame(consumer)
+    consumer._handle(header, payload)
+    consumer._handle(dict(header, seq=1, start_token=1, end_token=2), payload)
+    with pytest.raises(ValueError, match="duplicate"):
+        consumer._handle(header, payload)
+
+
+def test_transport_retry_budget_exhaustion_keeps_engine_failure(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    original_send = producer._sender.send
+    attempts = []
+
+    def disconnected(endpoint, header, payload=b"", **kwargs):
+        if header["op"] == "open":
+            return original_send(endpoint, header, payload, **kwargs)
+        attempts.append((dict(header), payload, kwargs["timeout_ms"]))
+        raise module.RetryableTransportError("connection interrupted")
+
+    with (
+        patch.object(producer._sender, "send", side_effect=disconnected),
+        pytest.raises(module.RetryableTransportError),
+    ):
+        send(producer, p_metadata(consumer))
+    assert len(attempts) == module._FRAME_RETRY_ATTEMPTS
+    assert all(item[:2] == attempts[0][:2] for item in attempts)
+    with pytest.raises(RuntimeError, match="source cache reuse is unsafe"):
+        producer.wait_for_save()
+
+
+def test_remote_error_is_not_retried(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    with (
+        patch.object(producer._sender, "send", side_effect=module.TransportError("remote ERROR")) as sender,
+        pytest.raises(module.TransportError),
+    ):
+        send(producer, p_metadata(consumer))
+    assert sender.call_count == 1
+    assert producer.audit_state()["retries"] == 0
+
+
+@pytest.mark.parametrize(
+    "change", ["generation", "producer_session", "receiver_session", "flags", "cancelled-type", "pending-type"]
+)
+def test_forged_cancellation_ack_cannot_release_producer_request(peers, change):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    send(producer, p_metadata(consumer, end=3, final=False))
+    consumer.get_finished({D_ID})
+    original_send = producer._sender.send
+
+    def corrupt_reply(*args, **kwargs):
+        response = original_send(*args, **kwargs)
+        if change == "flags":
+            response["pending"] = True
+        elif change == "cancelled-type":
+            response["cancelled"] = 1
+        elif change == "pending-type":
+            response["pending"] = "false"
+        else:
+            response[change] = "forged"
+        return response
+
+    with (
+        patch.object(producer._sender, "send", side_effect=corrupt_reply),
+        pytest.raises(RuntimeError, match="cancellation|flags"),
+    ):
+        send(producer, p_metadata(consumer))
+    assert producer.audit_state()["cancelled"] == 0
+    assert producer.audit_state()["failed"] == 1
+
+
+def test_actual_tcp_ack_timeout_reconnects_and_reacks_without_recopy(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    original_handle = consumer._receiver.handler
+    delayed = []
+
+    def delay_ack(header, payload):
+        reply = original_handle(header, payload)
+        if header["op"] == "data" and not delayed:
+            delayed.append(header)
+            time.sleep(0.15)
+        return reply
+
+    consumer._receiver.handler = delay_ack
+    with patch.object(module, "_FRAME_ATTEMPT_SECONDS", 0.1):
+        send(producer, p_metadata(consumer))
+    assert producer.audit_state()["retries"] == 1
+    assert consumer.get_finished() == (set(), {D_ID})
+    assert consumer.audit_state()["bytes"] == producer.audit_state()["bytes"]
+    assert consumer.audit_state()["component_hashes"] == producer.audit_state()["component_hashes"]
+
+
+def test_receiver_restart_on_same_tcp_endpoint_cannot_rebind_inflight_data(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    send(producer, p_metadata(consumer, end=3, final=False))
+    endpoint = consumer.endpoint
+    consumer._receiver.stop()
+    consumer.session = "restarted-receiver-session"
+    consumer._receiver = module.Receiver(
+        "127.0.0.1", int(endpoint.rsplit(":", 1)[1]), consumer._handle, max_payload_bytes=consumer._chunk_bytes
+    ).start()
+    assert consumer._receiver.endpoint == endpoint
+    with pytest.raises(module.TransportError, match="session is stale"):
+        send(producer, p_metadata(consumer))
+    assert producer.audit_state()["complete"] == 0
+    assert producer.audit_state()["cancelled"] == 0
+    assert producer.audit_state()["retries"] == 0
+    with pytest.raises(RuntimeError, match="source cache reuse is unsafe"):
+        producer.wait_for_save()
+
+
+def test_receiver_session_change_after_pending_open_is_fatal(peers):
+    producer, consumer, _, _ = peers
+    original_send = producer._sender.send
+    replies = []
+
+    def restart_after_pending(*args, **kwargs):
+        response = original_send(*args, **kwargs)
+        replies.append(response)
+        if len(replies) == 1:
+            assert response["pending"] is True
+            consumer.session = "new-receiver-during-open"
+            consumer.start_load_kv(d_metadata())
+        return response
+
+    with (
+        patch.object(producer._sender, "send", side_effect=restart_after_pending),
+        pytest.raises(RuntimeError, match="receiver session changed"),
+    ):
+        send(producer, p_metadata(consumer))
+    assert len(replies) == 2
+    assert producer.audit_state()["complete"] == 0
+    assert producer.audit_state()["failed"] == 1
+
+
+def test_registration_pending_obeys_total_deadline_and_fails_closed(peers):
+    producer, consumer, _, _ = peers
+    producer._timeout = 0.04
+    started = time.monotonic()
+    with pytest.raises(module.TransportError, match="timed out"):
+        send(producer, p_metadata(consumer))
+    assert time.monotonic() - started < 0.5
+    assert producer.audit_state()["complete"] == 0
+    assert producer.audit_state()["failed"] == 1
+
+
+def test_real_tcp_disconnect_without_ack_exhausts_total_deadline(peers):
+    producer, consumer, _, _ = peers
+    consumer.start_load_kv(d_metadata())
+    send(producer, p_metadata(consumer, end=3, final=False))
+    consumer._receiver.stop()
+    producer._timeout = 0.12
+    started = time.monotonic()
+    with (
+        patch.object(module, "_FRAME_ATTEMPT_SECONDS", 0.04),
+        pytest.raises(module.RetryableTransportError),
+    ):
+        send(producer, p_metadata(consumer))
+    assert time.monotonic() - started < 0.5
+    assert producer.audit_state()["complete"] == 0
+    assert producer.audit_state()["failed"] == 1
+    assert producer.audit_state()["retries"] == 2
+
+
+def test_eighty_complete_reuse_cycles_keep_state_bounded_without_cancel_audit(peers):
+    producer, consumer, _, _ = peers
+    oldest = None
+    for cycle in range(80):
+        generation = f"reuse-{cycle}"
+        consumer.start_load_kv(d_metadata(generation))
+        if cycle == 0:
+            original_send = producer._sender.send
+
+            def record(*args, original_send=original_send, **kwargs):
+                nonlocal oldest
+                if args[1]["op"] == "data":
+                    oldest = (dict(args[1]), args[2])
+                return original_send(*args, **kwargs)
+
+            with patch.object(producer._sender, "send", side_effect=record):
+                send(producer, p_metadata(consumer, generation=generation))
+        else:
+            send(producer, p_metadata(consumer, generation=generation))
+        assert consumer.get_finished() == (set(), {D_ID})
+        consumer.get_finished({D_ID})
+        producer.get_finished({P_ID})
+        assert not producer._progress and not producer._hashes and not producer._sessions
+        assert not producer._request_generations and not producer._completed_requests
+        assert not consumer._requests and not consumer._owners
+    assert len(producer._receipts) == len(consumer._receipts) == len(consumer._tombstones) == module._RECEIPT_LIMIT
+    assert producer.audit_state()["cancelled"] == consumer.audit_state()["cancelled"] == 0
+    assert producer.audit_state()["complete"] == consumer.audit_state()["complete"] == 80
+    assert oldest is not None
+    with pytest.raises(RuntimeError, match="not registered"):
+        consumer._handle(*oldest)
+
+
+def test_active_cancelled_requests_survive_more_than_receipt_limit_until_cleanup(peers):
+    producer, consumer, _, _ = peers
+    pending = SimpleNamespace(requests={})
+    count = module._RECEIPT_LIMIT + 8
+    for index in range(count):
+        external, generation = f"cancel-{index}", f"generation-{index}"
+        internal_p, internal_d = external + "P" * 9, external + "D" * 9
+        allocation = d_metadata(generation, internal=internal_d)
+        consumer.start_load_kv(allocation)
+        assert consumer.get_finished({internal_d}) == (set(), {internal_d})
+        request = p_metadata(consumer, generation=generation).requests[P_ID]
+        metadata = SimpleNamespace(requests={internal_p: request})
+        send(producer, metadata)
+        pending.requests[internal_p] = request
+    assert len(producer._cancelled_requests) == count
+    assert len(producer._receipts) == len(consumer._tombstones) == module._RECEIPT_LIMIT
+    # Older D tombstones are now gone, but P must skip every active cancelled
+    # request instead of reopening it during the next layer/model iteration.
+    send(producer, pending)
+    assert producer.audit_state()["failed"] == 0
+    assert producer.audit_state()["cancelled"] == count
+    producer.get_finished(set(pending.requests))
+    assert not producer._request_generations and not producer._cancelled_requests
+    assert not producer._sessions and not producer._progress

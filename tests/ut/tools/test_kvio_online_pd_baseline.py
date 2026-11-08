@@ -96,3 +96,36 @@ def test_collect_keeps_exact_real_prompt_and_output_tokens(baseline, options, mo
     assert result["native_replay_observed"]
     assert "kv_transfer_params" not in requests[1][1]
     assert json.loads((output / "baseline.json").read_text()) == result
+
+
+def test_scenario_baseline_preserves_variable_lengths_and_can_load_as_exact_golden(baseline, options, monkeypatch):
+    options.request_scenarios = options.model.parent / "requests.json"
+    options.request_scenarios.write_text(
+        json.dumps(
+            {
+                "requests": [
+                    {"request_id": f"r-{number}", "prompt_tokens": length, "output_tokens": 128 + number}
+                    for number, length in enumerate((2177, 4095, 4096, 4225))
+                ]
+            }
+        )
+    )
+    output, config = baseline.prepare(options)
+    (output / "decode.log").write_text("Replaying aclgraph\n")
+
+    def post(url, body):
+        return (
+            {"tokens": list(range(6000))}
+            if url.endswith("/tokenize")
+            else {"choices": [{"token_ids": list(range(body["max_tokens"]))}]}
+        )
+
+    monkeypatch.setattr(baseline, "post", post)
+    result = baseline.collect(options, output, config)
+    assert config["rounds"] == 4 and config["prompt_tokens"] is None
+    assert [record["prompt_tokens"] for record in result["rounds"]] == [2177, 4095, 4096, 4225]
+    assert [len(record["output_token_ids"]) for record in result["rounds"]] == [128, 129, 130, 131]
+    assert result["queue_evidence"] == []
+    options.baseline_results = output / "baseline.json"
+    online = importlib.import_module("run_online_pd")
+    assert online.load_baseline(options) == result

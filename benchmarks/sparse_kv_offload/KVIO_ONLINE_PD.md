@@ -146,6 +146,74 @@ python3 benchmarks/sparse_kv_offload/run_online_pd.py \
 Preserve the checkpoint identity, runtime, binding versions, launch commands
 and raw results alongside each completed acceptance report.
 
+## Multiple requests and client queueing
+
+`--request-scenarios /path/to/requests.json` selects explicit request order and
+per-request lengths. It replaces the fixed `--rounds`, `--prompt-tokens` and
+`--output-tokens` workload. For example:
+
+```json
+{
+  "client_concurrency": 2,
+  "max_num_seqs": 1,
+  "requests": [
+    {"request_id": "partial-2177", "prompt_tokens": 2177, "output_tokens": 128, "group": 0},
+    {"request_id": "partial-4095", "prompt_tokens": 4095, "output_tokens": 128, "group": 1},
+    {"request_id": "queued-4096", "prompt_tokens": 4096, "output_tokens": 128, "group": 2},
+    {"request_id": "queued-4225", "prompt_tokens": 4225, "output_tokens": 128, "group": 2}
+  ]
+}
+```
+
+This checks two sequential requests followed by two overlapping clients, with
+one device request executing at a time. It does not validate device batching.
+`--max-num-seqs` currently accepts only 1. Each concurrent group starts after
+Decode becomes idle; the controller observes one running request and zero
+waiting requests before submitting its successor, then requires an actual
+waiting request while its predecessor remains incomplete. Metrics are updated
+from engine outputs, independently of the periodic text-statistics log.
+Unobserved overlap is a failure, including when a request finishes too quickly.
+`queue-evidence.json` records the observed admission pairs and gauges.
+
+Use the identical scenario file for reference collection and KVIO execution.
+The golden includes the normalized scenario and its SHA256, request IDs,
+groups, per-request lengths, exact input/output token IDs and queue evidence.
+Changing order, grouping, concurrency, token IDs or lengths invalidates it.
+An optional `prompt_token_ids` list supplies an exact prompt instead of
+tokenizing generated text; its length must match `prompt_tokens`. Each prompt
+must exceed TopK and leave context space for its output and draft tokens.
+
+Both the standalone diagnostic tool and the temporary resident reference
+wrapper can reuse this scenario format. Acquire the matching resident golden
+first, then run:
+
+```bash
+python3 benchmarks/sparse_kv_offload/run_online_pd.py \
+  --model /path/to/checkpoint --env /path/to/runtime-env.sh \
+  --binding-dir /path/to/matching-torch-extension \
+  --request-scenarios /path/to/requests.json --max-num-seqs 1 \
+  --mtp-tokens 0 --decode-eager \
+  --baseline-results /path/to/scenario-reference/baseline.json \
+  --output /tmp/kvio-online-scenarios
+```
+
+For FULL/MTP3, acquire a separate resident reference with both sides using
+MTP3, then pass `--mtp-tokens 3` and omit `--decode-eager`. Exact token matching
+and native replay evidence remain mandatory.
+
+`--cancel-probe` runs an independent HTTP disconnect/recovery check after all
+formal golden comparisons. It opens a new stream, observes a registered D
+request with nonzero received bytes and incomplete KV components, closes the connection, and waits
+for cancellation and resource release. A healthy request then checks complete
+output length, fresh send/readback hashes, unchanged engine sessions and no
+MemFabric imports. This diagnostic has no token-golden claim and does not
+change the formal reference request history. Results go to `cancel-probe.json`.
+
+Final validation waits for zero active requests and owned blocks on D, and
+zero active requests, sessions, progress entries and active cancellation state
+on P. Only completed receipts contribute successful hash pairs; partial
+cancelled payloads are never counted as completed transfers.
+
 ## Validated results (2026-11-08)
 
 The real eight-main-layer model passed eager online P/D with a 4096-token
@@ -174,6 +242,39 @@ are under `/tmp/kvio-online-acceptance-20261108`. These results establish the
 mock online integration on one card per role. Full 78-layer online P/D,
 multiple-card online validation and native RDMA remain unverified.
 
+## Lifecycle and multi-request acceptance (2026-11-08)
+
+Both eager and FULL/MTP3 passed the four-request scenario above on the real
+eight-main-layer checkpoint (with actual draft weights added for MTP).
+All eight requests, 1024 generated tokens in total, exactly matched separately
+measured same-mode resident references. Each mode recorded actual
+`running=1, waiting=1` client queue evidence; device `max_num_seqs` remained 1.
+
+The FULL HTTP cancellation probe disconnected after observing 251,904 received
+KV bytes while the load was incomplete. Both roles recorded one cancellation,
+zero failures and unchanged sessions, then completed a fresh 128-token request.
+Its 15 successful component send/readback pairs matched. Final active requests,
+D block leases, P sessions, progress and active cancellation state were zero.
+The recovery probe checks lifecycle and byte integrity, with no token-golden
+claim for its additional request. Eager also verified cancellation before the
+first payload, followed by healthy service on the same engines.
+
+The separate two-process NPU fixture passed BF16 and packed C8 with 80 requests
+per dtype, interleaved page mappings, partial-transfer cancellation, generation
+reuse, stale traffic rejection and bounded 64-entry history. Native SFA eager
+and three graph replays matched the existing fresh-source oracle. CPU regression
+covers actual ASGI disconnects, upstream stream closure, dispatch joins, lost
+ACKs, exact-frame retries, network recovery and receiver restart rejection.
+The final combined CPU regression passed 723 tests; scoped CI passed, with
+only the previously documented unrelated failures in full-repository CI.
+
+Local evidence is under
+`benchmarks/sparse_kv_offload/results/kvio_lifecycle_20261108`; raw model runs are
+under `/tmp/kvio-online-scenarios` in the dedicated validation container. All
+NPU processes were released. This remains mock validation on one card per role,
+with MTP acceptance zero on the reduced model; full-model online P/D, device
+batching, native RDMA and MTP acceptance above zero remain outside this evidence.
+
 ## Failure and ownership
 
 Each request carries an allocation generation and producer/receiver session.
@@ -182,13 +283,21 @@ after the destination copy completes. Cancelling a request joins its copy and
 releases its leases before reuse. Old-generation packets cannot write a new
 allocation. A bounded receipt history preserves completed component hashes.
 
-There is no cross-peer cancellation handshake in this first mock. If D cancels
-while P is still sending, D rejects subsequent frames and P fails closed,
-requiring its engine to be rebuilt. D's destination remains protected from
-late writes. Completion-time cleanup does not trigger this failure path.
+The bounded cancellation handshake identifies the request generation and both
+peer sessions. A matching cancellation acknowledgement ends that request on P
+without poisoning unrelated requests. D's destination remains protected from
+late writes. Completed cleanup and explicit cancellation are tracked
+separately; cancelled partial hashes are retained as diagnostic evidence only.
 
-An active transmission failure, discontinuous component, layout mismatch or
-timeout is fatal for that worker. Polling raises an error requiring engine
+Only an identical most-recent frame for a component can be acknowledged again:
+the full header and payload digest must match, without copying or hashing its
+bytes twice. Transient communication failures allow at most three attempts,
+bounded by the request deadline; remote errors and malformed replies are never
+retried. Completed and cancelled generations retain at most 64 terminal records.
+A new receiver session cannot resume an old allocation.
+
+An unrecoverable transmission failure, discontinuous component, layout mismatch
+or exhausted timeout is fatal for that worker. Polling raises an error requiring engine
 rebuild; the implementation does not continue with incomplete KV or rely on
 upstream HMA recompute. A stale-generation packet rejected before touching an
 active request does not poison the new allocation.

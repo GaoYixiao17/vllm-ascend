@@ -94,8 +94,9 @@ import json
 import os
 import sys
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -216,8 +217,14 @@ class ProxyState:
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
             self.metaserver_params.pop(parent_request_id, None)
-            self.metaserver_ready_events.pop(parent_request_id, None)
-            self.metaserver_dispatch_tasks.pop(parent_request_id, None)
+            ready = self.metaserver_ready_events.pop(parent_request_id, None)
+            dispatch = self.metaserver_dispatch_tasks.pop(parent_request_id, None)
+            if ready is not None:
+                ready.set()  # Wake a partial prompt-list rendezvous on abort.
+        if dispatch is not None:
+            if not dispatch.done():
+                dispatch.cancel()  # Closing the P HTTP request propagates abort.
+            await asyncio.gather(dispatch, return_exceptions=True)
 
     def select_prefiller(self, token_count):  # Changed to synchronous
         # No lock needed - entire function is atomic
@@ -379,17 +386,42 @@ def with_cancellation(handler_func):
         request = kwargs["request"]
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
-        done, pending = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        if handler_task in done:
-            return handler_task.result()
-        return None
+        try:
+            done, _ = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
+            if handler_task in done:
+                return handler_task.result()
+            return None
+        finally:
+            for task in (handler_task, cancellation_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(handler_task, cancellation_task, return_exceptions=True)
 
     return wrapper
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """Close upstream HTTP streams and join dispatch before releasing a batch."""
+
+    def __init__(self, *args, cleanup, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # ASGI 2.4 can fail while sending a yielded chunk, leaving the
+            # iterator suspended. Older ASGI versions cancel the stream task.
+            # Cleanup must finish in both cases, including before iteration.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self._cleanup()
 
 
 async def send_request_to_service(
@@ -440,15 +472,24 @@ async def stream_service_response_with_retry(
 ):
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     for attempt in range(1, max_retries + 1):
+        first_chunk_sent = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
-                response.raise_for_status()
-                first_chunk_sent = False
-                async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
-                    yield chunk
+                try:
+                    response.raise_for_status()
+                    async for chunk in response.aiter_bytes():
+                        first_chunk_sent = True
+                        yield chunk
+                finally:
+                    # A disconnect can cancel the pending upstream read inside
+                    # Starlette's task group. HTTPX marks a response closed
+                    # before awaiting its stream close, so protect that await.
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
                 return  # Success, exit after streaming
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            if first_chunk_sent:
+                raise  # Retrying here would duplicate already published tokens.
             if attempt < max_retries:
                 logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
                 await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
@@ -535,70 +576,72 @@ async def _handle_completions(api: str, request: Request):
             try:
                 while retry:
                     retry = False
-                    async for chunk in stream_service_response_with_retry(
+                    stream = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
                         request_id=request_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
-                    ):
-                        try:
-                            chunk_str = chunk.decode("utf-8").strip()
-                        except UnicodeDecodeError:
-                            logger.debug("Skipping chunk: %s", chunk)
-                            yield chunk
-                            continue
-                        if not chunk_str:
-                            continue
-                        if chunk_str.startswith("data: "):
-                            chunk_str = chunk_str[len("data: ") :]
-                        try:
-                            chunk_json = json.loads(chunk_str)
-                        except json.JSONDecodeError:
-                            # if chunk is [done], skip it.
-                            logger.debug("Skipping chunk: %s", chunk_str)
-                            yield chunk
-                            continue
-                        choices = chunk_json.get("choices", [])
-                        if not choices:
-                            yield chunk
-                            continue
+                    )
+                    async with aclosing(stream):
+                        async for chunk in stream:
+                            try:
+                                chunk_str = chunk.decode("utf-8").strip()
+                            except UnicodeDecodeError:
+                                logger.debug("Skipping chunk: %s", chunk)
+                                yield chunk
+                                continue
+                            if not chunk_str:
+                                continue
+                            if chunk_str.startswith("data: "):
+                                chunk_str = chunk_str[len("data: ") :]
+                            try:
+                                chunk_json = json.loads(chunk_str)
+                            except json.JSONDecodeError:
+                                # if chunk is [done], skip it.
+                                logger.debug("Skipping chunk: %s", chunk_str)
+                                yield chunk
+                                continue
+                            choices = chunk_json.get("choices", [])
+                            if not choices:
+                                yield chunk
+                                continue
 
-                        choice = choices[0]
-                        delta = choice.get("delta") or {}
-                        message = choice.get("message") or {}
-                        content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                        generated_token += content
+                            choice = choices[0]
+                            delta = choice.get("delta") or {}
+                            message = choice.get("message") or {}
+                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                            generated_token += content
 
-                        stop_reason = choice.get("stop_reason")
-                        usage = chunk_json.get("usage", {})
-                        completion_tokens = (
-                            (completion_tokens + 1)
-                            if stream_flag
-                            else (completion_tokens + usage.get("completion_tokens"))
-                        )
-                        if stop_reason == "recomputed":
-                            retry = True
-                            retry_count += 1
-                            if chat_flag:
-                                messages[0]["content"] = (
-                                    origin_prompt
-                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                    if isinstance(origin_prompt, list)
-                                    else (origin_prompt or "") + generated_token
-                                )
-                            else:
-                                req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                            break
-                        if retry_count > 0 and not stream_flag:
-                            if chat_flag:
-                                choice["message"]["content"] = generated_token
-                            else:
-                                choice["text"] = generated_token
-                            chunk = json.dumps(chunk_json).encode("utf-8")
-                        yield chunk
+                            stop_reason = choice.get("stop_reason")
+                            usage = chunk_json.get("usage", {})
+                            completion_tokens = (
+                                (completion_tokens + 1)
+                                if stream_flag
+                                else (completion_tokens + usage.get("completion_tokens"))
+                            )
+                            if stop_reason == "recomputed":
+                                retry = True
+                                retry_count += 1
+                                if chat_flag:
+                                    messages[0]["content"] = (
+                                        origin_prompt
+                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
+                                        if isinstance(origin_prompt, list)
+                                        else (origin_prompt or "") + generated_token
+                                    )
+                                else:
+                                    req_data["prompt"] = origin_prompt + generated_token
+                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                break
+                            if retry_count > 0 and not stream_flag:
+                                if chat_flag:
+                                    choice["message"]["content"] = generated_token
+                                else:
+                                    choice["text"] = generated_token
+                                chunk = json.dumps(chunk_json).encode("utf-8")
+                            yield chunk
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -607,15 +650,15 @@ async def _handle_completions(api: str, request: Request):
                     e,
                     request_id,
                 )
-            finally:
-                # After streaming done, release tokens
-                proxy_state.release_decoder(decoder_idx, decoder_score)
-                await proxy_state.cleanup_request_batch(request_id)
+
+        async def cleanup():
+            proxy_state.release_decoder(decoder_idx, decoder_score)
+            await proxy_state.cleanup_request_batch(request_id)
 
         if stream_flag:
-            return StreamingResponse(generate_stream(), media_type="text/event-stream")
+            return _ManagedStreamingResponse(generate_stream(), media_type="text/event-stream", cleanup=cleanup)
         else:
-            return StreamingResponse(generate_stream(), media_type="application/json")
+            return _ManagedStreamingResponse(generate_stream(), media_type="application/json", cleanup=cleanup)
     except Exception as e:
         import traceback
 
@@ -746,7 +789,9 @@ async def metaserver(request: Request):
     if dispatch_task is None:
         await ready_event.wait()
         async with proxy_state.metaserver_lock:
-            dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
+            dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
+        if dispatch_task is None:
+            raise HTTPException(status_code=404, detail="Request was cancelled before prefill dispatch")
 
     try:
         await asyncio.shield(dispatch_task)

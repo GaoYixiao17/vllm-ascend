@@ -24,7 +24,12 @@ import torch
 from vllm.utils.network_utils import get_ip
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol import VERSION
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import Receiver, Sender, TransportError
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import (
+    Receiver,
+    RetryableTransportError,
+    Sender,
+    TransportError,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     get_external_request_id,
     infer_sfa_component_group_ids,
@@ -38,6 +43,8 @@ _DEFAULT_CHUNK_BYTES = 1 << 20
 _MAX_REQUESTS = 1024
 _RECEIPT_LIMIT = 64
 _OPEN_RETRY_SECONDS = 0.01
+_FRAME_RETRY_ATTEMPTS = 3
+_FRAME_ATTEMPT_SECONDS = 2.0
 _LAYER_PATTERN = re.compile(r"layers\.(\d+)")
 
 
@@ -143,6 +150,29 @@ def _fingerprint(components: dict[tuple[str, str], _Component]) -> str:
     return hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest()
 
 
+def _frame_digest(header: dict[str, Any], payload: bytes) -> str:
+    digest = hashlib.sha256(json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    digest.update(payload)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class _FrameReceipt:
+    digest: str
+    reply: dict[str, Any]
+
+
+@dataclass
+class _TerminalRequest:
+    status: str
+    producer_session: str | None
+    recent_frames: dict[tuple[str, str], _FrameReceipt]
+
+
+class _RequestCancelled(Exception):
+    """D acknowledged cancellation of this exact generation and session."""
+
+
 @dataclass
 class _ReceiveRequest:
     internal_id: str
@@ -159,6 +189,7 @@ class _ReceiveRequest:
     reported: bool = False
     hashes: dict[tuple[str, str], Any] = field(default_factory=dict)
     allocation_ready: Any | None = None
+    recent_frames: dict[tuple[str, str], _FrameReceipt] = field(default_factory=dict)
 
 
 class KVIOPDConsumerWorker:
@@ -181,6 +212,7 @@ class KVIOPDConsumerWorker:
         self._owners: dict[tuple[int, int], str] = {}
         self._cancelled_terminal: set[str] = set()
         self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._tombstones: OrderedDict[tuple[str, str], _TerminalRequest] = OrderedDict()
         self._components: dict[tuple[str, str], _Component] = {}
         self._receiver: Receiver | None = None
         self._closed = False
@@ -216,14 +248,43 @@ class KVIOPDConsumerWorker:
     def _cancel(self, internal_ids: set[str]) -> None:
         for external, state in list(self._requests.items()):
             if state.internal_id in internal_ids:
-                self._remember(external, state, "complete" if state.reported else "cancelled")
+                complete = state.reported or len(state.complete) == len(self._components)
+                status = "complete" if complete else "cancelled"
+                if complete and not state.reported:
+                    self._audit["complete"] += 1
+                if not complete:
+                    self._audit["cancelled"] += 1
+                self._remember(external, state, status)
+                self._tombstones[external, state.generation] = _TerminalRequest(
+                    status, state.producer_session, dict(state.recent_frames)
+                )
+                while len(self._tombstones) > _RECEIPT_LIMIT:
+                    self._tombstones.popitem(last=False)
                 self._release(external, state)
                 del self._requests[external]
                 if not state.reported:
                     # Upstream retains cancelled async-load blocks until a
                     # terminal receive signal. The lock has joined any copy.
                     self._cancelled_terminal.add(state.internal_id)
-                self._audit["cancelled"] += 1
+
+    def _terminal_reply(self, tombstone: _TerminalRequest, header: dict[str, Any], payload: bytes) -> dict[str, Any]:
+        opening = header.get("op") == "open"
+        producer_session = header["session"] if opening else header.get("producer_session")
+        if (not opening and header["session"] != self.session) or not producer_session:
+            raise RuntimeError("KVIO P/D terminal session is stale")
+        if tombstone.producer_session is None and opening:
+            tombstone.producer_session = producer_session
+        if producer_session != tombstone.producer_session:
+            raise RuntimeError("KVIO P/D terminal producer session is stale")
+        if tombstone.status == "cancelled":
+            if opening and payload:
+                raise ValueError("KVIO P/D open must not contain payload")
+            return {"cancelled": True, "producer_session": producer_session, "receiver_session": self.session}
+        key = (header.get("layer"), header.get("component"))
+        receipt = tombstone.recent_frames.get(key)
+        if receipt is not None and receipt.digest == _frame_digest(header, payload):
+            return dict(receipt.reply)
+        raise RuntimeError("KVIO P/D completed request received an unknown or modified frame")
 
     def _fail(self, external: str, state: _ReceiveRequest, message: str) -> None:
         if state.failed is None:
@@ -275,6 +336,8 @@ class KVIOPDConsumerWorker:
                     or total <= 0
                 ):
                     raise ValueError("KVIO P/D allocation requires generation and positive prompt token count")
+                if (external, generation) in self._tombstones:
+                    raise RuntimeError("KVIO P/D terminal request generation cannot be reused")
                 main_ids, indexer_ids = list(request.main_block_ids), list(request.indexer_block_ids)
                 existing = self._requests.get(external)
                 if existing is not None:
@@ -351,8 +414,13 @@ class KVIOPDConsumerWorker:
             self._expire()
             self._raise_receive_failure()
             external = header["request_id"]
+            tombstone = self._tombstones.get((external, header["generation"]))
+            if tombstone is not None:
+                return self._terminal_reply(tombstone, header, payload)
             state = self._requests.get(external)
             if state is None:
+                if header.get("op") == "open" and not payload:
+                    return {"pending": True, "receiver_session": self.session}
                 raise RuntimeError("KVIO P/D request is not registered yet")
             if state.generation != header["generation"] or state.failed:
                 raise RuntimeError("KVIO P/D request generation is stale or failed")
@@ -374,11 +442,15 @@ class KVIOPDConsumerWorker:
                 or header.get("producer_session") != state.producer_session
             ):
                 raise RuntimeError("KVIO P/D session is stale")
-            if state.reported or len(state.complete) == len(self._components):
-                raise RuntimeError("KVIO P/D request already completed")
             key = (header["layer"], header["component"])
             try:
                 component = self._components[key]
+                digest = _frame_digest(header, payload)
+                receipt = state.recent_frames.get(key)
+                if receipt is not None and receipt.digest == digest:
+                    return dict(receipt.reply)
+                if state.reported or len(state.complete) == len(self._components):
+                    raise ValueError("KVIO P/D completed request received an unknown or modified frame")
                 sequence = state.sequences.get(key, 0)
                 if header["seq"] != sequence or key in state.complete:
                     raise ValueError("KVIO P/D duplicate or out-of-order component sequence")
@@ -420,7 +492,9 @@ class KVIOPDConsumerWorker:
                 state.covered[key] = end
                 state.sequences[key] = sequence + 1
                 state.deadline = time.monotonic() + self._timeout
-                return {"complete": len(state.complete) == len(self._components)}
+                reply = {"complete": len(state.complete) == len(self._components)}
+                state.recent_frames[key] = _FrameReceipt(digest, reply)
+                return dict(reply)
             except Exception as error:
                 self._fail(external, state, str(error))
                 raise
@@ -485,6 +559,9 @@ class KVIOPDConsumerWorker:
             return {
                 **self._audit,
                 "session": self.session,
+                "active_requests": len(self._requests),
+                "owned_blocks": len(self._owners),
+                "tombstones": len(self._tombstones),
                 "component_hashes": hashes,
                 "receipts": dict(self._receipts),
                 "requests": {
@@ -524,12 +601,13 @@ class KVIOPDProducerWorker:
         self._progress: dict[tuple[str, str, str, str], tuple[int, int, bool]] = {}
         self._hashes: dict[tuple[str, str, str, str], Any] = {}
         self._completed_requests: set[tuple[str, str]] = set()
+        self._cancelled_requests: set[tuple[str, str]] = set()
         self._request_generations: dict[str, str] = {}
         self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._saved_layers: set[str] = set()
         self._failure: Exception | None = None
         self._closed = False
-        self._audit = {"prepared": 0, "complete": 0, "bytes": 0, "failed": 0}
+        self._audit = {"prepared": 0, "complete": 0, "cancelled": 0, "bytes": 0, "failed": 0, "retries": 0}
 
     def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         with self._lock:
@@ -585,23 +663,75 @@ class KVIOPDProducerWorker:
         key = (endpoint, request_id, generation)
         if key not in self._sessions:
             deadline = time.monotonic() + self._timeout
+            observed_session = None
             while True:
-                try:
-                    header = self._header("open", request_id, generation, self.session)
-                    header["layout_fingerprint"] = self.layout_fingerprint
-                    response = self._sender.send(endpoint, header)
-                    session = response.get("receiver_session")
-                    if not isinstance(session, str) or not session:
-                        raise RuntimeError("KVIO P/D receiver did not provide a session")
+                header = self._header("open", request_id, generation, self.session)
+                header["layout_fingerprint"] = self.layout_fingerprint
+                response = self._send_frame(endpoint, header, deadline=deadline)
+                pending, cancelled = self._reply_flags(response)
+                session = response.get("receiver_session")
+                if not isinstance(session, str) or not session:
+                    raise RuntimeError("KVIO P/D receiver did not provide a session")
+                if observed_session is not None and session != observed_session:
+                    raise RuntimeError("KVIO P/D receiver session changed while opening request")
+                observed_session = session
+                if cancelled:
+                    self._accept_cancel(response, header, session)
+                if not pending:
                     self._sessions[key] = session
                     break
-                except TransportError as error:
-                    # Only the idempotent OPEN is retried: the scheduler can
-                    # advertise D before its worker sees the allocation meta.
-                    if "not registered" not in str(error) or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(_OPEN_RETRY_SECONDS)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TransportError("KVIO P/D destination registration timed out")
+                time.sleep(min(_OPEN_RETRY_SECONDS, remaining))
         return self._sessions[key]
+
+    @staticmethod
+    def _reply_flags(response: dict[str, Any]) -> tuple[bool, bool]:
+        pending, cancelled = response.get("pending", False), response.get("cancelled", False)
+        if type(pending) is not bool or type(cancelled) is not bool or (pending and cancelled):
+            raise RuntimeError("KVIO P/D receiver returned invalid lifecycle flags")
+        return pending, cancelled
+
+    def _accept_cancel(self, response: dict[str, Any], header: dict[str, Any], receiver_session: str) -> None:
+        if (
+            response.get("generation") != header["generation"]
+            or response.get("request_id") != header["request_id"]
+            or response.get("session") != header["session"]
+            or response.get("producer_session") != self.session
+            or response.get("receiver_session") != receiver_session
+        ):
+            raise RuntimeError("KVIO P/D cancellation does not match request generation and sessions")
+        request = (header["request_id"], header["generation"])
+        if request not in self._cancelled_requests:
+            # Active cancellations must survive every later layer hook until
+            # scheduler cleanup. Admission bounds this set by _MAX_REQUESTS.
+            self._cancelled_requests.add(request)
+            self._audit["cancelled"] += 1
+        self._remember_request(request, "cancelled")
+        self._clear_request(request)
+        raise _RequestCancelled
+
+    def _send_frame(self, endpoint, header, payload=b"", *, deadline=None):
+        deadline = time.monotonic() + self._timeout if deadline is None else deadline
+        for attempt in range(_FRAME_RETRY_ATTEMPTS):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RetryableTransportError("KVIO P/D frame acknowledgement timed out")
+            timeout_ms = max(1, int(min(remaining, _FRAME_ATTEMPT_SECONDS) * 1000))
+            try:
+                response = self._sender.send(endpoint, header, payload, timeout_ms=timeout_ms)
+                pending, cancelled = self._reply_flags(response)
+                if header["op"] != "open":
+                    if pending:
+                        raise RuntimeError("KVIO P/D pending reply is only valid for OPEN")
+                    if cancelled:
+                        self._accept_cancel(response, header, header["session"])
+                return response
+            except RetryableTransportError:
+                if attempt + 1 == _FRAME_RETRY_ATTEMPTS or time.monotonic() >= deadline:
+                    raise
+                self._audit["retries"] += 1
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, connector_metadata, **kwargs) -> None:
         del kv_layer, kwargs
@@ -622,7 +752,10 @@ class KVIOPDProducerWorker:
                 event.synchronize()
             try:
                 for internal_id, request in connector_metadata.requests.items():
-                    self._send_layer(get_external_request_id(internal_id), request, selected)
+                    try:
+                        self._send_layer(get_external_request_id(internal_id), request, selected)
+                    except _RequestCancelled:
+                        continue
                 self._saved_layers.add(layer)
             except Exception as error:
                 self._failure = error
@@ -633,6 +766,8 @@ class KVIOPDProducerWorker:
         generation = request.kvio_generation
         if not generation:
             raise ValueError("KVIO P/D producer metadata requires a request generation")
+        if (request_id, generation) in self._cancelled_requests:
+            return
         host, port = request.remote_host, request.remote_port
         if (
             not isinstance(host, str)
@@ -684,7 +819,7 @@ class KVIOPDProducerWorker:
                     token_bytes=component.token_bytes,
                     final=final,
                 )
-                self._sender.send(endpoint, header, payload)
+                self._send_frame(endpoint, header, payload)
                 self._hashes.setdefault(progress_key, hashlib.sha256()).update(payload)
                 self._audit["bytes"] += len(payload)
                 start += count
@@ -693,7 +828,7 @@ class KVIOPDProducerWorker:
             if request.chunk_finish and end == prompt and not complete:
                 header = self._header("finish", request_id, generation, session, *key, sequence)
                 header.update(producer_session=self.session, start_token=end, end_token=end, final=True)
-                self._sender.send(endpoint, header)
+                self._send_frame(endpoint, header)
                 sequence += 1
                 complete = True
             self._progress[progress_key] = (start, sequence, complete)
@@ -721,6 +856,18 @@ class KVIOPDProducerWorker:
         with self._lock:
             self._raise_failure()
 
+    def _remember_request(self, request: tuple[str, str], status: str) -> None:
+        key = "/".join(request)
+        hashes = dict(self._receipts.get(key, {}).get("component_hashes", {}))
+        hashes.update({"/".join(key): value.hexdigest() for key, value in self._hashes.items() if key[:2] == request})
+        _retain_receipt(self._receipts, key, {"status": status, "component_hashes": hashes})
+
+    def _clear_request(self, request: tuple[str, str]) -> None:
+        self._progress = {key: value for key, value in self._progress.items() if key[:2] != request}
+        self._hashes = {key: value for key, value in self._hashes.items() if key[:2] != request}
+        self._sessions = {key: value for key, value in self._sessions.items() if key[1:] != request}
+        self._completed_requests.discard(request)
+
     def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
         with self._lock:
             self._raise_failure()
@@ -729,19 +876,12 @@ class KVIOPDProducerWorker:
                 if generation is None:
                     continue
                 request = (get_external_request_id(internal_id), generation)
-                hashes = {"/".join(key): value.hexdigest() for key, value in self._hashes.items() if key[:2] == request}
-                _retain_receipt(
-                    self._receipts,
-                    "/".join(request),
-                    {
-                        "status": "complete" if request in self._completed_requests else "cancelled",
-                        "component_hashes": hashes,
-                    },
-                )
-                self._progress = {key: value for key, value in self._progress.items() if key[:2] != request}
-                self._hashes = {key: value for key, value in self._hashes.items() if key[:2] != request}
-                self._sessions = {key: value for key, value in self._sessions.items() if key[1:] != request}
-                self._completed_requests.discard(request)
+                status = "complete" if request in self._completed_requests else "cancelled"
+                if status == "cancelled" and request not in self._cancelled_requests:
+                    self._audit["cancelled"] += 1
+                self._remember_request(request, status)
+                self._clear_request(request)
+                self._cancelled_requests.discard(request)
             return set(), set()  # Synchronous sends do not retain P blocks.
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -759,6 +899,10 @@ class KVIOPDProducerWorker:
             return {
                 **self._audit,
                 "session": self.session,
+                "active_requests": len(self._request_generations),
+                "sessions": len(self._sessions),
+                "progress_entries": len(self._progress),
+                "cancelled_requests": len(self._cancelled_requests),
                 "components": len(self._components),
                 "sent_components": sum(complete for _, _, complete in self._progress.values()),
                 "component_hashes": hashes,

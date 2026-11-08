@@ -18,7 +18,20 @@ import time
 import urllib.request
 from pathlib import Path
 
-from run_online_pd import REPO, post, server_arguments, validate_native_replay
+from run_online_pd import (
+    REPO,
+    completion_body,
+    metric_gauges,
+    plan_provenance,
+    post,
+    request_plan,
+    request_tokens,
+    run_ordered_requests,
+    server_arguments,
+    validate_native_replay,
+    validate_queue_evidence,
+    validate_request_lengths,
+)
 
 
 def arguments(options):
@@ -56,10 +69,9 @@ def prepare(options):
         raise ValueError("Baseline requires the same real GLM DSA checkpoint")
     if options.mtp_tokens and not model.get("num_nextn_predict_layers"):
         raise ValueError("MTP baseline requires draft layers in the checkpoint")
-    if options.prompt_tokens <= model.get("index_topk", 2048):
-        raise ValueError("Prompt must exceed sparse TopK")
-    if options.prompt_tokens + options.output_tokens + options.mtp_tokens >= options.max_model_len:
-        raise ValueError("max-model-len must leave room for prompt, output and draft tokens")
+    plan = validate_request_lengths(options, model)
+    if plan["client_concurrency"] == 2 and len(options.devices.split(",")) != 1:
+        raise ValueError("Ordered client queue scenarios require a single baseline device")
     if options.env and not options.env.is_file():
         raise ValueError("The runtime environment script must exist")
     if options.binding_dir and not options.binding_dir.is_dir():
@@ -96,9 +108,9 @@ def prepare(options):
         "model_config_sha256": hashlib.sha256((options.model / "config.json").read_bytes()).hexdigest(),
         "mtp_tokens": options.mtp_tokens,
         "decode_eager": options.decode_eager,
-        "prompt_tokens": options.prompt_tokens,
-        "output_tokens": options.output_tokens,
-        "rounds": options.rounds,
+        "prompt_tokens": None if getattr(options, "request_scenarios", None) else options.prompt_tokens,
+        "output_tokens": None if getattr(options, "request_scenarios", None) else options.output_tokens,
+        "rounds": len(plan["requests"]),
         "max_model_len": options.max_model_len,
         "seed": 1024,
         "kv_cache_dtype": "int8",
@@ -107,6 +119,7 @@ def prepare(options):
         "sparse_offload": False,
         "kv_connector": None,
         "command": args,
+        **plan_provenance(options),
     }
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     return output, config
@@ -114,31 +127,27 @@ def prepare(options):
 
 def collect(options, output, config):
     url = f"http://127.0.0.1:{options.port}"
-    rounds = []
-    for number in range(options.rounds):
-        text = f"Context for request {number}: the answer is seven. " * options.prompt_tokens
-        tokens = post(url + "/tokenize", {"model": "kvio-online", "prompt": text})["tokens"][: options.prompt_tokens]
-        if len(tokens) != options.prompt_tokens:
-            raise RuntimeError("Baseline tokenizer did not produce the exact prompt length")
-        response = post(
-            url + "/v1/completions",
-            {
-                "model": "kvio-online",
-                "prompt": tokens,
-                "max_tokens": options.output_tokens,
-                "temperature": 0,
-                "ignore_eos": True,
-                "return_token_ids": True,
-                "stream": False,
-            },
-        )
+    plan = request_plan(options)
+
+    def invoke(number, request):
+        tokens = request_tokens(request, number, url + "/tokenize", send=post)
+        response = post(url + "/v1/completions", completion_body(request, tokens))
         (output / f"round-{number}.json").write_text(json.dumps(response, indent=2) + "\n")
         generated = response["choices"][0]["token_ids"]
-        if len(generated) != options.output_tokens:
+        if len(generated) != request["output_tokens"]:
             raise RuntimeError("Baseline did not produce the exact output length")
-        rounds.append({"round": number, "prompt_token_ids": tokens, "output_token_ids": generated})
+        return {"round": number, **request, "prompt_token_ids": tokens, "output_token_ids": generated}
+
+    rounds, evidence = run_ordered_requests(plan, invoke, lambda: metric_gauges(url + "/metrics"))
+    validate_queue_evidence(plan, evidence)
     replay = validate_native_replay(output, options.decode_eager)
-    result = {"status": "passed", "config": config, "rounds": rounds, "native_replay_observed": replay}
+    result = {
+        "status": "passed",
+        "config": config,
+        "rounds": rounds,
+        "native_replay_observed": replay,
+        "queue_evidence": evidence,
+    }
     (output / "baseline.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -156,6 +165,8 @@ def main():
     parser.add_argument("--prompt-tokens", type=int, default=4096)
     parser.add_argument("--output-tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--request-scenarios", type=Path)
+    parser.add_argument("--max-num-seqs", type=int, default=1)
     parser.add_argument("--mtp-tokens", type=int, default=3)
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--prefill-batch-tokens", type=int, default=1024)
