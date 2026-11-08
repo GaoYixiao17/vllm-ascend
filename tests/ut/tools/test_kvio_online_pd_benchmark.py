@@ -1156,8 +1156,13 @@ def test_unrecognized_negative_draft_tokens_do_not_count_as_padding(runner):
 
 
 def configure_tp2(options):
-    options.tensor_parallel_size = 2
-    options.prefill_devices, options.decode_devices = "0,1", "2,3"
+    return configure_tp(options, 2)
+
+
+def configure_tp(options, size):
+    options.tensor_parallel_size = size
+    options.prefill_devices = ",".join(map(str, range(size)))
+    options.decode_devices = ",".join(map(str, range(size, size * 2)))
     return options
 
 
@@ -1170,12 +1175,12 @@ def tp2_execution_fixture(topology, rounds):
                 {
                     "data_parallel_rank": 0,
                     "tensor_parallel_rank": tp,
-                    "tensor_parallel_size": 2,
+                    "tensor_parallel_size": topology["tensor_parallel_size"],
                     "data_parallel_size": 1,
                     "request_ids": identifiers,
                     "completed_forward_steps": len(rounds),
                 }
-                for tp in range(2)
+                for tp in range(topology["tensor_parallel_size"])
             ]
             for role in ("prefill", "decode")
         },
@@ -1195,8 +1200,8 @@ def tp2_native_replay_fixture(topology, rounds):
     }
 
 
-def tp2_baseline(runner, options):
-    configure_tp2(options)
+def tp2_baseline(runner, options, *, tp_size=2):
+    configure_tp(options, tp_size)
     options.rounds = 1
     baseline = resident_baseline(options)
     topology = runner.parallel_topology(options)
@@ -1283,17 +1288,17 @@ def test_tp2_golden_rejects_wrong_parallelism_or_incomplete_tp_group(runner, opt
         runner.load_baseline(options)
 
 
-def make_tp2_audits(path):
+def make_tp2_audits(path, *, tp_size=2):
     for role in ("prefill", "decode"):
         (path / role).mkdir()
-        for tp in range(2):
+        for tp in range(tp_size):
             hashes = {"request/gen/0/indexer": f"indexer-tp{tp}", "request/gen/0/scale": f"scale-tp{tp}"}
             if tp == 0:
                 hashes.update({"request/gen/0/k": "main-k", "request/gen/0/v": "main-v"})
             audit = {
                 "data_parallel_rank": 0,
                 "tensor_parallel_rank": tp,
-                "tensor_parallel_size": 2,
+                "tensor_parallel_size": tp_size,
                 "data_parallel_size": 1,
                 "memfabric_modules": [],
                 "complete": 1,
@@ -1756,3 +1761,173 @@ def test_native_observer_counts_successful_graph_replay_inside_completed_formal_
         ]
     else:
         assert not row["native_graph_replays"]
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("mode", [0, 3])
+@pytest.mark.parametrize("eager", [False, True])
+def test_scaled_tp_commands_keep_symmetric_dp1_and_matching_compilation(runner, options, tp_size, mode, eager):
+    configure_tp(options, tp_size)
+    options.compilation_mode, options.decode_eager, options.prepare_only = mode, eager, True
+    run, config = runner.prepare(options)
+    topology = config["parallel_topology"]
+    assert topology["tensor_parallel_size"] == tp_size
+    for role in ("prefill", "decode"):
+        assert topology[f"{role}_data_parallel_size"] == 1
+        assert topology[f"{role}_expert_parallel_size"] == tp_size
+        command = config["commands"][role]
+        assert command[command.index("--tensor-parallel-size") + 1] == str(tp_size)
+        assert command[command.index("--data-parallel-size") + 1] == "1"
+        assert ("--enforce-eager" in command) == (role == "prefill" or eager)
+    decoder = config["commands"]["decode"]
+    graph = json.loads(decoder[decoder.index("--compilation-config") + 1])
+    assert graph["mode"] == mode and graph["cudagraph_mode"] == ("NONE" if eager else "FULL_DECODE_ONLY")
+    assert f"native_replay={not eager!r}" in (run / "decode/bootstrap/sitecustomize.py").read_text()
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("failure", ["extra_dp", "missing_card", "mtp", "batch", "hidden", "indexshare"])
+def test_scaled_tp_rejects_asymmetric_or_unverified_combinations(runner, options, tp_size, failure):
+    configure_tp(options, tp_size)
+    if failure == "extra_dp":
+        options.decode_devices = ",".join(map(str, range(tp_size, 3 * tp_size)))
+    elif failure == "missing_card":
+        options.decode_devices = ",".join(map(str, range(tp_size, 2 * tp_size - 1)))
+    elif failure == "mtp":
+        options.mtp_tokens = 3
+    elif failure == "batch":
+        options.max_num_seqs = 2
+    else:
+        setattr(options, "hidden_state_prefetch" if failure == "hidden" else "indexshare_prefetch", True)
+    with pytest.raises(ValueError):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("failure", ["http", "proxy", "worker", "dp", "other_role", "overflow"])
+def test_all_rank_connector_port_ranges_are_reserved(runner, options, tp_size, failure):
+    configure_tp(options, tp_size)
+    last_port = options.decode_kv_port + tp_size - 1
+    if failure == "http":
+        options.prefill_port = last_port
+    elif failure == "proxy":
+        options.proxy_port = last_port
+    elif failure == "worker":
+        options.prefill_worker_port = last_port
+    elif failure == "dp":
+        options.decode_dp_port = last_port
+    elif failure == "other_role":
+        options.prefill_kv_port = last_port
+    else:
+        options.decode_kv_port = 65536 - tp_size + 1
+    with pytest.raises(ValueError, match="ports"):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("mode", [0, 3])
+def test_scaled_tp_full_reference_requires_all_rank_native_replays(runner, options, tmp_path, tp_size, mode):
+    options.decode_eager, options.compilation_mode = False, mode
+    baseline = tp2_baseline(runner, options, tp_size=tp_size)
+    baseline["config"]["compilation_mode"] = mode
+    options.baseline_results.write_text(json.dumps(baseline))
+    assert runner.load_baseline(options) == baseline
+    topology, rounds = baseline["config"]["parallel_topology"], baseline["rounds"]
+    forwards = tmp_path / "forwards"
+    forwards.mkdir()
+    write_tp2_forward_fixture(forwards, topology, rounds)
+    replay = runner.collect_tp_native_replay_evidence(forwards, topology, rounds)
+    assert len(replay["decode"]) == tp_size
+    assert all(row["native_replay_calls"] > 0 for row in replay["decode"])
+    baseline["tp_native_replay_evidence"]["decode"][-1]["request_ids"] = ["cmpl-warmup-0"]
+    options.baseline_results.write_text(json.dumps(baseline))
+    with pytest.raises(ValueError, match="Every Decode TP rank"):
+        runner.load_baseline(options)
+    (forwards / "decode" / f"tp-forwards-dp0-tp{tp_size - 1}.jsonl").unlink()
+    with pytest.raises(ValueError, match="every DP/TP rank"):
+        runner.collect_tp_native_replay_evidence(forwards, topology, rounds)
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("failure", ["tp", "dp", "ep", "mode", "missing_forward"])
+def test_scaled_tp_reference_provenance_is_exact(runner, options, tp_size, failure):
+    options.decode_eager, options.compilation_mode = False, 0
+    baseline = tp2_baseline(runner, options, tp_size=tp_size)
+    baseline["config"]["compilation_mode"] = 0
+    topology = baseline["config"]["parallel_topology"]
+    if failure == "tp":
+        topology["tensor_parallel_size"] = 2
+    elif failure == "dp":
+        topology["decode_data_parallel_size"] = 2
+    elif failure == "ep":
+        topology["decode_expert_parallel_size"] = 2
+    elif failure == "mode":
+        baseline["config"]["compilation_mode"] = 3
+    else:
+        baseline["tp_execution_evidence"]["roles"]["prefill"].pop()
+    options.baseline_results.write_text(json.dumps(baseline))
+    with pytest.raises(ValueError):
+        runner.load_baseline(options)
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+def test_scaled_tp_cli_accepts_explicit_native_full_configuration(runner, options, monkeypatch, tp_size):
+    configure_tp(options, tp_size)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--model",
+            str(options.model),
+            "--output",
+            str(options.output),
+            "--tensor-parallel-size",
+            str(tp_size),
+            "--prefill-devices",
+            options.prefill_devices,
+            "--decode-devices",
+            options.decode_devices,
+            "--compilation-mode",
+            "0",
+            "--prepare-only",
+        ],
+    )
+    runner.main()
+    config = json.loads((options.output / "config.json").read_text())
+    assert config["parallel_topology"]["tensor_parallel_size"] == tp_size
+    assert config["compilation_mode"] == 0 and config["decode_eager"] is False
+    assert not (options.output / "prefill.pid").exists()
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("failure", ["missing_rank", "hash", "inode", "nonowner_put", "zero_get", "owner_main"])
+def test_scaled_tp_cannot_hide_one_rank_failure_in_totals(runner, options, tmp_path, tp_size, failure):
+    configure_tp(options, tp_size)
+    make_tp2_audits(tmp_path, tp_size=tp_size)
+    topology = runner.parallel_topology(options)
+    audits = runner.validate_audits(tmp_path, 1, topology=topology)
+    assert len(audits["decode"]) == tp_size
+    assert runner.validate_put_evidence(audits, topology=topology)["put_bytes"] == 128
+    path = tmp_path / "decode" / f"worker-dp0-tp{tp_size - 1}.json"
+    audit = json.loads(path.read_text())
+    if failure == "missing_rank":
+        path.unlink()
+    elif failure == "hash":
+        audit["component_hashes"]["request/gen/0/indexer"] = "wrong-last-rank"
+    elif failure == "inode":
+        audit["shared_store_identity"]["st_ino"] += 1
+    elif failure == "nonowner_put":
+        audit["kvio_get_stats"].update(put_calls=1, put_descriptors=1, put_bytes=64)
+    elif failure == "zero_get":
+        audit["kvio_get_stats"]["get_descriptors"] = 0
+    else:
+        path = tmp_path / "decode/worker-dp0-tp0.json"
+        audit = json.loads(path.read_text())
+        audit["component_hashes"].pop("request/gen/0/k")
+    if failure != "missing_rank":
+        path.write_text(json.dumps(audit))
+    with pytest.raises(RuntimeError):
+        runner.validate_audits(tmp_path, 1, topology=topology)

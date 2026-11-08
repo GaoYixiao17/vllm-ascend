@@ -88,8 +88,10 @@ def _views(store, packed):
 
 
 class _TPCase:
-    def __init__(self, rank, store, packed):
+    def __init__(self, rank, store, packed, world_size=WORLD_SIZE, failure_rank=None):
         self.rank, self.store, self.packed = rank, store, packed
+        self.world_size = world_size
+        self.failure_rank = world_size - 1 if failure_rank is None else failure_rank
         self.device = torch.device(f"npu:{rank}")
         self.dtype, self.widths, _ = _layout(packed)
         self.keys = [
@@ -103,7 +105,7 @@ class _TPCase:
             list(NAMES), self.keys, self.values, host_keys, host_values, POOLS, shared_store=store
         )
         manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-        manager.tp_rank, manager.tp_size, manager.block_size = rank, WORLD_SIZE, PAGE
+        manager.tp_rank, manager.tp_size, manager.block_size = rank, world_size, PAGE
         manager.tp_group = SimpleNamespace(cpu_group=dist.group.WORLD)
         manager.num_layers, manager.npu_pool_capacity = len(NAMES), POOLS
         manager.offload_layer_names = list(NAMES)
@@ -254,7 +256,7 @@ class _TPCase:
         before = manager.tail_dirty.cpu().clone()
         stats_before = backend.stats
         manager.tail_writeback_done = None
-        if self.rank == 1:
+        if self.rank == self.failure_rank:
             manager.tail_host_blocks[0, 0] = REMOTE_PAGES + 7
         original_transfer = backend.primitive.transfer
         submitted = []
@@ -264,7 +266,7 @@ class _TPCase:
             return original_transfer(opcode)
 
         with patch.object(backend.primitive, "transfer", side_effect=transfer):
-            with pytest.raises(RuntimeError, match="KVIO TP2.*group"):
+            with pytest.raises(RuntimeError, match=f"KVIO TP{self.world_size}.*group"):
                 manager.writeback_completed_blocks(self.common, self.sampled)
             torch.npu.synchronize(self.device)
             torch.testing.assert_close(manager.tail_dirty.cpu(), before)
@@ -274,20 +276,20 @@ class _TPCase:
             attempts = len(submitted)
             # Fix the input; the poisoned context must still block every rank.
             manager.tail_host_blocks.copy_(torch.tensor(HOST_BLOCKS, dtype=torch.int32, device=self.device))
-            with pytest.raises(RuntimeError, match="KVIO TP2.*group"):
+            with pytest.raises(RuntimeError, match=f"KVIO TP{self.world_size}.*group"):
                 manager.writeback_completed_blocks(self.common, self.sampled)
             assert backend.error_code() == first_code
             assert len(submitted) == attempts
             assert manager.tail_writeback_done is None
             torch.testing.assert_close(manager.tail_dirty.cpu(), before)
-        statuses = [None] * WORLD_SIZE
+        statuses = [None] * self.world_size
         dist.all_gather_object(statuses, backend.error_code())
         assert len(set(statuses)) == 1
         for metric in ("put_calls", "put_descriptors", "put_bytes"):
             assert backend.stats[metric] == stats_before[metric]
 
 
-def _worker(rank, rendezvous, path, packed, result_queue):
+def _worker(rank, rendezvous, path, packed, result_queue, world_size=WORLD_SIZE, failure_rank=None):
     store, case = None, None
     result = {"rank": rank, "passed": False}
     try:
@@ -296,16 +298,16 @@ def _worker(rank, rendezvous, path, packed, result_queue):
             "gloo",
             init_method=f"file://{rendezvous}",
             rank=rank,
-            world_size=WORLD_SIZE,
+            world_size=world_size,
             timeout=timedelta(seconds=GROUP_TIMEOUT),
         )
         _, _, nbytes = _layout(packed)
         if rank == 0:
             store = KVIOSharedStore.create(path, nbytes, device=f"npu:{rank}")
         dist.barrier()
-        if rank == 1:
+        if rank != 0:
             store = KVIOSharedStore.attach(path, nbytes, device=f"npu:{rank}")
-        identities = [None] * WORLD_SIZE
+        identities = [None] * world_size
         dist.all_gather_object(identities, store.audit_identity)
         assert len({(entry["st_dev"], entry["st_ino"], entry["size"]) for entry in identities}) == 1
         assert all(entry["payload_bytes"] == nbytes for entry in identities)
@@ -313,7 +315,7 @@ def _worker(rank, rendezvous, path, packed, result_queue):
             Path(path).unlink()
         dist.barrier()
         assert not Path(path).exists()
-        case = _TPCase(rank, store, packed)
+        case = _TPCase(rank, store, packed, world_size, failure_rank)
         assert case.backend.remote_pool.device.type == "cpu"
         assert case.backend.remote_pool.data_ptr() == store.tensor.data_ptr()
         case.cpu_write(phase=0)
@@ -331,7 +333,7 @@ def _worker(rank, rendezvous, path, packed, result_queue):
         result.update(passed=True, identity=store.audit_identity, put_calls=case.put_calls)
     except Exception:
         result["error"] = traceback.format_exc()
-        print(f"KVIO TP2 rank {rank} failed:\n{result['error']}", flush=True)
+        print(f"KVIO TP{world_size} rank {rank} failed:\n{result['error']}", flush=True)
     finally:
         try:
             if case is not None:
@@ -360,16 +362,28 @@ def _worker(rank, rendezvous, path, packed, result_queue):
 
 @pytest.mark.parametrize("packed", [False, True], ids=["bf16-k-rope", "c8-packed"])
 def test_kvio_tp2_shared_store_owner_put_and_peer_failure(tmp_path, packed):
+    _run_workers(tmp_path, packed)
+
+
+def _run_workers(tmp_path, packed, *, world_size=WORLD_SIZE, failure_rank=None, worker=_worker):
     """Use independent processes and real collectives, with bounded shutdown."""
+    if world_size not in (2, 4, 8):
+        raise ValueError("Device fixtures require TP2, TP4 or TP8")
+    failure_rank = world_size - 1 if failure_rank is None else failure_rank
+    if type(failure_rank) is not int or not 0 < failure_rank < world_size:
+        raise ValueError("Failure injection must target a nonowner rank")
     context = mp.get_context("spawn")
     result_queue = context.Queue()
     path, rendezvous = tmp_path / "cold.kv", tmp_path / "gloo"
     processes = [
-        context.Process(target=_worker, args=(rank, str(rendezvous), str(path), packed, result_queue))
-        for rank in range(WORLD_SIZE)
+        context.Process(
+            target=worker,
+            args=(rank, str(rendezvous), str(path), packed, result_queue, world_size, failure_rank),
+        )
+        for rank in range(world_size)
     ]
     results = []
-    deadline = time.monotonic() + WORKER_TIMEOUT
+    deadline = time.monotonic() + max(WORKER_TIMEOUT, GROUP_TIMEOUT * world_size)
     try:
         for process in processes:
             process.start()
@@ -378,14 +392,15 @@ def test_kvio_tp2_shared_store_owner_put_and_peer_failure(tmp_path, packed):
                 results.append(result_queue.get(timeout=max(1, deadline - time.monotonic())))
         except queue.Empty:
             pytest.fail(
-                f"KVIO TP2 workers timed out; exits={[process.exitcode for process in processes]}, results={results}"
+                f"KVIO TP{world_size} workers timed out; "
+                f"exits={[process.exitcode for process in processes]}, results={results}"
             )
         for process in processes:
             process.join(timeout=30)
         assert all(process.exitcode == 0 for process in processes), results
         if not all(result["passed"] for result in results):
             pytest.fail("\n\n".join(json.dumps(result, indent=2) for result in results), pytrace=False)
-        assert {result["rank"] for result in results} == {0, 1}
+        assert {result["rank"] for result in results} == set(range(world_size))
         assert len({(r["identity"]["st_dev"], r["identity"]["st_ino"], r["identity"]["size"]) for r in results}) == 1
         assert not path.exists(), "shared segment path must not remain after detach"
     finally:

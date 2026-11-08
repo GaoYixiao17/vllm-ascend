@@ -45,6 +45,7 @@ from online_pd_topology import (
 REPO = Path(__file__).resolve().parents[2]
 WORKER_MODULE = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker"
 PROXY = REPO / "examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
+SUPPORTED_TENSOR_PARALLEL_SIZES = (1, 2, 4, 8)
 
 
 def devices(value):
@@ -56,8 +57,8 @@ def devices(value):
 
 def parallel_topology(options):
     tp = getattr(options, "tensor_parallel_size", 1)
-    if type(tp) is not int or tp not in (1, 2):
-        raise ValueError("tensor-parallel-size must be 1 or 2")
+    if type(tp) is not int or tp not in SUPPORTED_TENSOR_PARALLEL_SIZES:
+        raise ValueError("tensor-parallel-size must be 1, 2, 4 or 8")
     counts = {
         role: len(devices(getattr(options, f"{role}_devices", getattr(options, "devices", "0"))))
         for role in ("prefill", "decode")
@@ -320,8 +321,8 @@ def server_arguments(options, role):
     producer = role == "prefill"
     cards = devices(options.prefill_devices if producer else options.decode_devices)
     tp = getattr(options, "tensor_parallel_size", 1)
-    if type(tp) is not int or tp not in (1, 2) or len(cards) % tp:
-        raise ValueError("Device count must divide into TP groups of size 1 or 2")
+    if type(tp) is not int or tp not in SUPPORTED_TENSOR_PARALLEL_SIZES or len(cards) % tp:
+        raise ValueError("Device count must divide into TP groups of size 1, 2, 4 or 8")
     offload = {"enabled": not producer}
     if not producer:
         offload.update(
@@ -534,30 +535,32 @@ def prepare(options):
         raise ValueError("P and D must use disjoint device groups")
     topology = parallel_topology(options)
     if topology["tensor_parallel_size"] > 1 and (
-        len(prefill_cards) != 2
-        or len(decode_cards) != 2
+        len(prefill_cards) != topology["tensor_parallel_size"]
+        or len(decode_cards) != topology["tensor_parallel_size"]
         or options.mtp_tokens
         or getattr(options, "max_num_seqs", 1) != 1
         or getattr(options, "hidden_state_prefetch", False)
         or getattr(options, "indexshare_prefetch", False)
     ):
-        raise ValueError("TP2 acceptance requires two cards per role, MTP0, capacity 1 and no prefetch")
+        raise ValueError("TP acceptance requires exactly one TP group per role, MTP0, capacity 1 and no prefetch")
     ports = [
         getattr(options, name)
         for name in (
             "prefill_port",
             "decode_port",
             "proxy_port",
-            "prefill_kv_port",
-            "decode_kv_port",
             "prefill_worker_port",
             "decode_worker_port",
             "prefill_dp_port",
             "decode_dp_port",
         )
     ]
+    for role in ("prefill", "decode"):
+        base = getattr(options, f"{role}_kv_port")
+        rank_count = topology["tensor_parallel_size"] * topology[f"{role}_data_parallel_size"]
+        ports.extend(base + rank for rank in range(rank_count))
     if len(set(ports)) != len(ports) or any(not 0 < port < 65536 for port in ports):
-        raise ValueError("Server, connector and distributed ports must be distinct and in 1..65535")
+        raise ValueError("Server, all per-rank connector and distributed ports must be distinct and in 1..65535")
     if options.env and not options.env.is_file():
         raise ValueError("The runtime environment script must exist")
     if options.binding_dir and not options.binding_dir.is_dir():
@@ -1047,7 +1050,7 @@ def main():
     )
     parser.add_argument("--prefill-devices", default="0")
     parser.add_argument("--decode-devices", default="1")
-    parser.add_argument("--tensor-parallel-size", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--tensor-parallel-size", type=int, choices=SUPPORTED_TENSOR_PARALLEL_SIZES, default=1)
     parser.add_argument("--prefill-port", type=int, default=8918)
     parser.add_argument("--decode-port", type=int, default=8919)
     parser.add_argument("--proxy-port", type=int, default=8920)

@@ -9,9 +9,6 @@ accuracy coverage or measure native RDMA performance.
 """
 
 import json
-import multiprocessing as mp
-import queue
-import time
 import traceback
 from datetime import timedelta
 from pathlib import Path
@@ -31,10 +28,10 @@ from tests.e2e.nightly.single_node.ops.multicard_ops_a3.test_dsa_kvio_tp2 import
     POOLS,
     STRIDE,
     TOPK,
-    WORKER_TIMEOUT,
     WORLD_SIZE,
     _layout,
     _payload,
+    _run_workers,
     _TPCase,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_mock_ops import PRIVATE_PLAN
@@ -91,7 +88,7 @@ class _GraphCase:
             membership[:, 0, CONTROL] = layer + 11
             membership[:, 0, CONTROL + 4] = torch.arange(POOLS, dtype=torch.int16)
             membership[:, 0, CONTROL + 6] = STRIDE
-            if fail and case.rank == 1 and layer == 0:
+            if fail and case.rank == case.failure_rank and layer == 0:
                 membership[0, 0, CONTROL - TOPK] = -32768
             plan.topk.copy_(query.to(case.device))
             member.copy_(membership.to(case.device))
@@ -226,18 +223,18 @@ class _GraphCase:
         self.prepare((0,), fail=True)
         self.replay()
         # Healthy rank may compute locally, but neither rank may publish output.
-        assert (case.backend.error_code() != 0) == (case.rank == 1)
-        with pytest.raises(RuntimeError, match="KVIO TP2.*group"):
+        assert (case.backend.error_code() != 0) == (case.rank == case.failure_rank)
+        with pytest.raises(RuntimeError, match=f"KVIO TP{case.world_size}.*group"):
             case.manager.writeback_completed_blocks(case.common, case.sampled)
         code = case.backend.error_code()
-        codes = [None] * WORLD_SIZE
+        codes = [None] * case.world_size
         dist.all_gather_object(codes, code)
         assert code != 0 and len(set(codes)) == 1
         torch.testing.assert_close(case.manager.tail_dirty.cpu(), before_dirty)
         torch.testing.assert_close(case.backend.put_counters.cpu(), before_put)
         assert case.manager.tail_writeback_done is None
         successful_descriptors = case.backend.device_counters.cpu()[1].clone()
-        if case.rank == 1:
+        if case.rank == case.failure_rank:
             assert successful_descriptors == before_get[1]
         # Fix the bad plan: group poison still forbids all new GET and output.
         self.prepare(tuple(range(len(GRAPH_TOKENS))))
@@ -249,7 +246,7 @@ class _GraphCase:
             assert not ready.cpu()[:, 0, CONTROL - TOPK : CONTROL].any()
             assert (ready.cpu()[:, 0, CONTROL + 4] == -1).all()
             assert not plan.block_table.cpu().any()
-        with pytest.raises(RuntimeError, match="KVIO TP2.*group"):
+        with pytest.raises(RuntimeError, match=f"KVIO TP{case.world_size}.*group"):
             case.manager.writeback_completed_blocks(case.common, case.sampled)
         torch.testing.assert_close(case.manager.tail_dirty.cpu(), before_dirty)
         torch.testing.assert_close(case.backend.put_counters.cpu(), before_put)
@@ -261,7 +258,7 @@ class _GraphCase:
         torch.npu.synchronize(self.case.device)
 
 
-def _worker(rank, rendezvous, path, packed, result_queue):
+def _worker(rank, rendezvous, path, packed, result_queue, world_size=WORLD_SIZE, failure_rank=None):
     store, case, graph_case = None, None, None
     result = {"rank": rank, "passed": False}
     try:
@@ -270,23 +267,23 @@ def _worker(rank, rendezvous, path, packed, result_queue):
             "gloo",
             init_method=f"file://{rendezvous}",
             rank=rank,
-            world_size=WORLD_SIZE,
+            world_size=world_size,
             timeout=timedelta(seconds=GROUP_TIMEOUT),
         )
         _, _, nbytes = _layout(packed)
         if rank == 0:
             store = KVIOSharedStore.create(path, nbytes, device=f"npu:{rank}")
         dist.barrier()
-        if rank == 1:
+        if rank != 0:
             store = KVIOSharedStore.attach(path, nbytes, device=f"npu:{rank}")
-        identities = [None] * WORLD_SIZE
+        identities = [None] * world_size
         dist.all_gather_object(identities, store.audit_identity)
         assert len({(entry["st_dev"], entry["st_ino"], entry["size"]) for entry in identities}) == 1
         assert all(entry["payload_bytes"] == nbytes for entry in identities)
         if rank == 0:
             Path(path).unlink()
         dist.barrier()
-        case = _TPCase(rank, store, packed)
+        case = _TPCase(rank, store, packed, world_size, failure_rank)
         case.cpu_write(phase=0)
         graph_case = _GraphCase(case)
         graph_case.capture()
@@ -313,7 +310,7 @@ def _worker(rank, rendezvous, path, packed, result_queue):
         result.update(passed=True, identity=store.audit_identity, replays=8, put_calls=case.put_calls)
     except Exception:
         result["error"] = traceback.format_exc()
-        print(f"KVIO TP2 Graph rank {rank} failed:\n{result['error']}", flush=True)
+        print(f"KVIO TP{world_size} Graph rank {rank} failed:\n{result['error']}", flush=True)
     finally:
         try:
             if graph_case is not None:
@@ -342,42 +339,4 @@ def _worker(rank, rendezvous, path, packed, result_queue):
 
 @pytest.mark.parametrize("packed", [False, True], ids=["bf16-k-rope", "c8-packed"])
 def test_kvio_tp2_graph_dynamic_get_owner_put_and_group_failure(tmp_path, packed):
-    context = mp.get_context("spawn")
-    result_queue = context.Queue()
-    path, rendezvous = tmp_path / "graph-cold.kv", tmp_path / "graph-gloo"
-    processes = [
-        context.Process(target=_worker, args=(rank, str(rendezvous), str(path), packed, result_queue))
-        for rank in range(WORLD_SIZE)
-    ]
-    results = []
-    deadline = time.monotonic() + WORKER_TIMEOUT
-    try:
-        for process in processes:
-            process.start()
-        try:
-            for _ in processes:
-                results.append(result_queue.get(timeout=max(1, deadline - time.monotonic())))
-        except queue.Empty:
-            pytest.fail(
-                f"KVIO TP2 Graph workers timed out; exits={[process.exitcode for process in processes]}, "
-                f"results={results}"
-            )
-        for process in processes:
-            process.join(timeout=30)
-        assert all(process.exitcode == 0 for process in processes), results
-        if not all(result["passed"] for result in results):
-            pytest.fail("\n\n".join(json.dumps(result, indent=2) for result in results), pytrace=False)
-        assert {result["rank"] for result in results} == {0, 1}
-        assert len({(r["identity"]["st_dev"], r["identity"]["st_ino"], r["identity"]["size"]) for r in results}) == 1
-        assert not path.exists()
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=10)
-                if process.is_alive():
-                    process.kill()
-                    process.join(timeout=10)
-        path.unlink(missing_ok=True)
-        rendezvous.unlink(missing_ok=True)
-        result_queue.close()
+    _run_workers(tmp_path, packed, worker=_worker)

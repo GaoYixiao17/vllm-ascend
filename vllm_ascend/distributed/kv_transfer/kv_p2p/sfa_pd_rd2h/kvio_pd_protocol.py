@@ -34,7 +34,7 @@ def validate_header(header: dict[str, Any]) -> None:
         raise ProtocolError("KVIO seq must be a nonnegative integer")
     if any(field in header for field in OPTIONAL_CORRELATION_FIELDS):
         size, rank = header.get("tp_size"), header.get("tp_rank")
-        if type(size) is not int or type(rank) is not int or size not in (1, 2) or not 0 <= rank < size:
+        if type(size) is not int or type(rank) is not int or size not in (1, 2, 4, 8) or not 0 <= rank < size:
             raise ProtocolError("KVIO optional TP identity requires a valid matching rank and size")
 
 

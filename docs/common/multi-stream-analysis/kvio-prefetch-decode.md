@@ -759,3 +759,61 @@ replay、hash 与释放状态，并确认错误编译模式及缺失 replay 的�
 传输继续 mock，未形成图模式性能结论。更大 TP、TP2 预取/MTP/批处理、完整模型与
 原生 RDMA 分别验收。本地产物：
 `benchmarks/sparse_kv_offload/results/kvio_tp2_full_20261109`。
+
+## 16. TP4/TP8 的受控扩展
+
+对称 P4→D4、P8→D8 沿用第 14/15 节的数据布局和图边界，每个角色 DP1，
+EP 与 TP 相同；MTP0、关闭预取、BS1、PP/CP1。P 保持 eager，D 分别验收
+全 eager 和 mode 0 native FULL。未扩展到非对称 TP 或跨节点共享内存。
+
+扩展代码仅放开配置/协议白名单，并将 manager 的共享冷池、映射 tail 地址及
+整组写回入口从 TP2 推广到 TP>1。冷 main KV 仍只有一份共享 CPU mmap，
+每个 rank 独立注册映射、保留本地热缓存及模型原有 indexer/scale 布局；不按 TP
+手动切分 indexer，也不复制完整冷 HBM。TP0 发送 main 并唯一 PUT，各 rank
+发送自己的 indexer/scale。逐 rank 路由、generation 交集及错误一致发布机制复用。
+
+参考必须重新按同 TP/DP/EP 与同编译模式采集，不能用 TP2 golden 替代 TP4/8。
+整网验证要求每个 P/D rank 均有正式请求的实际 forward，FULL 要求每个 D rank
+均有逐请求 native replay。物理 backing、component hash、GET、owner-only PUT、
+资源释放和无 MemFabric 加载均逐 rank 核对。端口检查覆盖 `kv_port+rank`
+的整个范围，包含最高 rank 碰撞及越界。
+
+设备用例单独对 TP4 的 3 个 peer、TP8 的 7 个 peer 注入故障，结合 BF16/C8 与
+两种执行模式共 40 例；验证动态描述符、共享数据可见性、跨页 owner PUT 和失败拒绝。
+此类数据通路测试不包含模型 HCCL/Lookup/SFA，仍需真实模型 token 对照。
+finalization 本身失败时全组 poison 并重建 engine，不承诺已清 dirty 的逐 rank 回滚。
+
+图性能在功能与规模验收完成后单独采集。正式计时保留生产 hash、传输完成与整组
+提交语义；移出 benchmark 逐步额外设备计数读回和 JSON 日志，保留轻量 replay
+证据。主要对比相同 KVIO 配置的 eager/FULL，不能把 resident MemFabric 配置差异
+或 socket/mapped-host mock 的数字当作原生 RDMA 性能。
+
+### 16.1 TP4/TP8 功能验收结果
+
+真实八主层 GLM W4A8C8 模型的 P4→D4、P8→D8 均完成 eager 与 native FULL
+整网对照。每组 DP1、EP=TP、BS1、MTP0、关闭预取；P eager，D 显式 mode 0。
+每组四条输入长度 2177/4095/4096/4225 的顺序请求，各输出 128 token，
+四组共 16 请求、2048 token 与独立同 TP/同模式 MemFabric Gather/resident 参考完全一致。
+
+| Decode 配置 | 精确输出 token | 每 D rank GET 描述符 | 每 D rank 正式 native replay | owner PUT 描述符 / 字节 |
+| --- | --- | --- | --- | --- |
+| TP4 eager | 512/512 | 97303 | 0 | 32 / 2686976 |
+| TP4 FULL | 512/512 | 97303 | 512 | 32 / 2686976 |
+| TP8 eager | 512/512 | 97147 | 0 | 32 / 2686976 |
+| TP8 FULL | 512/512 | 97147 | 512 | 32 / 2686976 |
+
+每个 P rank 均有 16 次正式 forward，每个 D rank 均有 512 次。FULL 的每个
+D rank、每条正式请求均有 128 次真实 replay，capture/warmup 不计入。
+同组全部 D rank 的物理 CPU backing 一致，文件大小 48369664 字节；owner 的
+52 个组件及每个 peer 的 20 个 indexer/scale 组件 P/D hash 全部匹配。
+peer PUT 调用、描述符和字节均为零；各 worker 完成四请求、失败零、资源闲置，
+未加载 MemFabric。最终四组进程退出后，16 张卡无遗留验收进程。
+
+1484 项 CPU、44 项多卡 NPU 验证通过且零跳过；后者包含 4 项 TP2 兼容性及全部
+40 项 TP4/8 BF16/C8 eager/FULL 非 owner 故障位置。独立复核重新读取原始 token、
+worker 审计和逐 rank JSONL；19 文件范围 CI 通过，全仓仅遗留原有 7 处 C++ 拼写问题。
+本地代码快照与证据位于 `benchmarks/sparse_kv_offload/results/kvio_tp_scale_20261109`。
+
+本阶段是 mode 0 native FULL 的功能及 TP 规模验收，保留 mode 3 编译问题边界。
+传输继续 mock；TP>1 预取/MTP/设备批处理、完整 78 层、非对称 TP、多节点及
+原生 RDMA 未由本结果验证。图模式性能另行测量，不能从功能审计日志耗时推导。

@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -35,11 +36,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol imp
 
 
 class _Group:
-    """CPU collective stand-in that waits for both ranks at every numbered phase."""
+    """CPU collective stand-in that waits for all ranks at every numbered phase."""
 
-    def __init__(self):
+    def __init__(self, size=2):
+        self.size = size
         self.condition = threading.Condition()
-        self.positions = [0, 0]
+        self.positions = [0] * size
         self.rounds = {}
 
     def exchange(self, output, local):
@@ -50,12 +52,12 @@ class _Group:
             states = self.rounds.setdefault(position, {})
             states[rank] = copy.deepcopy(local)
             self.condition.notify_all()
-            assert self.condition.wait_for(lambda: len(states) == 2, timeout=10), (position, states)
-            output[:] = [states[index] for index in range(2)]
+            assert self.condition.wait_for(lambda: len(states) == self.size, timeout=10), (position, states)
+            output[:] = [states[index] for index in range(self.size)]
 
 
 def _together(callbacks, *, failed=False):
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=len(callbacks)) as executor:
         futures = [executor.submit(callback) for callback in callbacks]
         if failed:
             failures = [future.exception(timeout=12) for future in futures]
@@ -64,15 +66,17 @@ def _together(callbacks, *, failed=False):
         return [future.result(timeout=12) for future in futures]
 
 
-def _free_pair():
+def _free_pair(size=2):
     for _ in range(20):
-        with socket.socket() as first, socket.socket() as second:
+        with ExitStack() as stack:
+            first = stack.enter_context(socket.socket())
             first.bind(("127.0.0.1", 0))
             port = first.getsockname()[1]
-            if port >= 65535:
+            if port + size - 1 > 65535:
                 continue
             try:
-                second.bind(("127.0.0.1", port + 1))
+                for offset in range(1, size):
+                    stack.enter_context(socket.socket()).bind(("127.0.0.1", port + offset))
             except OSError:
                 continue
             return port
@@ -81,15 +85,18 @@ def _free_pair():
 
 @pytest.fixture(params=[False, True], ids=["bf16", "packed-c8"])
 def peers(request):
-    packed, missing_follower_indexer = request.param if isinstance(request.param, tuple) else (request.param, False)
-    base = _free_pair()
-    sources = [cache_map(packed, True), cache_map(packed, True)]
-    destinations = [cache_map(packed), cache_map(packed)]
-    for name in NAMES:
-        sources[1][name][0].fill_(99)  # A non-owner main plane must never be sent.
-        destinations[1][name] = destinations[0][name]
-        for tensor in sources[1][name + ".indexer"]:
-            tensor.add_(17)
+    options = request.param if isinstance(request.param, tuple) else (request.param, False)
+    packed, missing_follower_indexer = options[:2]
+    size = options[2] if len(options) > 2 else 2
+    base = _free_pair(size)
+    sources = [cache_map(packed, True) for _ in range(size)]
+    destinations = [cache_map(packed) for _ in range(size)]
+    for rank in range(1, size):
+        for name in NAMES:
+            sources[rank][name][0].fill_(99)  # A non-owner main plane must never be sent.
+            destinations[rank][name] = destinations[0][name]
+            for tensor in sources[rank][name + ".indexer"]:
+                tensor.add_(17 * rank)
     if missing_follower_indexer:
         for caches in sources + destinations:
             del caches[NAMES[1] + ".indexer"]
@@ -100,7 +107,7 @@ def peers(request):
         )
     )
     manager = SimpleNamespace(offload_layer_names=NAMES, kvio_backend=backend)
-    groups = [_Group(), _Group()]
+    groups = [_Group(size), _Group(size)]
     producers, consumers = [], []
     with (
         patch.object(module, "get_ip", return_value="127.0.0.1"),
@@ -111,18 +118,20 @@ def peers(request):
             side_effect=lambda output, local, group: group.exchange(output, local),
         ),
     ):
-        for rank in range(2):
+        for rank in range(size):
             settings = config(base)
-            settings.parallel_config.tensor_parallel_size = 2
+            settings.parallel_config.tensor_parallel_size = size
             with patch.object(module, "get_tensor_model_parallel_rank", return_value=rank):
                 with patch.object(module, "get_tp_group", return_value=SimpleNamespace(cpu_group=groups[0])):
                     producers.append(module.KVIOPDProducerWorker(settings, layouts(), "p"))
                 with patch.object(module, "get_tp_group", return_value=SimpleNamespace(cpu_group=groups[1])):
                     consumers.append(module.KVIOPDConsumerWorker(settings, True, layouts()))
         try:
-            _together([lambda rank=rank: consumers[rank].register_kv_caches(destinations[rank]) for rank in range(2)])
-            _together([lambda rank=rank: producers[rank].register_kv_caches(sources[rank]) for rank in range(2)])
-            assert [worker.side_channel_port for worker in consumers] == [base, base + 1]
+            _together(
+                [lambda rank=rank: consumers[rank].register_kv_caches(destinations[rank]) for rank in range(size)]
+            )
+            _together([lambda rank=rank: producers[rank].register_kv_caches(sources[rank]) for rank in range(size)])
+            assert [worker.side_channel_port for worker in consumers] == list(range(base, base + size))
             yield producers, consumers, sources, destinations
         finally:
             for worker in producers + consumers:
@@ -132,7 +141,7 @@ def peers(request):
 def _prepare(producers, consumers):
     _together([lambda worker=worker: worker.start_load_kv(d_metadata()) for worker in consumers])
     metadata = p_metadata(consumers[0])
-    metadata.requests[P_ID].remote_tp_size = 2
+    metadata.requests[P_ID].remote_tp_size = len(producers)
     _together([lambda worker=worker: worker.start_load_kv(metadata) for worker in producers])
     return metadata
 
@@ -147,16 +156,19 @@ def _send(producers, metadata, names=NAMES):
         )
 
 
-def test_tp2_main_owner_and_rank_local_indexers_match_destinations(peers):
+@pytest.mark.parametrize(
+    "peers", [(packed, False, size) for size in (2, 4, 8) for packed in (False, True)], indirect=True
+)
+def test_tp_main_owner_and_rank_local_indexers_match_destinations(peers):
     producers, consumers, sources, destinations = peers
     metadata = _prepare(producers, consumers)
     _send(producers, metadata)
-    assert _together([worker.get_finished for worker in consumers]) == [(set(), {D_ID})] * 2
-    assert _together([worker.get_finished for worker in consumers]) == [(set(), set())] * 2
-    for rank in range(2):
+    assert _together([worker.get_finished for worker in consumers]) == [(set(), {D_ID})] * len(producers)
+    assert _together([worker.get_finished for worker in consumers]) == [(set(), set())] * len(producers)
+    for rank in range(len(producers)):
         p_audit, d_audit = producers[rank].audit_state(), consumers[rank].audit_state()
         assert p_audit["tp_rank"] == d_audit["tp_rank"] == rank
-        assert p_audit["tp_size"] == d_audit["tp_size"] == 2
+        assert p_audit["tp_size"] == d_audit["tp_size"] == len(producers)
         assert p_audit["destination_endpoint"] == consumers[rank].endpoint
         assert p_audit["component_hashes"] == d_audit["component_hashes"]
         assert any(key.endswith("/k") for key in p_audit["component_keys"]) == (rank == 0)
@@ -277,23 +289,26 @@ def test_tp2_metadata_cannot_route_one_rank_to_an_asymmetric_peer(peers):
     assert all(worker._failure is not None for worker in producers)
 
 
-def test_tp2_endpoint_uses_global_dp_rank_and_local_tp_rank():
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_tp_endpoint_uses_global_dp_rank_and_local_tp_rank(size):
     settings = config(19000)
-    settings.parallel_config.tensor_parallel_size = 2
+    settings.parallel_config.tensor_parallel_size = size
     settings.parallel_config.data_parallel_rank = 3
     settings.parallel_config.data_parallel_rank_local = 0
     with (
-        patch.object(module, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(module, "get_tensor_model_parallel_rank", return_value=size - 1),
         patch.object(module, "get_tp_group", return_value=SimpleNamespace(cpu_group=object())),
     ):
         worker = module.KVIOPDConsumerWorker(settings, True, layouts())
-    assert worker.side_channel_port == 19000 + 3 * 2 + 1
+    assert worker.side_channel_port == 19000 + 3 * size + size - 1
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_tp2_full_consumer_is_accepted_and_producer_stays_eager(rank):
+@pytest.mark.parametrize("size", [2, 4, 8])
+@pytest.mark.parametrize("owner", [False, True])
+def test_tp_full_consumer_is_accepted_and_producer_stays_eager(size, owner):
+    rank = 0 if owner else size - 1
     settings = config(0)
-    settings.parallel_config.tensor_parallel_size = 2
+    settings.parallel_config.tensor_parallel_size = size
     settings.model_config.enforce_eager = False
     with (
         patch.object(module, "get_tensor_model_parallel_rank", return_value=rank),
@@ -303,7 +318,7 @@ def test_tp2_full_consumer_is_accepted_and_producer_stays_eager(rank):
         ),
     ):
         consumer = module.KVIOPDConsumerWorker(settings, True, layouts())
-        assert consumer.tp_rank == rank and consumer.tp_size == 2
+        assert consumer.tp_rank == rank and consumer.tp_size == size
         with pytest.raises(ValueError, match="producer currently requires eager"):
             module.KVIOPDProducerWorker(settings, layouts(), "p")
 

@@ -712,8 +712,8 @@ class SparseKVOffloadManager:
             kv_cache_config.num_blocks,
         )
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
-            if self.tp_size not in (1, 2):
-                raise ValueError("KVIO mock supports TP1 or TP2")
+            if self.tp_size not in (1, 2, 4, 8):
+                raise ValueError("KVIO mock supports TP1, TP2, TP4 or TP8")
             self.offload = None
             return
         self.offload = _memfabric_offload()
@@ -1002,7 +1002,7 @@ class SparseKVOffloadManager:
                 payload = {"error": str(exc)}
         payload = self.tp_group.broadcast_object(payload, src=0)
         if "error" in payload:
-            raise RuntimeError(f"KVIO TP2 cold-store creation failed: {payload['error']}")
+            raise RuntimeError(f"KVIO TP{self.tp_size} cold-store creation failed: {payload['error']}")
         error = None
         keys, values = [], []
         try:
@@ -1029,7 +1029,7 @@ class SparseKVOffloadManager:
             values.clear()
             if store is not None:
                 store.close()
-            raise RuntimeError(f"KVIO TP2 cold-store attachment failed: {errors}")
+            raise RuntimeError(f"KVIO TP{self.tp_size} cold-store attachment failed: {errors}")
         return store, keys, values
 
     def register_kv_caches(
@@ -1126,7 +1126,7 @@ class SparseKVOffloadManager:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
 
             backend_options = {}
-            if self.tp_size == 2:
+            if self.tp_size > 1:
                 store, self.k_caches_cpu, self.v_caches_cpu = self._create_kvio_shared_store(device)
                 backend_options["shared_store"] = store
             self.kvio_backend = KVIOBackend(
@@ -1142,7 +1142,7 @@ class SparseKVOffloadManager:
             for layer_name in self.offload_layer_names:
                 remote_k, remote_v = self.kvio_backend.remote_caches(layer_name)
                 # Tail bookkeeping uses this rank's device address: TP1 HBM
-                # or the independently registered TP2 shared-Host mapping.
+                # or the independently registered TP-shared Host mapping.
                 addresses = (
                     (remote_k.data_ptr(), remote_v.data_ptr())
                     if self.tp_size == 1
@@ -1482,7 +1482,7 @@ class SparseKVOffloadManager:
         ):
             if cache.numel():
                 address_options = {}
-                if getattr(self, "kvio_backend", None) is not None and self.tp_size == 2:
+                if getattr(self, "kvio_backend", None) is not None and self.tp_size > 1:
                     address_options["host_address"] = self.kvio_backend.remote_address(layer_name, plane)
                 # Track both C16 planes independently: neither may reuse a
                 # dirty page before its complete payload has reached Host.
@@ -1506,7 +1506,7 @@ class SparseKVOffloadManager:
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
         kvio_backend = getattr(self, "kvio_backend", None)
         if kvio_backend is not None:
-            if self.tp_size == 2:
+            if self.tp_size > 1:
                 self._writeback_kvio_tp_tail(common.num_decodes, sampled_token_ids)
                 self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
                 return
@@ -1554,7 +1554,7 @@ class SparseKVOffloadManager:
         failed = next((status for status in statuses if status[0]), None)
         if failed is not None:
             self.kvio_backend.publish_group_error(failed[0])
-            raise RuntimeError(f"KVIO TP2 {phase} failed on the group: {statuses}; rebuild the engine")
+            raise RuntimeError(f"KVIO TP{self.tp_size} {phase} failed on the group: {statuses}; rebuild the engine")
 
     def _writeback_kvio_tp_tail(self, num_requests: int, sampled_token_ids: torch.Tensor) -> None:
         """Let TP0 PUT once and publish local dirty state only after group success."""

@@ -65,8 +65,8 @@ def _layer_number(name: str) -> str:
 
 def _options(config: Any) -> tuple[dict[str, Any], float, int]:
     parallel = config.parallel_config
-    if getattr(parallel, "tensor_parallel_size", 1) not in (1, 2):
-        raise ValueError("KVIO online P/D mock supports only symmetric TP1 or TP2 with PP/CP1")
+    if getattr(parallel, "tensor_parallel_size", 1) not in (1, 2, 4, 8):
+        raise ValueError("KVIO online P/D mock supports only symmetric TP1, TP2, TP4 or TP8 with PP/CP1")
     for name in (
         "pipeline_parallel_size",
         "prefill_context_parallel_size",

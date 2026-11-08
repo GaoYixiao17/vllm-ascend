@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Admit TP2 online eager/FULL decode with eager prefill; preserve TP1."""
+"""Admit symmetric TP2/4/8 online eager/FULL decode; preserve TP1."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -37,7 +37,7 @@ def offload(**kwargs):
     )
 
 
-@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
 def test_explicit_kvio_online_decode_topology_is_supported(tp, enforce_eager):
     vc = config(tp)
@@ -47,9 +47,10 @@ def test_explicit_kvio_online_decode_topology_is_supported(tp, enforce_eager):
 
 
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
+@pytest.mark.parametrize("tp", [2, 4, 8])
 @pytest.mark.parametrize("failure", ["mtp", "connector", "pipeline", "prefill-cp", "decode-cp", "larger-tp"])
-def test_tp2_rejects_unimplemented_execution_or_missing_connector(failure, enforce_eager):
-    vc = config()
+def test_tp_rejects_unimplemented_execution_or_missing_connector(failure, enforce_eager, tp):
+    vc = config(tp)
     vc.model_config.enforce_eager = enforce_eager
     if failure == "mtp":
         vc.speculative_config = SimpleNamespace(num_speculative_tokens=3)
@@ -62,15 +63,16 @@ def test_tp2_rejects_unimplemented_execution_or_missing_connector(failure, enfor
             "decode-cp": "decode_context_parallel_size",
             "larger-tp": "tensor_parallel_size",
         }[failure]
-        setattr(vc.parallel_config, dimension, 4 if failure == "larger-tp" else 2)
+        setattr(vc.parallel_config, dimension, 16 if failure == "larger-tp" else 2)
     with pytest.raises(ValueError, match="KVIO"):
         offload()._validate_preconditions(vc)
 
 
 @pytest.mark.parametrize("prefetch", ["prefetch_indexshare_kv", "enable_prefetch_with_hidden_states"])
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
-def test_tp2_prefetch_requires_a_separate_validated_stage(prefetch, enforce_eager):
-    vc = config()
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_tp_prefetch_requires_a_separate_validated_stage(prefetch, enforce_eager, tp):
+    vc = config(tp)
     vc.model_config.enforce_eager = enforce_eager
     with pytest.raises(ValueError, match="prefetch"):
         offload(**{prefetch: True})._validate_preconditions(vc)

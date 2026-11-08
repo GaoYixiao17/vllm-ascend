@@ -13,7 +13,7 @@ their timings do not measure native RDMA or KVIO transport performance.
 ## Supported scope
 
 - Dedicated P and D servers, PP=PCP=DCP=1; TP1 with independent DP/EP workers.
-- Symmetric TP2 eager/native FULL validation, with the restrictions below.
+- Symmetric TP2/TP4/TP8 eager/native FULL validation, with the restrictions below.
 - Eager P with chunked prefill; eager or native FULL Decode.
 - No MTP, or MTP3 enabled on both servers with real draft-layer weights.
 - Sparse offload and `turbo_lookup` on D; both prefetch options default off.
@@ -215,12 +215,12 @@ zero active requests, sessions, progress entries and active cancellation state
 on P. Only completed receipts contribute successful hash pairs; partial
 cancelled payloads are never counted as completed transfers.
 
-## Symmetric TP2 eager/FULL validation
+## Symmetric TP2/TP4/TP8 eager/FULL validation
 
 `--tensor-parallel-size` is independent of the device lists. With
 `--prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2`, each
 role has TP2, DP1 and EP2. The device lists do not become two DP replicas.
-The TP2 stage requires exactly two cards per role, eager or native FULL Decode,
+For TP2/TP4/TP8, each role requires exactly one complete TP group, eager or native FULL Decode,
 MTP0, capacity 1 and both KVIO prefetch flags disabled. Prefill remains eager. The existing TP1
 capacity-2/4, FULL and MTP paths keep their existing settings.
 
@@ -244,9 +244,9 @@ matching main hash alone does not establish shared physical backing. Each
 rank's mapped host/device addresses are recorded but may differ between
 processes. The summary retains this physical-backing evidence.
 
-Collect a fresh TP2 resident golden first; a TP1 golden is rejected. Golden
+Collect a fresh same-TP resident golden first; a different TP golden is rejected. Golden
 provenance includes the exact TP, DP and EP topology, the original mode/MTP/
-input checks and completed forward evidence from both TP ranks on both roles.
+input checks and completed forward evidence from every TP rank on both roles.
 The acceptance environment provides
 `/tmp/kvio_resident_tp2_reference.py` for this explicit MemFabric resident
 collection. Its actual Gather/resident reference settings remain recorded;
@@ -290,6 +290,37 @@ This fixes single-token TP2 profile runs where rank 1 received an empty mask
 for a nonempty hidden shard. It adds at most TP−1 boolean entries without
 adding per-step allocation, kernels or host readback. Both transfer backends
 use this initialization fix; TP1 and already aligned budgets are unchanged.
+
+### Controlled TP4/TP8 expansion
+
+Use `--tensor-parallel-size 4 --prefill-devices 0,1,2,3 --decode-devices 4,5,6,7`
+for P4→D4, or TP8 with devices 0–7 and 8–15. Both roles remain DP1, with
+EP equal to TP. The same shared cold pool, per-rank indexer/scales and local
+hot cache, owner-only PUT and all-rank completion protocol apply. The indexer
+cache layout remains the model's existing layout; it is not manually divided
+by TP. PP/CP remain 1, MTP and prefetch remain disabled, and capacity stays 1.
+Asymmetric TP and multi-node sharing are outside this expansion.
+
+The acceptance environment's independent
+`/tmp/kvio_resident_tp_scale_reference.py --repo-root /path/to/this/repo`
+collects a fresh eager or native FULL reference for each TP. FULL additionally
+uses `--decode-full --compilation-mode 0`. Run the corresponding KVIO case
+with exactly the same topology, request scenarios and compilation mode; TP2
+results cannot replace TP4/TP8 evidence. For TP8, reference and KVIO P8/D8
+pairs run sequentially on the same sixteen cards.
+
+Every rank's connector port is reserved as `kv_port + rank`. The controller
+rejects overlap with any other role's connector range or HTTP/distributed
+port, including collisions only at the highest rank and TCP range overflow.
+
+The scale device fixture `test_dsa_kvio_tp_scale.py` selects every nonowner
+failure rank independently: 12 TP4 and 28 TP8 cases across BF16/C8 and
+eager/FULL. These tests check shared backing, CPU writes, dynamic GET counts,
+owner cross-page PUT and sticky group rejection. They supplement real model
+HCCL/Lookup/Attention and exact token checks; they do not replace them.
+Do not count skipped cases as successful acceptance. Local finalization failure
+poisons the group and requires engine reconstruction; it does not roll back
+already-cleared local dirty state on other ranks or provide in-place recovery.
 
 ## Actual device batches of 2 or 4
 
@@ -767,3 +798,46 @@ under `benchmarks/sparse_kv_offload/results/kvio_tp2_full_20261109` and excluded
 from the code commit. Transport remains socket/mapped-host mock. MemFabric
 remains compatible. Larger TP, TP2 prefetch/MTP/batching, full-model P/D,
 native RDMA and graph performance are separate acceptance stages.
+
+## TP4/TP8 eager and native FULL acceptance (2026-11-09)
+
+The real eight-main-layer GLM W4A8C8 checkpoint passed symmetric P4→D4 and
+P8→D8, each with DP1, EP equal to TP, BS1, MTP0 and prefetch disabled. P
+remained eager; D was checked separately in eager and native FULL, both with
+explicit compilation mode 0. Each row used fresh reference and KVIO services
+with prompts 2177/4095/4096/4225 and 128 output tokens per request.
+
+| Topology / Decode mode | Exact output tokens | GET descriptors per D rank | Native replays per D rank | Owner PUT descriptors / bytes |
+| --- | --- | --- | --- | --- |
+| TP4 eager | 512 / 512 | 97303 | 0 | 32 / 2686976 |
+| TP4 native FULL | 512 / 512 | 97303 | 512 | 32 / 2686976 |
+| TP8 eager | 512 / 512 | 97147 | 0 | 32 / 2686976 |
+| TP8 native FULL | 512 / 512 | 97147 | 512 | 32 / 2686976 |
+
+All sixteen formal requests, 2048 output tokens, exactly matched their fresh
+same-TP/same-mode MemFabric Gather/resident references. Every P rank completed
+16 formal forwards and every D rank completed 512. FULL replay was checked
+on every D rank for each request, 128 times per request, excluding capture
+and warmup. The four-request groups are sequential BS1, not device batching.
+
+Every D group shared one physical 48369664-byte CPU backing. All rank-scoped
+P/D hashes matched: 52 owner components and 20 indexer/scale components per
+peer. Only TP0 submitted PUT; every peer reported zero PUT calls, descriptors
+and bytes. All workers completed four requests without failures, loaded no
+MemFabric modules, and released request ownership. All sixteen NPUs had no
+remaining acceptance processes after the final pair exited.
+
+The integrated regression passed 1484 CPU tests and 44 multicard NPU cases
+with zero skips: four existing TP2 eager/FULL cases plus all 40 TP4/TP8
+BF16/C8 eager/FULL nonowner-failure placements. Independent review re-read
+raw tokens, original worker audits and every rank's forward/replay JSONL.
+Scoped CI passed for 19 changed files. Full-repository CI retained only the
+seven existing C++ codespell findings outside this change.
+
+Raw runs remain in the validation container under `/tmp/kvio-tp-scale-20261109`.
+Sources, review reports and test logs are retained locally under
+`benchmarks/sparse_kv_offload/results/kvio_tp_scale_20261109`, excluded from the
+code commit. Native FULL here means mode 0 ACLGraph capture/replay; the separate
+mode 3 ShapeEnv limitation remains. These functional results do not establish
+performance, native RDMA, full 78-layer acceptance, TP>1 prefetch/MTP/batching,
+asymmetric TP or multi-node sharing. MemFabric compatibility remains intact.
