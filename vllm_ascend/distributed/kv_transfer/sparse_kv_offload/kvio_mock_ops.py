@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Device descriptor ABI mock; this module does not emulate URMA performance.
 
-The remote segment is a contiguous device byte tensor. Calls must use one
-stream and their workspace must remain alive until that stream has completed.
-CPU tensors select a reference implementation for tests only.
+The remote segment is a contiguous device byte tensor or registered shared
+CPU mapping. Calls use one stream and retain their workspace and registration
+until completion. CPU resident tensors select a reference implementation.
 """
 
 from dataclasses import dataclass
@@ -73,27 +73,49 @@ class KVIOPrimitiveMock:
         remote_pool: torch.Tensor,
         *,
         max_io: int = DEFAULT_MAX_IO,
+        remote_address: int | None = None,
     ) -> None:
         if not local_regions or remote_pool.dtype != torch.uint8 or remote_pool.ndim != 1:
             raise ValueError("KVIO requires local MRs and a flat uint8 remote pool")
         self.remote_pool = _byte_view(remote_pool)
         self.local_regions = tuple(_byte_view(region) for region in local_regions)
-        self.device = remote_pool.device
+        self.device = self.local_regions[0].device
         if any(region.device != self.device for region in self.local_regions):
             raise ValueError("KVIO mock regions must share one device")
+        if remote_address is None and remote_pool.device != self.device:
+            raise ValueError("KVIO CPU remote pools require a registered device address")
+        if remote_address is not None and (not isinstance(remote_address, int) or remote_address <= 0):
+            raise ValueError("KVIO mapped remote address must be a positive integer")
         self.workspace = create_workspace(self.device, max_io)
         self.max_io = max_io
+        self._closed = False
         self._region_table = torch.tensor(
             [(region.data_ptr(), region.numel()) for region in self.local_regions],
             dtype=torch.int64,
             device=self.device,
         )
         options = {"dtype": torch.int64, "device": self.device}
+        self._remote_address = torch.tensor([remote_address], **options) if remote_address is not None else None
         self._task_id = torch.ones(1, **options)
         self._model_id = torch.zeros(1, **options)
         self._pd_flag = torch.zeros(1, **options)
         self._get_opcode = torch.full((1,), GET_OPCODE, **options)
         self._put_opcode = torch.full((1,), MOCK_PUT_OPCODE, **options)
+
+    def close(self, *, synchronize: bool = True) -> None:
+        """Release descriptor registration references after their stream drained."""
+        if self._closed:
+            return
+        if synchronize and self.device.type == "npu":
+            torch.npu.synchronize(self.device)
+        self._closed = True
+        self.remote_pool = None
+        self.local_regions = ()
+        self._remote_address = None
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("KVIO primitive is closed")
 
     def _validate_plan(
         self,
@@ -112,6 +134,7 @@ class KVIOPrimitiveMock:
         key_mr_id: int,
         value_mr_id: int,
     ) -> tuple[int, int, int, int, int]:
+        self._require_open()
         if query.ndim != 2 or query.shape[1] != TOPK or query.dtype != torch.int32 or query.shape[0] <= 0:
             raise ValueError("KVIO query must be nonempty int32 [rows, 2048]")
         rows = query.shape[0]
@@ -295,6 +318,7 @@ class KVIOPrimitiveMock:
         error_code: torch.Tensor,
     ) -> torch.Tensor:
         """Copy only the device-selected dense prefix; storage_offsets is unused."""
+        self._require_open()
         del task_id, model_id, pd_flag
         capacity = mr_ids.numel()
         descriptors = (mr_ids, block_ids, mr_offsets, storage_offsets, block_lengths)
@@ -329,6 +353,7 @@ class KVIOPrimitiveMock:
                 block_lengths,
                 hash_table,
                 error_code,
+                remote_address=self._remote_address,
             )
         return error_code
 
@@ -385,6 +410,7 @@ class KVIOPrimitiveMock:
 
     def send_wait(self, task_id: torch.Tensor, io_nums: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Mark completion after this mock's same-stream copies, not a URMA quiet."""
+        self._require_open()
         del task_id
         if (
             out.device != self.device

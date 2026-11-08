@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+"""Rank-complete benchmark evidence for symmetric tensor-parallel P/D."""
+
+import json
+from functools import wraps
+from pathlib import Path
+
+from online_pd_audit import install_runner_observer
+
+
+def expected_ranks(topology, role):
+    return {
+        (dp, tp)
+        for dp in range(topology[f"{role}_data_parallel_size"])
+        for tp in range(topology["tensor_parallel_size"])
+    }
+
+
+def validate_worker_ranks(records, topology, role):
+    identities = []
+    for record in records:
+        identity = (record.get("data_parallel_rank"), record.get("tensor_parallel_rank"))
+        if (
+            any(type(value) is not int for value in identity)
+            or record.get("tensor_parallel_size") != topology["tensor_parallel_size"]
+            or record.get("data_parallel_size") != topology[f"{role}_data_parallel_size"]
+        ):
+            raise RuntimeError(f"{role} worker audit lacks matching DP/TP rank identity")
+        identities.append(identity)
+    if len(set(identities)) != len(identities) or set(identities) != expected_ranks(topology, role):
+        raise RuntimeError(f"{role} requires exactly one audit for every DP/TP rank")
+
+
+def validate_shared_store_identity(records, topology):
+    """Compare physical backing, without equating process-local virtual addresses."""
+    validate_worker_ranks(records, topology, "decode")
+    groups = {}
+    for record in records:
+        identity = record.get("shared_store_identity", {})
+        if (
+            type(identity.get("st_dev")) is not int
+            or identity["st_dev"] < 0
+            or any(
+                type(identity.get(name)) is not int or identity[name] <= 0
+                for name in ("st_ino", "size", "device_address", "host_address")
+            )
+        ):
+            raise RuntimeError("Every Decode TP rank requires its actual mapped shared-store identity")
+        physical = {name: identity[name] for name in ("st_dev", "st_ino", "size")}
+        dp = record["data_parallel_rank"]
+        if dp in groups and groups[dp] != physical:
+            raise RuntimeError("Decode TP ranks do not share the same physical cold segment")
+        groups[dp] = physical
+    return {f"dp{dp}": identity for dp, identity in sorted(groups.items())}
+
+
+def _observe_tp_forward(cls, destination):
+    """Observe actual completed forwards on every rank, without device readback."""
+    original = cls.execute_model
+
+    @wraps(original)
+    def execute(self, scheduler_output, *args, **kwargs):
+        result = original(self, scheduler_output, *args, **kwargs)
+        if self.execute_model_state is None or scheduler_output.total_num_scheduled_tokens <= 0:
+            return result
+        parallel = self.vllm_config.parallel_config
+        actual = set(self.input_batch.req_ids)
+        identifiers = [key for key, value in scheduler_output.num_scheduled_tokens.items() if value > 0]
+        if not set(identifiers).issubset(actual):
+            raise RuntimeError("TP forward audit cannot map scheduled requests to actual runner input")
+        dp, tp = parallel.data_parallel_rank, self.tp_rank
+        record = {
+            "data_parallel_rank": dp,
+            "tensor_parallel_rank": tp,
+            "tensor_parallel_size": parallel.tensor_parallel_size,
+            "data_parallel_size": parallel.data_parallel_size,
+            "model_forward_completed": True,
+            "request_ids": [identifier[:-9] for identifier in identifiers],
+        }
+        with (destination / f"tp-forwards-dp{dp}-tp{tp}.jsonl").open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        return result
+
+    cls.execute_model = execute
+
+
+def install_tp_execution_audit(directory):
+    destination = Path(directory)
+    install_runner_observer(lambda cls: _observe_tp_forward(cls, destination))
+
+
+def collect_tp_execution_evidence(run, topology, rounds):
+    identities = []
+    for record in rounds:
+        parent = record.get("response_id")
+        if not isinstance(parent, str) or not parent.startswith("cmpl-") or record.get("choice_index") != 0:
+            raise ValueError("TP reference requires actual response IDs for every formal request")
+        identities.append(parent + "-0")
+    evidence = {"formal_request_ids": identities, "roles": {}}
+    for role in ("prefill", "decode"):
+        grouped = {}
+        for path in sorted((Path(run) / role).glob("tp-forwards-dp*-tp*.jsonl")):
+            rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+            if not rows:
+                continue
+            identity = (rows[0]["data_parallel_rank"], rows[0]["tensor_parallel_rank"])
+            if identity in grouped or any(
+                (row.get("data_parallel_rank"), row.get("tensor_parallel_rank")) != identity
+                or row.get("model_forward_completed") is not True
+                for row in rows
+            ):
+                raise ValueError("Invalid or duplicate TP forward audit identities")
+            grouped[identity] = {
+                **{
+                    key: rows[0][key]
+                    for key in (
+                        "data_parallel_rank",
+                        "tensor_parallel_rank",
+                        "tensor_parallel_size",
+                        "data_parallel_size",
+                    )
+                },
+                "request_ids": sorted({identifier for row in rows for identifier in row["request_ids"]}),
+                "completed_forward_steps": len(rows),
+            }
+        evidence["roles"][role] = [grouped[key] for key in sorted(grouped)]
+    validate_tp_execution_evidence(evidence, topology, rounds)
+    return evidence
+
+
+def validate_tp_execution_evidence(evidence, topology, rounds):
+    """Require both P and D TP ranks to execute every exact formal request."""
+    expected = [record.get("response_id", "") + "-0" for record in rounds]
+    if not isinstance(evidence, dict) or evidence.get("formal_request_ids") != expected:
+        raise ValueError("TP baseline requires actual formal request execution evidence")
+    for role in ("prefill", "decode"):
+        records = evidence.get("roles", {}).get(role, [])
+        try:
+            validate_worker_ranks(records, topology, role)
+        except RuntimeError as error:
+            raise ValueError(str(error)) from error
+        for record in records:
+            if record.get("completed_forward_steps", 0) <= 0 or not set(expected).issubset(
+                record.get("request_ids", [])
+            ):
+                raise ValueError("Every TP rank must execute every formal request on both P and D")

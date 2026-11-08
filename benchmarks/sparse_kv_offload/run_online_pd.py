@@ -33,6 +33,12 @@ from online_pd_batch import (
 )
 from online_pd_cancel_probe import run_cancel_probe
 from online_pd_mtp import fetch_mtp_metrics, finish_mtp_acceptance, validate_mtp_acceptance
+from online_pd_topology import (
+    collect_tp_execution_evidence,
+    validate_shared_store_identity,
+    validate_tp_execution_evidence,
+    validate_worker_ranks,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 WORKER_MODULE = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker"
@@ -44,6 +50,26 @@ def devices(value):
     if not result or len(set(result)) != len(result) or any(item < 0 for item in result):
         raise ValueError("Device lists must contain distinct nonnegative integers")
     return result
+
+
+def parallel_topology(options):
+    tp = getattr(options, "tensor_parallel_size", 1)
+    if type(tp) is not int or tp not in (1, 2):
+        raise ValueError("tensor-parallel-size must be 1 or 2")
+    counts = {
+        role: len(devices(getattr(options, f"{role}_devices", getattr(options, "devices", "0"))))
+        for role in ("prefill", "decode")
+    }
+    if any(count % tp for count in counts.values()):
+        raise ValueError("Each role's device count must be divisible by tensor-parallel-size")
+    return {
+        "tensor_parallel_size": tp,
+        "prefill_data_parallel_size": counts["prefill"] // tp,
+        "decode_data_parallel_size": counts["decode"] // tp,
+        "prefill_expert_parallel_size": counts["prefill"],
+        "decode_expert_parallel_size": counts["decode"],
+        "enable_expert_parallel": True,
+    }
 
 
 def request_plan(options):
@@ -280,6 +306,9 @@ def completion_body(request, tokens):
 def server_arguments(options, role):
     producer = role == "prefill"
     cards = devices(options.prefill_devices if producer else options.decode_devices)
+    tp = getattr(options, "tensor_parallel_size", 1)
+    if type(tp) is not int or tp not in (1, 2) or len(cards) % tp:
+        raise ValueError("Device count must divide into TP groups of size 1 or 2")
     offload = {"enabled": not producer}
     if not producer:
         offload.update(
@@ -310,11 +339,11 @@ def server_arguments(options, role):
         "--quantization",
         "ascend",
         "--tensor-parallel-size",
-        "1",
+        str(tp),
         "--data-parallel-size",
-        str(len(cards)),
+        str(len(cards) // tp),
         "--data-parallel-size-local",
-        str(len(cards)),
+        str(len(cards) // tp),
         "--api-server-count",
         "1",
         "--enable-expert-parallel",
@@ -424,6 +453,11 @@ def load_baseline(options):
     }
     if explicit or "request_scenarios" in config:
         expected.update(plan_provenance(options))
+    topology = parallel_topology(options)
+    if topology["tensor_parallel_size"] > 1 or "parallel_topology" in config:
+        expected["parallel_topology"] = topology
+    if topology["tensor_parallel_size"] > 1 and reference != "memfabric_gather_resident":
+        raise ValueError("TP acceptance requires a measured same-TP/DP/EP resident reference")
     if (
         not valid_reference
         or baseline.get("status") != "passed"
@@ -464,6 +498,8 @@ def load_baseline(options):
         validate_device_batch_evidence(plan, baseline.get("device_batch_evidence", []))
     if getattr(options, "require_mtp_acceptance", False):
         validate_mtp_acceptance(baseline.get("mtp_acceptance_evidence"), rounds)
+    if topology["tensor_parallel_size"] > 1:
+        validate_tp_execution_evidence(baseline.get("tp_execution_evidence"), topology, rounds)
     return baseline
 
 
@@ -472,6 +508,17 @@ def prepare(options):
     prefill_cards, decode_cards = devices(options.prefill_devices), devices(options.decode_devices)
     if set(prefill_cards) & set(decode_cards):
         raise ValueError("P and D must use disjoint device groups")
+    topology = parallel_topology(options)
+    if topology["tensor_parallel_size"] > 1 and (
+        len(prefill_cards) != 2
+        or len(decode_cards) != 2
+        or not options.decode_eager
+        or options.mtp_tokens
+        or getattr(options, "max_num_seqs", 1) != 1
+        or getattr(options, "hidden_state_prefetch", False)
+        or getattr(options, "indexshare_prefetch", False)
+    ):
+        raise ValueError("TP2 acceptance requires two cards per role, eager/MTP0, capacity 1 and no prefetch")
     ports = [
         getattr(options, name)
         for name in (
@@ -531,6 +578,7 @@ def prepare(options):
         "prefill_batch_tokens": options.prefill_batch_tokens,
         "prefill_devices": list(prefill_cards),
         "decode_devices": list(decode_cards),
+        "parallel_topology": topology,
         "baseline_source": str(options.baseline_results.resolve())
         if baseline is not None
         else "unprovided_prepare_only",
@@ -566,6 +614,12 @@ def prepare(options):
                 stream.write(
                     "from online_pd_mtp import install_mtp_sampling_audit\n"
                     f"install_mtp_sampling_audit({str(run / role)!r})\n"
+                )
+        if topology["tensor_parallel_size"] > 1:
+            with (boot / "sitecustomize.py").open("a") as stream:
+                stream.write(
+                    "from online_pd_topology import install_tp_execution_audit\n"
+                    f"install_tp_execution_audit({str(run / role)!r})\n"
                 )
         args = server_arguments(options, role)
         config["commands"][role] = args
@@ -654,12 +708,27 @@ def install_online_audit(role, directory):
                 for name in tuple(sys.modules)
                 if name == "memfabric_hybrid" or name.startswith("memfabric_hybrid.")
             )
-            rank = self.vllm_config.parallel_config.data_parallel_rank
+            parallel = self.vllm_config.parallel_config
+            rank = parallel.data_parallel_rank
+            tp_size = getattr(parallel, "tensor_parallel_size", 1)
+            tp_rank = audit.get("tp_rank", getattr(self, "tp_rank", 0 if tp_size == 1 else None))
+            if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
+                raise RuntimeError("TP audit requires the actual worker tensor-parallel rank")
+            audit.update(
+                data_parallel_rank=rank,
+                tensor_parallel_rank=tp_rank,
+                tensor_parallel_size=tp_size,
+                data_parallel_size=getattr(parallel, "data_parallel_size", 1),
+            )
             manager = getattr(self, "offload_manager", None)
             backend = getattr(manager, "kvio_backend", None)
             if backend is not None:
                 audit["kvio_get_stats"] = backend.stats
-            (destination / f"worker-dp{rank}.json").write_text(json.dumps(audit, indent=2) + "\n")
+                store = getattr(backend, "shared_store", None)
+                if store is not None:
+                    audit["shared_store_identity"] = dict(store.audit_identity)
+            filename = f"worker-dp{rank}.json" if tp_size == 1 else f"worker-dp{rank}-tp{tp_rank}.json"
+            (destination / filename).write_text(json.dumps(audit, indent=2) + "\n")
             return result
 
         cls.get_finished = finished
@@ -764,7 +833,7 @@ def run_requests(options, run):
             "tokens_match": True,
             "first_difference": None,
         }
-        if getattr(options, "require_mtp_acceptance", False):
+        if getattr(options, "require_mtp_acceptance", False) or getattr(options, "tensor_parallel_size", 1) > 1:
             record.update(response_id=actual.get("id"), choice_index=actual["choices"][0].get("index"))
         return record
 
@@ -785,7 +854,7 @@ def resources_idle(role, record):
     return all(record.get(field) == 0 for field in fields)
 
 
-def wait_for_clean_audits(run, timeout=30):
+def wait_for_clean_audits(run, timeout=30, *, topology=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -793,7 +862,14 @@ def wait_for_clean_audits(run, timeout=30):
                 role: [json.loads(path.read_text()) for path in (run / role).glob("worker-dp*.json")]
                 for role in ("prefill", "decode")
             }
-            if all(
+            ranks_complete = True
+            if topology is not None:
+                try:
+                    for role, entries in records.items():
+                        validate_worker_ranks(entries, topology, role)
+                except RuntimeError:
+                    ranks_complete = False
+            if ranks_complete and all(
                 entries and all(resources_idle(role, record) for record in entries) for role, entries in records.items()
             ):
                 return
@@ -803,13 +879,18 @@ def wait_for_clean_audits(run, timeout=30):
     raise TimeoutError("Online workers did not release request ownership, sessions and progress after HTTP completion")
 
 
-def validate_audits(run, rounds):
+def validate_audits(run, rounds, *, topology=None):
     audits = {}
     hashes_by_role = {}
     for role in ("prefill", "decode"):
         records = [json.loads(path.read_text()) for path in (run / role).glob("worker-dp*.json")]
         if not records or any(record["memfabric_modules"] for record in records):
             raise RuntimeError(f"Missing {role} audit or MemFabric was loaded")
+        if topology is not None:
+            validate_worker_ranks(records, topology, role)
+        tp_enabled = topology is not None and topology["tensor_parallel_size"] > 1
+        if tp_enabled and role == "decode":
+            validate_shared_store_identity(records, topology)
         if any(record.get("failed", 0) for record in records):
             raise RuntimeError(f"{role} reported an online P/D failure")
         if any(not resources_idle(role, record) for record in records):
@@ -820,6 +901,8 @@ def validate_audits(run, rounds):
             raise RuntimeError(f"{role} did not complete real online payload transfers")
         hashes = {}
         for record in records:
+            if tp_enabled and (record.get("complete", 0) < rounds or record.get("bytes", 0) <= 0):
+                raise RuntimeError(f"Every {role} TP rank must finish its actual component transfers")
             if "completed_component_hashes" in record:
                 completed = record["completed_component_hashes"]
             elif "receipts" in record:
@@ -831,7 +914,20 @@ def validate_audits(run, rounds):
                 }
             else:
                 completed = record.get("component_hashes", {})
+            if tp_enabled:
+                components = {key.rsplit("/", 1)[-1] for key in completed}
+                if not {"indexer", "scale"}.issubset(components):
+                    raise RuntimeError(f"Every {role} TP rank requires its own indexer and scale hashes")
+                if record["tensor_parallel_rank"] == 0:
+                    if "k" not in components:
+                        raise RuntimeError(f"{role} TP owner requires the shared main KV hash")
+                elif components & {"k", "v"}:
+                    raise RuntimeError(f"{role} non-owner must not claim shared main KV transfers")
+                if role == "decode" and record.get("kvio_get_stats", {}).get("get_descriptors", 0) <= 0:
+                    raise RuntimeError("Every Decode TP rank must submit its own sparse GET descriptors")
             for key, digest in completed.items():
+                if tp_enabled:
+                    key = f"dp{record['data_parallel_rank']}/tp{record['tensor_parallel_rank']}/{key}"
                 if key in hashes and hashes[key] != digest:
                     raise RuntimeError(f"Conflicting component hash for {key}")
                 hashes[key] = digest
@@ -842,15 +938,22 @@ def validate_audits(run, rounds):
         raise RuntimeError("Online component send/readback hashes differ")
     if not sum(record.get("kvio_get_stats", {}).get("get_descriptors", 0) for record in audits["decode"]):
         raise RuntimeError("Decode did not submit sparse GET descriptors")
-    validate_put_evidence(audits)
+    validate_put_evidence(audits, topology=topology)
     return audits
 
 
-def validate_put_evidence(audits):
+def validate_put_evidence(audits, *, topology=None):
     """Require the descriptor PUT path; legacy direct-copy totals cannot qualify."""
     totals = {name: 0 for name in ("put_calls", "put_descriptors", "put_bytes")}
     for record in audits["decode"]:
         stats = record.get("kvio_get_stats", {})
+        if topology is not None and topology["tensor_parallel_size"] > 1:
+            values = [stats.get(name) for name in totals]
+            if any(type(value) is not int for value in values):
+                raise RuntimeError("Every TP rank must report its actual PUT counters")
+            owner = record["tensor_parallel_rank"] == 0
+            if (owner and any(value <= 0 for value in values)) or (not owner and any(value != 0 for value in values)):
+                raise RuntimeError("Shared main PUT must be positive only on the TP owner")
         for name in totals:
             totals[name] += stats.get(name, 0)
         for legacy, current in (("mock_writeback_planes", "put_descriptors"), ("mock_writeback_bytes", "put_bytes")):
@@ -919,6 +1022,7 @@ def main():
     )
     parser.add_argument("--prefill-devices", default="0")
     parser.add_argument("--decode-devices", default="1")
+    parser.add_argument("--tensor-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--prefill-port", type=int, default=8918)
     parser.add_argument("--decode-port", type=int, default=8919)
     parser.add_argument("--proxy-port", type=int, default=8920)
@@ -1000,12 +1104,17 @@ def main():
             else None
         )
         rounds = run_requests(options, run)
+        tp_execution = (
+            collect_tp_execution_evidence(run, config["parallel_topology"], rounds)
+            if config["parallel_topology"]["tensor_parallel_size"] > 1
+            else None
+        )
         mtp_acceptance = (
             finish_mtp_acceptance(options, run, rounds, mtp_before) if options.require_mtp_acceptance else None
         )
         cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
-        wait_for_clean_audits(run)
-        audits = validate_audits(run, config["rounds"])
+        wait_for_clean_audits(run, topology=config["parallel_topology"])
+        audits = validate_audits(run, config["rounds"], topology=config["parallel_topology"])
         prefetch = validate_prefetch_evidence(options, audits)
         replay_observed = validate_native_replay(run, options.decode_eager)
         result = {
@@ -1026,9 +1135,14 @@ def main():
             "cancel_probe": cancel_probe,
             "prefetch_flags": config["prefetch_flags"],
             "prefetch_evidence": prefetch,
-            "put_evidence": validate_put_evidence(audits),
+            "put_evidence": validate_put_evidence(audits, topology=config["parallel_topology"]),
             "mtp_acceptance_evidence": mtp_acceptance,
             "require_mtp_acceptance": config["require_mtp_acceptance"],
+            "parallel_topology": config["parallel_topology"],
+            "tp_execution_evidence": tp_execution,
+            "shared_store_evidence": validate_shared_store_identity(audits["decode"], config["parallel_topology"])
+            if config["parallel_topology"]["tensor_parallel_size"] > 1
+            else None,
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     except Exception as error:

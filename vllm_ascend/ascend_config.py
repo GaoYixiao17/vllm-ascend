@@ -1543,8 +1543,32 @@ class SparseKVOffloadConfig:
             return
 
         if self.transfer_backend == "kvio":
-            if vllm_config.parallel_config.tensor_parallel_size != 1:
-                raise ValueError("KVIO mock currently requires tensor_parallel_size=1")
+            tp_size = vllm_config.parallel_config.tensor_parallel_size
+            if tp_size not in (1, 2):
+                raise ValueError("KVIO mock supports tensor_parallel_size=1 or 2")
+            if tp_size == 2:
+                transfer = vllm_config.kv_transfer_config
+                extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+                if extra.get("transfer_backend") != "kvio" or extra.get("kvio_mock") is not True:
+                    raise ValueError(
+                        "KVIO TP2 requires an explicit KVIO P/D connector; otherwise tensor_parallel_size=1"
+                    )
+                if not vllm_config.model_config.enforce_eager:
+                    raise ValueError("KVIO TP2 currently requires enforce_eager=true")
+                if vllm_config.speculative_config is not None:
+                    raise ValueError("KVIO TP2 currently requires MTP disabled")
+                if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
+                    raise ValueError("KVIO TP2 currently requires both prefetch options disabled")
+                parallel = vllm_config.parallel_config
+                if any(
+                    getattr(parallel, dimension, 1) != 1
+                    for dimension in (
+                        "pipeline_parallel_size",
+                        "prefill_context_parallel_size",
+                        "decode_context_parallel_size",
+                    )
+                ):
+                    raise ValueError("KVIO TP2 currently requires PP=PCP=DCP=1")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:

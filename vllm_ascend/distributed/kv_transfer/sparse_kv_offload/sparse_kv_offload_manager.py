@@ -1,3 +1,5 @@
+import os
+import tempfile
 import typing
 from dataclasses import dataclass
 from zlib import adler32
@@ -59,6 +61,7 @@ OFFLOAD_K_CACHE_CPU_INDEX = 2
 OFFLOAD_V_CACHE_CPU_INDEX = 3
 OFFLOAD_TOPK_BUFFER_K_INDEX = 4
 OFFLOAD_TOPK_BUFFER_V_INDEX = 5
+_KVIO_TP_GROUP_ERROR = -55
 
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
@@ -370,7 +373,8 @@ def plan_sparse_kv_offload_memory(
 
     additional = getattr(vllm_config, "additional_config", None) or {}
     sparse_config = additional.get("sparse_kv_offload_config", {}) if isinstance(additional, dict) else {}
-    mock_remote_on_device = sparse_config.get("transfer_backend", "memfabric") == "kvio"
+    tp_size = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1)
+    mock_remote_on_device = sparse_config.get("transfer_backend", "memfabric") == "kvio" and tp_size == 1
     # The mock remote segment consumes HBM in addition to resident caches.
     npu_page_size_bytes = (
         total_page_size_bytes if keep_device_kv_cache or mock_remote_on_device else device_page_size_bytes
@@ -708,8 +712,8 @@ class SparseKVOffloadManager:
             kv_cache_config.num_blocks,
         )
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
-            if self.tp_size != 1:
-                raise ValueError("KVIO mock requires TP1")
+            if self.tp_size not in (1, 2):
+                raise ValueError("KVIO mock supports TP1 or TP2")
             self.offload = None
             return
         self.offload = _memfabric_offload()
@@ -958,6 +962,76 @@ class SparseKVOffloadManager:
             self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
             self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
 
+    def close_kvio_backend(self) -> None:
+        """Release shared cold views after receiver shutdown and device drain."""
+        if self.kvio_backend is not None:
+            self.k_caches_cpu.clear()
+            self.v_caches_cpu.clear()
+            self.kvio_backend.close(unlink=False)
+
+    def _create_kvio_shared_store(self, device: torch.device):
+        """Map one cold segment into each local TP rank, without sharing pointers.
+
+        CPU virtual addresses and NPU mappings are process-local. Broadcast only
+        the file identity and tensor geometry, then attach/register independently.
+        Owner creation and peer attachment failures must reach every rank before
+        anyone proceeds into backend initialization or model collectives.
+        """
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_shared_store import KVIOSharedStore
+
+        store = None
+        payload = None
+        if self.tp_rank == 0:
+            path = None
+            try:
+                fd, path = tempfile.mkstemp(prefix="vllm-kvio-tp-")
+                os.close(fd)
+                os.unlink(path)
+                layout = [
+                    ((tuple(key.shape), key.dtype), (tuple(value.shape), value.dtype))
+                    for key, value in zip(self.k_caches_cpu, self.v_caches_cpu)
+                ]
+                size = sum(t.numel() * t.element_size() for t in (*self.k_caches_cpu, *self.v_caches_cpu))
+                store = KVIOSharedStore.create(path, size, device)
+                payload = {"path": path, "size": size, "layout": layout}
+            except Exception as exc:
+                if store is not None:
+                    store.close()
+                elif path is not None and os.path.exists(path):
+                    os.unlink(path)
+                payload = {"error": str(exc)}
+        payload = self.tp_group.broadcast_object(payload, src=0)
+        if "error" in payload:
+            raise RuntimeError(f"KVIO TP2 cold-store creation failed: {payload['error']}")
+        error = None
+        keys, values = [], []
+        try:
+            if self.tp_rank != 0:
+                store = KVIOSharedStore.attach(payload["path"], payload["size"], device)
+            offset = 0
+            for key_spec, value_spec in payload["layout"]:
+                for destination, (shape, dtype) in ((keys, key_spec), (values, value_spec)):
+                    size = int(np.prod(shape)) * dtype.itemsize
+                    destination.append(store.tensor[offset : offset + size].view(dtype).view(shape))
+                    offset += size
+            if len(keys) != len(self.offload_layer_names) or offset != payload["size"]:
+                raise ValueError("Shared KVIO cold-store layer geometry differs between TP ranks")
+        except Exception as exc:
+            error = str(exc)
+        errors = [None] * self.tp_size
+        torch.distributed.all_gather_object(errors, error, group=self.tp_group.cpu_group)
+        if self.tp_rank == 0:
+            # Existing mappings retain the physical pages after unlink. Peers
+            # have either attached or reported failure at the collective above.
+            os.unlink(payload["path"])
+        if any(message is not None for message in errors):
+            keys.clear()
+            values.clear()
+            if store is not None:
+                store.close()
+            raise RuntimeError(f"KVIO TP2 cold-store attachment failed: {errors}")
+        return store, keys, values
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -1051,6 +1125,10 @@ class SparseKVOffloadManager:
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
 
+            backend_options = {}
+            if self.tp_size == 2:
+                store, self.k_caches_cpu, self.v_caches_cpu = self._create_kvio_shared_store(device)
+                backend_options["shared_store"] = store
             self.kvio_backend = KVIOBackend(
                 self.offload_layer_names,
                 self.topk_buffers_k,
@@ -1058,20 +1136,27 @@ class SparseKVOffloadManager:
                 self.k_caches_cpu,
                 self.v_caches_cpu,
                 self.max_num_topk_rows,
+                **backend_options,
             )
             self.kvio_stream = torch_npu.npu.Stream()
             for layer_name in self.offload_layer_names:
                 remote_k, remote_v = self.kvio_backend.remote_caches(layer_name)
-                # Legacy tail bookkeeping consumes addresses, but KVIO mock
-                # supplies device views of its segment, never mapped Host.
-                self.gvas_k_bases.append(remote_k.data_ptr())
-                self.gvas_v_bases.append(remote_v.data_ptr())
+                # Tail bookkeeping uses this rank's device address: TP1 HBM
+                # or the independently registered TP2 shared-Host mapping.
+                addresses = (
+                    (remote_k.data_ptr(), remote_v.data_ptr())
+                    if self.tp_size == 1
+                    else tuple(self.kvio_backend.remote_address(layer_name, plane) for plane in (0, 1))
+                )
+                self.gvas_k_bases.append(addresses[0])
+                self.gvas_v_bases.append(addresses[1])
                 self.cpu_block_lens.append(
                     tuple(t.numel() * t.element_size() // self.kv_cache_config.num_blocks for t in (remote_k, remote_v))
                 )
             logger.info(
-                "KVIO mock remote segment uses %.3f GiB of additional NPU memory; CPU pools are snapshot staging.",
+                "KVIO mock cold segment: %.3f GiB, storage=%s.",
                 self.kvio_backend.remote_pool_bytes / (1 << 30),
+                "device" if self.tp_size == 1 else "TP-shared mapped Host",
             )
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
@@ -1396,6 +1481,9 @@ class SparseKVOffloadManager:
             ((self.topk_buffers_k[layer], host_k), (self.topk_buffers_v[layer], host_v))
         ):
             if cache.numel():
+                address_options = {}
+                if getattr(self, "kvio_backend", None) is not None and self.tp_size == 2:
+                    address_options["host_address"] = self.kvio_backend.remote_address(layer_name, plane)
                 # Track both C16 planes independently: neither may reuse a
                 # dirty page before its complete payload has reached Host.
                 prepare_tail_pages(
@@ -1412,11 +1500,16 @@ class SparseKVOffloadManager:
                     self.tail_host_blocks,
                     self.block_size,
                     layer_name == self.offload_layer_names[0],
+                    **address_options,
                 )
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
         kvio_backend = getattr(self, "kvio_backend", None)
         if kvio_backend is not None:
+            if self.tp_size == 2:
+                self._writeback_kvio_tp_tail(common.num_decodes, sampled_token_ids)
+                self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
+                return
             # Target/draft Graphs have completed. Reject a poisoned transfer
             # before accepted pages or sampled tokens can be published.
             kvio_backend.check_step()
@@ -1448,14 +1541,52 @@ class SparseKVOffloadManager:
             self.tp_group.all_reduce(self.tail_visibility)
         self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
 
-    def _writeback_kvio_tail(self, num_requests: int, sampled_token_ids: torch.Tensor) -> None:
+    def _check_kvio_tp_step(self, phase: str, error: Exception | None = None) -> None:
+        """Exchange status before raising, so no peer enters the next collective."""
+        code = 0
+        try:
+            code = self.kvio_backend.error_code()
+        except Exception as exc:
+            error = error or exc
+        local = (code or (_KVIO_TP_GROUP_ERROR if error is not None else 0), str(error) if error is not None else None)
+        statuses = [None] * self.tp_size
+        torch.distributed.all_gather_object(statuses, local, group=self.tp_group.cpu_group)
+        failed = next((status for status in statuses if status[0]), None)
+        if failed is not None:
+            self.kvio_backend.publish_group_error(failed[0])
+            raise RuntimeError(f"KVIO TP2 {phase} failed on the group: {statuses}; rebuild the engine")
+
+    def _writeback_kvio_tp_tail(self, num_requests: int, sampled_token_ids: torch.Tensor) -> None:
+        """Let TP0 PUT once and publish local dirty state only after group success."""
+        self._check_kvio_tp_step("forward")
+        error = None
+        try:
+            self._writeback_kvio_tail(num_requests, sampled_token_ids, defer_finalize=True)
+        except Exception as exc:
+            error = exc
+        self._check_kvio_tp_step("PUT/Wait and generation validation", error)
+        producer = torch_npu.npu.current_stream()
+        self.kvio_stream.wait_event(producer.record_event())
+        error = None
+        try:
+            with torch_npu.npu.stream(self.kvio_stream):
+                self.kvio_backend.finalize_writeback(self.tail_dirty, record_io=self.tp_rank == 0)
+        except Exception as exc:
+            error = exc
+        finally:
+            producer.wait_event(self.kvio_stream.record_event())
+        self._check_kvio_tp_step("dirty publication", error)
+
+    def _writeback_kvio_tail(
+        self, num_requests: int, sampled_token_ids: torch.Tensor, *, defer_finalize: bool = False
+    ) -> None:
         """Order accepted PUT with every GET using the same descriptor storage."""
         producer = torch_npu.npu.current_stream()
         self.kvio_stream.wait_event(producer.record_event())
         sampled_token_ids.record_stream(self.kvio_stream)
         try:
             with torch_npu.npu.stream(self.kvio_stream):
-                self.kvio_backend.writeback_completed_blocks(
+                arguments = (
                     self.tail_tags,
                     self.tail_valid,
                     self.tail_dirty,
@@ -1466,6 +1597,13 @@ class SparseKVOffloadManager:
                     num_requests,
                     self.block_size,
                 )
+                if defer_finalize:
+                    self.kvio_backend.submit_writeback(*arguments, write=self.tp_rank == 0)
+                    self.kvio_backend.validate_writeback(
+                        self.tail_tags, self.tail_valid, self.tail_dirty, self.tail_host_blocks
+                    )
+                else:
+                    self.kvio_backend.writeback_completed_blocks(*arguments)
         finally:
             # Also protect pool reuse after a partially submitted PUT raises.
             producer.wait_event(self.kvio_stream.record_event())

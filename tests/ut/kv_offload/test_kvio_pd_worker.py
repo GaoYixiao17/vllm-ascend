@@ -337,10 +337,10 @@ def test_layout_fingerprint_rejects_missing_mtp_components_at_open(peers):
         consumer.get_finished()
 
 
-def test_only_tp_pp_cp1_eager_producer_is_supported():
+def test_unsupported_tp_and_graph_producer_are_rejected():
     unsupported = config()
-    unsupported.parallel_config.tensor_parallel_size = 2
-    with pytest.raises(ValueError, match="TP/PP/CP1"):
+    unsupported.parallel_config.tensor_parallel_size = 4
+    with pytest.raises(ValueError, match="symmetric TP1 or TP2"):
         module.KVIOPDProducerWorker(unsupported, layouts(), "p")
     unsupported = config()
     unsupported.model_config.enforce_eager = False

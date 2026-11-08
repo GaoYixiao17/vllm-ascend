@@ -182,7 +182,12 @@ def _copy(
     CAPACITY: tl.constexpr,
     WORKERS: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDIRECT_REMOTE: tl.constexpr,
 ):
+    if INDIRECT_REMOTE:
+        remote_pointer = tl.load(remote).to(tl.pointer_type(tl.uint8))
+    else:
+        remote_pointer = remote
     if tl.load(error_code) == 0:
         count = tl.load(io_nums)
         operation = tl.load(opcode)
@@ -199,11 +204,11 @@ def _copy(
                 position = chunk * BLOCK + byte
                 mask = position < length
                 if operation == 0x46:
-                    payload = tl.load(remote + remote_offset + position, mask, other=0)
+                    payload = tl.load(remote_pointer + remote_offset + position, mask, other=0)
                     tl.store(local + local_offset + position, payload, mask)
                 else:
                     payload = tl.load(local + local_offset + position, mask, other=0)
-                    tl.store(remote + remote_offset + position, payload, mask)
+                    tl.store(remote_pointer + remote_offset + position, payload, mask)
 
 
 def plan(
@@ -264,11 +269,14 @@ def get_put_batch(
     lengths,
     hash_table,
     error_code,
+    *,
+    remote_address=None,
 ):
     capacity = mr_ids.numel()
+    remote_argument = remote_pool if remote_address is None else remote_address
     _validate[(triton.cdiv(capacity, 256),)](
         regions,
-        remote_pool,
+        remote_argument,
         io_nums,
         opcode,
         mr_ids,
@@ -286,7 +294,7 @@ def get_put_batch(
     workers = min(capacity, 32)
     _copy[(workers,)](
         regions,
-        remote_pool,
+        remote_argument,
         io_nums,
         opcode,
         mr_ids,
@@ -298,4 +306,5 @@ def get_put_batch(
         CAPACITY=capacity,
         WORKERS=workers,
         BLOCK=512,
+        INDIRECT_REMOTE=remote_address is not None,
     )

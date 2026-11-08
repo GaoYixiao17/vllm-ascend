@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Worker-owned KVIO mock storage, registrations and Gather context.
 
-The remote segment is an NPU allocation for functional validation, not a
-network transport. CPU cache tensors remain ordinary snapshot staging buffers;
-their addresses are never passed to an NPU kernel.
+The default remote segment is an NPU allocation for functional validation.
+TP workers can instead register one shared CPU mmap and use each device's
+mapped address. Neither path emulates network performance.
 """
 
 from dataclasses import dataclass
@@ -23,13 +23,14 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_mock_ops import 
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlan
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_shared_store import KVIOSharedStore
 
 _COMPACT_PLAN_CONTROL = 2080
 _PLAN_HEADER_WORDS = 16
 _GATHER_CORES = 32
 _DESCRIPTOR_WORDS = 5
 _HASH_WORDS_PER_IO = 8
-_SCALAR_RESERVE_WORDS = 9
+_SCALAR_RESERVE_WORDS = 10
 _MAX_PLANES = 2
 _MR_WORDS = 2
 _TAIL_SLOTS = 2
@@ -80,6 +81,8 @@ class KVIOBackend:
         host_keys: list[torch.Tensor],
         host_values: list[torch.Tensor],
         max_rows: int,
+        *,
+        shared_store: "KVIOSharedStore | None" = None,
     ) -> None:
         cache_lists = (local_keys, local_values, host_keys, host_values)
         if not layer_names or any(len(caches) != len(layer_names) for caches in cache_lists):
@@ -92,8 +95,15 @@ class KVIOBackend:
         if max_rows * TOPK * plane_count > DEFAULT_MAX_IO:
             raise ValueError("KVIO maximum query rows exceed the descriptor capacity")
         device = local_keys[0].device
+        self.device, self.shared_store = device, shared_store
+        self._closed = False
         self.remote_pool_bytes = sum(t.numel() * t.element_size() for t in (*host_keys, *host_values))
-        self.remote_pool = torch.zeros(self.remote_pool_bytes, dtype=torch.uint8, device=device)
+        if shared_store is not None:
+            if shared_store.nbytes != self.remote_pool_bytes or shared_store.device != device:
+                raise ValueError("KVIO shared store size/device must match registered caches")
+            self.remote_pool = shared_store.tensor
+        else:
+            self.remote_pool = torch.zeros(self.remote_pool_bytes, dtype=torch.uint8, device=device)
         self._layers: dict[str, _LayerStorage] = {}
         local_regions: list[torch.Tensor] = []
         offset = 0
@@ -124,7 +134,12 @@ class KVIOBackend:
                 key_mr_id=mr_ids[0],
                 value_mr_id=mr_ids[1],
             )
-        self.primitive = KVIOPrimitiveMock(tuple(local_regions), self.remote_pool, max_io=DEFAULT_MAX_IO)
+        self.primitive = KVIOPrimitiveMock(
+            tuple(local_regions),
+            self.remote_pool,
+            max_io=DEFAULT_MAX_IO,
+            remote_address=shared_store.device_address if shared_store is not None else None,
+        )
         self.consumer_plan = torch.empty(
             (max_rows, 1, _COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS), dtype=torch.int16, device=device
         )
@@ -141,8 +156,30 @@ class KVIOBackend:
         self._writeback_pools = 0
         self._writeback_page_size = 0
 
+    def close(self, *, unlink: bool = True) -> None:
+        """Drain this worker before unregister/unmap or same-process rebuild.
+
+        Callers release borrowed remote cache views when disposing the manager.
+        A failed close retains ownership so cleanup can be retried explicitly.
+        """
+        if self._closed:
+            return
+        if self.shared_store is not None:
+            self.shared_store.close(unlink=unlink)
+        elif self.device.type == "npu":
+            torch.npu.synchronize(self.device)
+        self.primitive.close(synchronize=False)
+        self._layers.clear()
+        self.remote_pool = None
+        self._closed = True
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("KVIO backend is closed")
+
     def _require_host_boundary(self) -> None:
-        if self.remote_pool.device.type == "npu" and torch.npu.is_current_stream_capturing():
+        self._require_open()
+        if self.device.type == "npu" and torch.npu.is_current_stream_capturing():
             raise RuntimeError("KVIO host checks and statistics must run outside graph capture")
 
     @property
@@ -173,10 +210,21 @@ class KVIOBackend:
         Reading the status does not recover a poisoned context. The owner must
         rebuild the engine and its registered buffers after an error.
         """
-        self._require_host_boundary()
-        code = int(self.error_latch.cpu()[0])
+        code = self.error_code()
         if code:
             raise RuntimeError(f"KVIO mock context is poisoned by error code {code}; rebuild the engine")
+
+    def error_code(self) -> int:
+        """Read the sticky status without raising, so all TP peers can agree."""
+        self._require_host_boundary()
+        return int(self.error_latch.cpu()[0])
+
+    def publish_group_error(self, code: int) -> None:
+        """Poison every TP peer before any peer publishes accepted dirty state."""
+        self._require_open()
+        if code:
+            self.error_latch.copy_(torch.where(self.error_latch == 0, code, self.error_latch))
+            self.primitive.workspace.error_code.copy_(self.error_latch)
 
     def guard_attention_output(self, output: torch.Tensor) -> torch.Tensor:
         """Discard a failed/all-masked SFA result, including any NaNs.
@@ -185,17 +233,30 @@ class KVIOBackend:
         zeros (rather than multiplying by zero) prevents NaN propagation, while
         check_step still rejects the complete failed forward on the host.
         """
+        self._require_open()
         return torch.where(self.error_latch.view(()) == 0, output, torch.zeros_like(output))
 
     def host_metadata(self, layer_name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Return offsets/pages for the unchanged 12-argument Gather ABI."""
+        self._require_open()
         layer = self._layers[layer_name]
         return layer.key_metadata, layer.value_metadata
 
     def remote_caches(self, layer_name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Return mock remote views for tail-page initialization and writeback."""
+        self._require_open()
         layer = self._layers[layer_name]
         return layer.key, layer.value
+
+    def remote_address(self, layer_name: str, plane: int) -> int:
+        """Return this rank's device mapping, which can differ from the CPU VA."""
+        self._require_open()
+        if plane not in (0, 1):
+            raise ValueError("KVIO remote plane must be K=0 or V=1")
+        layer = self._layers[layer_name]
+        metadata = layer.key_metadata if plane == 0 else layer.value_metadata
+        base = self.remote_pool.data_ptr() if self.shared_store is None else self.shared_store.device_address
+        return base + int(metadata[0])
 
     def upload_snapshot(
         self,
@@ -206,6 +267,7 @@ class KVIOBackend:
         block_ids: torch.Tensor | None = None,
     ) -> None:
         """Load actual payload into the same remote segment used by GET."""
+        self._require_open()
         for source, destination in zip((key, value), self.remote_caches(layer_name)):
             if not destination.numel():
                 if source is not None and source.numel():
@@ -242,6 +304,7 @@ class KVIOBackend:
         on the owner's KVIO stream. Separate output plans preserve each
         consumer's routes until its Attention has finished reading them.
         """
+        self._require_open()
         layer = self._layers[layer_name]
         rows = plan.topk.shape[0]
         if plan.control_offset != _COMPACT_PLAN_CONTROL or not 0 < rows <= self.consumer_plan.shape[0]:
@@ -254,7 +317,7 @@ class KVIOBackend:
             or ready.shape != (rows, 1, _COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS)
             or ready.shape != membership.shape
             or ready.dtype != torch.int16
-            or ready.device != self.remote_pool.device
+            or ready.device != self.device
             or not ready.is_contiguous()
         ):
             raise ValueError("KVIO consumer plan must be matching contiguous int16 [rows, 1, 2096] on the cache device")
@@ -285,7 +348,7 @@ class KVIOBackend:
 
     def _latch_submission_error(self) -> None:
         error = self.primitive.workspace.error_code
-        if self.remote_pool.device.type == "cpu":
+        if self.device.type == "cpu":
             if int(self.error_latch[0]) == 0:
                 self.error_latch.copy_(error)
             error.copy_(self.error_latch)
@@ -296,7 +359,7 @@ class KVIOBackend:
 
     def _finalize_gather(self, ready: torch.Tensor, physical_table: torch.Tensor, counters: torch.Tensor) -> None:
         workspace = self.primitive.workspace
-        if self.remote_pool.device.type == "cpu":
+        if self.device.type == "cpu":
             self._latch_submission_error()
             counters[0] += 1
             if int(self.error_latch[0]):
@@ -351,14 +414,33 @@ class KVIOBackend:
                 ):
                     raise ValueError("KVIO remote tail caches require [pages, page_size, (1), token_dim]")
                 geometry.append((mr_id, int(metadata[0]), int(metadata[1]), width, tokens // pools, tokens))
-        self._writeback_geometry = torch.tensor(geometry, dtype=torch.int64, device=self.remote_pool.device)
+        self._writeback_geometry = torch.tensor(geometry, dtype=torch.int64, device=self.device)
         states = _MAX_PLANES * len(self._layers) * pools * _TAIL_SLOTS
-        self._writeback_snapshot = torch.empty(
-            (states, _PUT_SNAPSHOT_WORDS), dtype=torch.int64, device=self.remote_pool.device
-        )
+        self._writeback_snapshot = torch.empty((states, _PUT_SNAPSHOT_WORDS), dtype=torch.int64, device=self.device)
         self._writeback_pools, self._writeback_page_size = pools, page_size
 
     def writeback_completed_blocks(
+        self,
+        tags,
+        valid,
+        dirty,
+        request_pools,
+        host_blocks,
+        confirmed,
+        sampled_token_ids,
+        num_requests: int,
+        page_size: int,
+    ) -> None:
+        """TP1 plan → PUT → Wait → validate → dirty publication."""
+        if num_requests == 0:
+            return
+        self.submit_writeback(
+            tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids, num_requests, page_size
+        )
+        self.validate_writeback(tags, valid, dirty, host_blocks)
+        self.finalize_writeback(dirty)
+
+    def submit_writeback(
         self,
         tags: torch.Tensor,
         valid: torch.Tensor,
@@ -369,13 +451,16 @@ class KVIOBackend:
         sampled_token_ids: torch.Tensor,
         num_requests: int,
         page_size: int,
+        *,
+        write: bool = True,
     ) -> None:
-        """PUT accepted complete tail pages, wait, then clear their dirty state.
+        """Plan eligible pages and optionally submit owner PUT; retain all dirty state.
 
         The owner serializes this with Gather and joins writers before calling.
         A batch error preserves every dirty bit and permanently poisons the
         context. Sampling acceptance and descriptor counts stay on the device.
         """
+        self._require_open()
         if self._writeback_geometry is None or self._writeback_snapshot is None:
             raise RuntimeError("KVIO configure_writeback must run before tail PUT or graph capture")
         pools, layers = self._writeback_pools, len(self._layers)
@@ -399,14 +484,15 @@ class KVIOBackend:
         if valid.dtype not in (torch.bool, torch.uint8) or sampled_token_ids.dtype not in integer_types:
             raise ValueError("KVIO tail validity must be bool/uint8 and sampled token IDs must be integer")
         for tensor in (tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids):
-            if tensor.device != self.remote_pool.device or (
-                tensor is not sampled_token_ids and not tensor.is_contiguous()
-            ):
+            if tensor.device != self.device or (tensor is not sampled_token_ids and not tensor.is_contiguous()):
                 raise ValueError("KVIO tail tensors must be contiguous on the registered device")
-        if num_requests == 0:
-            return
         ws = self.primitive.workspace
-        if self.remote_pool.device.type == "cpu":
+        if num_requests == 0:
+            ws.io_nums.zero_()
+            ws.error_code.zero_()
+            self._latch_submission_error()
+            return
+        if self.device.type == "cpu":
             self._plan_writeback_cpu(
                 tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids, num_requests
             )
@@ -430,24 +516,59 @@ class KVIOBackend:
                 num_requests,
             )
         self._latch_submission_error()
-        self.primitive.transfer(MOCK_PUT_OPCODE)
+        if write:
+            self.primitive.transfer(MOCK_PUT_OPCODE)
         self._latch_submission_error()
-        if self.remote_pool.device.type == "cpu":
-            self._finalize_writeback_cpu(tags, valid, dirty, host_blocks)
-        else:
-            from vllm_ascend.ops.triton.kvio_writeback import finalize_writeback
 
-            finalize_writeback(
+    def validate_writeback(self, tags, valid, dirty, host_blocks) -> None:
+        """Validate all completed generations before the TP group commit decision."""
+        self._require_open()
+        if self.device.type == "cpu":
+            self._validate_writeback_cpu(tags, valid, dirty, host_blocks)
+        else:
+            from vllm_ascend.ops.triton.kvio_writeback import validate_writeback
+
+            validate_writeback(
                 self._writeback_snapshot,
                 tags,
                 valid,
                 dirty,
                 host_blocks,
-                ws,
+                self.primitive.workspace,
+                self.error_latch,
+                self._writeback_pools,
+                self._writeback_page_size,
+            )
+
+    def finalize_writeback(self, dirty, *, record_io: bool = True) -> None:
+        """Clear eligible local dirty bits only after every TP peer agreed success.
+
+        The manager first publishes any collective error on every peer. Only
+        the owner records physical PUT I/O; followers publish their local state.
+        """
+        self._require_open()
+        if self.device.type == "cpu":
+            ws = self.primitive.workspace
+            count = int(ws.io_nums[0])
+            if record_io:
+                self.put_counters[0] += 1
+            if int(self.error_latch[0]):
+                return
+            for state in self._writeback_snapshot[:count, 0].tolist():
+                dirty.view(-1)[state] = 0
+            if record_io:
+                self.put_counters[1] += count
+                self.put_counters[2] += ws.block_lengths[:count].sum()
+        else:
+            from vllm_ascend.ops.triton.kvio_writeback import commit_writeback
+
+            commit_writeback(
+                self._writeback_snapshot,
+                dirty,
+                self.primitive.workspace,
                 self.error_latch,
                 self.put_counters,
-                pools,
-                page_size,
+                record_io=record_io,
             )
 
     def _plan_writeback_cpu(self, tags, valid, dirty, request_pools, host_blocks, confirmed, sampled, num_requests):
@@ -498,10 +619,9 @@ class KVIOBackend:
         ws.io_nums[0], ws.io_nums[1] = count, dropped
         ws.error_code.fill_(ERROR_OVERFLOW if dropped else ERROR_INVALID if invalid else 0)
 
-    def _finalize_writeback_cpu(self, tags, valid, dirty, host_blocks):
+    def _validate_writeback_cpu(self, tags, valid, dirty, host_blocks):
         ws = self.primitive.workspace
         count, page = int(ws.io_nums[0]), self._writeback_page_size
-        self.put_counters[0] += 1
         if int(self.error_latch[0]):
             return
         for state, logical, host in self._writeback_snapshot[:count].tolist():
@@ -515,7 +635,3 @@ class KVIOBackend:
                 ws.error_code.fill_(ERROR_INVALID)
                 self._latch_submission_error()
                 return
-        for state in self._writeback_snapshot[:count, 0].tolist():
-            dirty.view(-1)[state] = 0
-        self.put_counters[1] += count
-        self.put_counters[2] += ws.block_lengths[:count].sum()

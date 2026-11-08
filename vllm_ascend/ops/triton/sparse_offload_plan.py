@@ -486,12 +486,26 @@ def _prepare_tail_pages(
 
 
 def prepare_tail_pages(
-    cache, host, metadata, tags, valid, dirty, errors, confirmed, origin, request_pools, host_blocks, page_size, publish
+    cache,
+    host,
+    metadata,
+    tags,
+    valid,
+    dirty,
+    errors,
+    confirmed,
+    origin,
+    request_pools,
+    host_blocks,
+    page_size,
+    publish,
+    *,
+    host_address=None,
 ):
     """Admit/rotate clean pages and reserve this step's ordered KV writes."""
     _prepare_tail_pages[(getattr(metadata, "num_decodes", metadata.cum_query_lens.numel()), 2)](
         cache,
-        host.data_ptr(),
+        host.data_ptr() if host_address is None else host_address,
         metadata.req_ids_tensor,
         metadata.seq_lens,
         metadata.cum_query_lens,

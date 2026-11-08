@@ -143,13 +143,25 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("KVIO online P/D currently requires kvio_mock=true in connector extra config")
         parallel = vllm_config.parallel_config
         dimensions = (
-            "tensor_parallel_size",
             "pipeline_parallel_size",
             "prefill_context_parallel_size",
             "decode_context_parallel_size",
         )
         if any(getattr(parallel, dimension, 1) != 1 for dimension in dimensions):
-            raise ValueError("KVIO online P/D currently requires TP=PP=PCP=DCP=1")
+            raise ValueError("KVIO online P/D requires PP=PCP=DCP=1")
+        tp_size = getattr(parallel, "tensor_parallel_size", 1)
+        if tp_size not in (1, 2):
+            raise ValueError("KVIO online P/D supports only symmetric TP1 or TP2")
+        if tp_size == 2:
+            if not vllm_config.model_config.enforce_eager:
+                raise ValueError("KVIO online P/D TP2 currently requires enforce_eager=true")
+            if getattr(vllm_config, "speculative_config", None) is not None:
+                raise ValueError("KVIO online P/D TP2 currently requires MTP disabled")
+            if any(
+                getattr(offload_config, name, False)
+                for name in ("prefetch_indexshare_kv", "enable_prefetch_with_hidden_states")
+            ):
+                raise ValueError("KVIO online P/D TP2 currently requires prefetch disabled")
         if not self.use_layerwise:
             raise ValueError("KVIO online P/D requires use_layerwise=true")
         if self.is_producer and not vllm_config.model_config.enforce_eager:

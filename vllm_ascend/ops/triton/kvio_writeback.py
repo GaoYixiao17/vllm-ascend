@@ -143,7 +143,15 @@ def _validate_completion(
 
 @triton.jit
 def _commit_writeback(
-    snapshot, dirty, io_nums, lengths, error_latch, counters, CAPACITY: tl.constexpr, BLOCK: tl.constexpr
+    snapshot,
+    dirty,
+    io_nums,
+    lengths,
+    error_latch,
+    counters,
+    CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    RECORD_IO: tl.constexpr,
 ):
     index = tl.arange(0, BLOCK)
     count = tl.load(io_nums)
@@ -152,9 +160,10 @@ def _commit_writeback(
     state = tl.load(snapshot + index * 3, active, other=0)
     size = tl.load(lengths + index, active, other=0)
     tl.store(dirty + state, 0, active & success)
-    tl.store(counters, tl.load(counters) + 1)
-    tl.store(counters + 1, tl.load(counters + 1) + tl.where(success, count, 0))
-    tl.store(counters + 2, tl.load(counters + 2) + tl.where(success, tl.sum(size, 0), 0))
+    if RECORD_IO:
+        tl.store(counters, tl.load(counters) + 1)
+        tl.store(counters + 1, tl.load(counters + 1) + tl.where(success, count, 0))
+        tl.store(counters + 2, tl.load(counters + 2) + tl.where(success, tl.sum(size, 0), 0))
 
 
 def plan_writeback(
@@ -207,10 +216,9 @@ def plan_writeback(
     )
 
 
-def finalize_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, error_latch, counters, pools, page_size):
-    """After Wait, validate generation globally before clearing any dirty bit."""
+def validate_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, error_latch, pools, page_size):
+    """After Wait validate every generation; leave dirty unchanged for TP agreement."""
     capacity = min(snapshot.shape[0], workspace.mr_ids.numel())
-    block = triton.next_power_of_2(capacity)
     _validate_completion[(1,)](
         snapshot,
         tags,
@@ -225,6 +233,12 @@ def finalize_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, err
         triton.next_power_of_2(page_size),
     )
     latch_submission_error(workspace.error_code, error_latch)
+
+
+def commit_writeback(snapshot, dirty, workspace, error_latch, counters, *, record_io=True):
+    """Publish local dirty state after the caller's complete group error check."""
+    capacity = min(snapshot.shape[0], workspace.mr_ids.numel())
+    block = triton.next_power_of_2(capacity)
     _commit_writeback[(1,)](
         snapshot,
         dirty,
@@ -234,4 +248,5 @@ def finalize_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, err
         counters,
         capacity,
         block,
+        record_io,
     )

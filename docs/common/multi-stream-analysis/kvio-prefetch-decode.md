@@ -613,3 +613,67 @@ B2/B4 的同 rank、同 decode step 实际请求 ID 和 scheduled token 均有�
 所有 KVIO P/D 运行均无 MemFabric 模块加载，组件发送/读回 hash 一致，结束后请求资源归零。
 本次结果只覆盖 TP1、真实八主层模型及 FULL 的真实 draft 层，传输保持 HBM/socket mock。
 原生 RDMA、多 TP 和完整模型在线 P/D 仍待验收；本节没有新增性能采集，不改变第 11 节的历史性能结论。
+
+## 14. TP2 eager 共享冷存储与整组提交
+
+TP2 首批关闭预取和 MTP，P/D 各为 TP2/DP1/EP2，保持同步 eager 调度。
+本节沿用 M0–M5 模块划分，改变远端存储与 M5 的完成协议，不引用前述 TP1 的性能数字。
+
+| 模块 | TP2 数据与资源 | 有序依赖 |
+| --- | --- | --- |
+| P/D ingress | P0→D0 传 main KV；每个 rank 单独传 indexer/scale | rank 端口、session、generation 与 ACK 校验后写入 |
+| 冷存储 | 一个 CPU mmap；各 NPU 独立 HostRegister 与映射地址 | 只广播 file identity/布局，不跨进程借用虚拟地址 |
+| M0–M3 plan/GET | 各 rank 的 Lookup、MR、描述符、热缓存均独立 | 原 KVIO 流 fork → Plan/GET/Wait → join |
+| M4 Attention | 每个 rank 消费本地热缓存 | 整组接收完成后才进入 decode |
+| M5 accepted-tail | TP0 单独 PUT；各 rank 校验本地 generation | 所有 rank 同意成功后才清本地 dirty、发布样本 |
+| shutdown | 停止 receiver，释放借用视图，同步 NPU 后 unregister/unmap | 不在 shutdown 做 collective；最后一个 mapping 释放物理页 |
+
+```mermaid
+flowchart LR
+    P0["P TP0 main KV"] --> C["D 单份共享冷池"]
+    P["P 各 rank indexer/scale"] --> I["D 各 rank 本地 HBM"]
+    C --> R["全部 rank 接收完成交集"]
+    I --> R
+    R --> G["各 rank Lookup → GET → Wait → 热缓存 Attention"]
+    G --> E["整组前向错误检查"]
+    E --> W["TP0 PUT/Wait；peer 仅 plan"]
+    W --> V["各 rank generation 校验与 stream join"]
+    V --> A["CPU group 汇总错误"]
+    A --> D["全组成功才清 dirty / 发布样本"]
+```
+
+接收和发送线程不执行 TP collective；engine 调用边界交换状态。早完成 rank 保留 pending 完成集合，
+按内部 request ID 与 generation 求全组交集，不能提前清空一次性通知。任一 rank 的正常传输错误或
+状态校验错误先交换，再一致失败，避免部分 rank 离开后其他 rank 进入下一个集合通信。
+硬件致命异常或进程消失仍交由进程组超时及 engine teardown 处理，不声明同引擎自动恢复。
+
+模块主串行链为接收 → 全组 ready → 本地 plan/GET/Wait/Attention → owner PUT/Wait →
+全组 generation/错误确认 → dirty publication。本批不增加并行窗口；CPU 状态交换和 host 错误读回
+是明确的 eager 功能边界，不能用这些结果宣称图模式性能改善。TP1 的原生 FULL、MTP 和预取路径保留。
+
+共享冷池审计按 DP 组校验两个 rank 的 st_dev/st_ino/size 一致；各进程 CPU/NPU 虚拟地址允许不同。
+单卡映射读取与双独立进程/双 NPU owner PUT→CPU/peer GET 可见性探针已通过；整网与最终回归结果
+记录在 KVIO_ONLINE_PD 文档及本地 TP2 验收产物中。
+
+### 14.1 TP2 eager 验收结果
+
+真实八主层 GLM C8 模型完成两组 P2→D2 对照：4096 输入的单请求，以及
+2177/4095/4096/4225 输入的四个顺序请求，每条输出 128 token。
+共 5 条请求、640 token 与新采集的同 TP MemFabric Gather/resident 参考完全一致。
+参考通过既有预取配置选择 resident 路径，KVIO 仍关闭预取；不据此比较耗时。
+两组均为 BS1、MTP0、同步 eager，不属于多请求设备批处理。
+
+四请求组中两个 D rank 的物理 backing identity 完全一致，文件大小为 48369664 字节；
+各自提交 97413 条 GET 描述符。仅 owner 提交 32 条 PUT，实际写回 2686976 字节，
+peer 的 PUT 调用、描述符和字节均为零。owner 的 52 个组件与 peer 的 20 个 indexer/scale
+组件发送/读回 hash 全部匹配。全部 P/D rank 有真实 forward 记录，无 MemFabric 加载、
+无失败、无遗留请求分配。
+
+1041 项 CPU 回归、55 项既有 TP1 NPU 回归和 2 项新双卡 BF16/C8 manager 验证通过。
+双卡用例覆盖 CPU/设备/peer 可见性、组完成前保留 dirty、单 rank 错误一致失败及 sticky poison。
+另跑 TP1 FULL/MTP3 双预取兼容性：128 token 完全一致、实际接受 1 个 draft、观察到原生 replay。
+这项兼容性结果不等于 TP2 FULL 验收。25 文件范围 CI 通过；全仓仅有原有 7 处 C++ codespell 问题。
+
+本批保持传输 mock 与 MemFabric 兼容。TP2 FULL、预取/MTP、多请求批处理、更大 TP、完整模型及
+原生 RDMA 待后续逐步验收；图模式性能另行采集。本地原始记录与代码快照位于
+`benchmarks/sparse_kv_offload/results/kvio_tp2_20261108`。

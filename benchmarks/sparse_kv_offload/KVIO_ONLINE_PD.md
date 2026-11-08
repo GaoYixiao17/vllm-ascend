@@ -12,7 +12,8 @@ their timings do not measure native RDMA or KVIO transport performance.
 
 ## Supported scope
 
-- Dedicated P and D servers, TP=PP=PCP=DCP=1; independent DP/EP workers.
+- Dedicated P and D servers, PP=PCP=DCP=1; TP1 with independent DP/EP workers.
+- A separate symmetric TP2 eager pilot, with the restrictions below.
 - Eager P with chunked prefill; eager or native FULL Decode.
 - No MTP, or MTP3 enabled on both servers with real draft-layer weights.
 - Sparse offload and `turbo_lookup` on D; both prefetch options default off.
@@ -213,6 +214,59 @@ Final validation waits for zero active requests and owned blocks on D, and
 zero active requests, sessions, progress entries and active cancellation state
 on P. Only completed receipts contribute successful hash pairs; partial
 cancelled payloads are never counted as completed transfers.
+
+## Symmetric TP2 eager pilot
+
+`--tensor-parallel-size` is independent of the device lists. With
+`--prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2`, each
+role has TP2, DP1 and EP2. The device lists do not become two DP replicas.
+The initial TP2 stage requires exactly two cards per role, eager Decode,
+MTP0, capacity 1 and both KVIO prefetch flags disabled. The existing TP1
+capacity-2/4, FULL and MTP paths keep their existing settings.
+
+The cold main KV segment is shared inside the D TP group. P rank 0 sends main
+KV to D rank 0; each P rank sends its local indexer and scales to the matching
+D rank. Every D rank retains its own hot cache and submits its own GETs.
+Only TP rank 0 commits main PUTs. Readiness and failure publication must cover
+the entire TP group before sampled output becomes visible.
+
+Each worker writes a distinct `worker-dpN-tpM.json` audit. Validation requires
+every expected rank, completed request components and released resources,
+with rank-local indexer/scale hashes and positive GET work. Main hashes and
+positive PUT counters belong to rank 0; non-owner ranks must report zero PUTs.
+Hash comparison includes the DP/TP identity so one rank cannot overwrite or
+stand in for another. Both roles additionally record actual completed forwards
+for every formal response child in `tp-forwards-dpN-tpM.jsonl`.
+
+Every D rank records the actual shared store's `fstat` identity. The group's
+`st_dev`, `st_ino` and positive file size must match exactly. A common path or
+matching main hash alone does not establish shared physical backing. Each
+rank's mapped host/device addresses are recorded but may differ between
+processes. The summary retains this physical-backing evidence.
+
+Collect a fresh TP2 resident golden first; a TP1 golden is rejected. Golden
+provenance includes the exact TP, DP and EP topology, the original mode/MTP/
+input checks and completed forward evidence from both TP ranks on both roles.
+The acceptance environment provides
+`/tmp/kvio_resident_tp2_reference.py` for this explicit MemFabric resident
+collection. Its actual Gather/resident reference settings remain recorded;
+it does not enable prefetch in the KVIO run or add MemFabric to KVIO workers.
+The same scenario then runs through KVIO, for example:
+
+```bash
+python3 benchmarks/sparse_kv_offload/run_online_pd.py \
+  --model /path/to/checkpoint --env /path/to/runtime-env.sh \
+  --binding-dir /path/to/matching-torch-extension \
+  --prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2 \
+  --request-scenarios /path/to/tp2-eager-scenario.json --max-num-seqs 1 \
+  --mtp-tokens 0 --decode-eager \
+  --baseline-results /path/to/fresh-tp2-resident/baseline.json \
+  --output /tmp/kvio-online-tp2-eager
+```
+
+Prepare-only generation and CPU audit tests establish the test setup. Actual
+TP2 numerical correctness, shared-mapping visibility and transfer completion
+require the corresponding real model run and complete rank evidence.
 
 ## Actual device batches of 2 or 4
 
@@ -595,3 +649,54 @@ activity and released request resources. The remote pool is device memory and
 the online ingress is a socket mock. Native RDMA, native PUT opcode semantics,
 TP greater than one, asynchronous scheduling and full-model online P/D remain
 unverified. No new graph-mode performance improvement is claimed here.
+
+## TP2 eager acceptance (2026-11-09)
+
+The symmetric P2→D2 stage passed with the real eight-main-layer GLM C8
+checkpoint, TP2/DP1/EP2 per role, MTP0, both prefetch flags disabled and
+capacity 1. The cold main KV uses one file-backed CPU mmap per D TP group;
+each NPU registers its own mapping. There is no per-rank cold HBM replica.
+The shared path is unlinked after all-rank attachment, allowing independent
+shutdown while the remaining mappings retain their physical pages.
+
+| Actual TP2 online case | Prompt lengths | Output tokens | Exact same-TP resident comparison | Owner PUT descriptors / bytes |
+| --- | --- | --- | --- | --- |
+| Single request | 4096 | 128 | passed | 8 / 671744 |
+| Four sequential requests | 2177, 4095, 4096, 4225 | 512 | passed | 32 / 2686976 |
+
+All five requests, 640 output tokens, matched fresh TP2 MemFabric Gather/resident
+references. Resident selection in that reference uses its existing prefetch
+settings; KVIO prefetch remains disabled. This is a functional comparison,
+not a timing comparison. The four-request case is sequential BS1 and is not
+device batching.
+
+In the four-request case, both D ranks recorded the same physical backing
+(`st_dev=64`, `st_ino=156963340`, file size 48369664 bytes), including the
+header/alignment. Each rank submitted 97413 GET descriptors. Only rank 0
+submitted PUTs: 32 descriptors, 2686976 bytes; rank 1 reported zero PUT calls,
+descriptors and bytes. Producer/consumer hashes matched for all 52 owner
+components and 20 peer indexer/scale components. All four P/D workers recorded
+actual request forwards, no loaded MemFabric modules, zero failures and no
+remaining request allocations.
+
+The combined CPU regression passed 1041 tests, including real two-process
+Gloo completion/failure cases. The NPU regression passed 55 existing TP1 cases
+and two new two-card BF16/C8 manager cases. The latter verify shared physical
+backing, CPU/device/peer visibility, owner-only PUT, dirty retention before
+group completion, rank-local failure propagation, sticky poison and cleanup.
+A separate TP1 FULL/MTP3 dual-prefetch compatibility run matched all 128 output
+tokens, accepted one actual draft token and observed native Graph replay.
+TP2 FULL was not enabled by that compatibility check.
+
+Scoped CI passed for all 25 changed files. Full-repository CI retains seven
+existing C++ codespell findings outside this change. Raw model runs remain in
+the validation container under `/tmp/kvio-tp2-closure-20261108`; source snapshots,
+tests, probes and audit evidence are retained locally under
+`benchmarks/sparse_kv_offload/results/kvio_tp2_20261108` and excluded from the
+code commit.
+
+Transport remains mocked, using socket ingress and mapped-host descriptor
+GET/PUT. MemFabric remains supported on its existing branch. TP2 FULL,
+prefetch/MTP, device batching, larger or asymmetric TP, full-model online P/D
+and native RDMA remain separate work. This stage adds no graph performance
+claim.

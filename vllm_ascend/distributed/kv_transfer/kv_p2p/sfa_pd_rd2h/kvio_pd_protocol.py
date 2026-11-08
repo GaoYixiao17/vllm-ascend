@@ -9,6 +9,7 @@ VERSION = 1
 DEFAULT_MAX_HEADER_BYTES = 16 * 1024
 DEFAULT_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
 CORRELATION_FIELDS = ("version", "session", "request_id", "generation", "layer", "component", "seq")
+OPTIONAL_CORRELATION_FIELDS = ("tp_rank", "tp_size")
 _IDENTIFIER_LIMIT = 1024
 _ERROR_LIMIT = 1024
 
@@ -31,6 +32,10 @@ def validate_header(header: dict[str, Any]) -> None:
             raise ProtocolError(f"KVIO {field} must not be empty")
     if type(header.get("seq")) is not int or header["seq"] < 0:
         raise ProtocolError("KVIO seq must be a nonnegative integer")
+    if any(field in header for field in OPTIONAL_CORRELATION_FIELDS):
+        size, rank = header.get("tp_size"), header.get("tp_rank")
+        if type(size) is not int or type(rank) is not int or size not in (1, 2) or not 0 <= rank < size:
+            raise ProtocolError("KVIO optional TP identity requires a valid matching rank and size")
 
 
 def encode_header(header: dict[str, Any], max_bytes: int = DEFAULT_MAX_HEADER_BYTES) -> bytes:
@@ -64,11 +69,11 @@ def _reject_nonfinite(value: str) -> None:
 def make_reply(
     header: dict[str, Any], *, error: str | None = None, result: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    reply = {field: header[field] for field in CORRELATION_FIELDS if field in header}
+    reply = {field: header[field] for field in (*CORRELATION_FIELDS, *OPTIONAL_CORRELATION_FIELDS) if field in header}
     if result is not None:
         if not isinstance(result, dict):
             raise ProtocolError("KVIO handler must return a dict or None")
-        if any(field in result for field in (*CORRELATION_FIELDS, "status", "error")):
+        if any(field in result for field in (*CORRELATION_FIELDS, *OPTIONAL_CORRELATION_FIELDS, "status", "error")):
             raise ProtocolError("KVIO handler result cannot replace reply identity or status")
         reply.update(result)
     reply["status"] = "ACK" if error is None else "ERROR"
@@ -81,5 +86,7 @@ def validate_reply(request: dict[str, Any], reply: dict[str, Any]) -> None:
     validate_header(reply)
     if any(reply.get(field) != request[field] for field in CORRELATION_FIELDS):
         raise ProtocolError("KVIO reply does not match the submitted chunk identity")
+    if any(reply.get(field) != request.get(field) for field in OPTIONAL_CORRELATION_FIELDS):
+        raise ProtocolError("KVIO reply does not match the submitted TP rank identity")
     if reply.get("status") not in ("ACK", "ERROR"):
         raise ProtocolError("KVIO reply is missing ACK/ERROR status")
