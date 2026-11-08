@@ -23,7 +23,16 @@ import time
 import urllib.request
 from pathlib import Path
 
+from online_pd_batch import (
+    attach_batch_steps,
+    batch_choices,
+    batch_submission,
+    read_batch_steps,
+    request_groups,
+    validate_device_batch_evidence,
+)
 from online_pd_cancel_probe import run_cancel_probe
+from online_pd_mtp import fetch_mtp_metrics, finish_mtp_acceptance, validate_mtp_acceptance
 
 REPO = Path(__file__).resolve().parents[2]
 WORKER_MODULE = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker"
@@ -38,7 +47,7 @@ def devices(value):
 
 
 def request_plan(options):
-    """Normalize explicit request order without implying device batch support."""
+    """Normalize ordered clients or explicit children of an HTTP prompt batch."""
     path = getattr(options, "request_scenarios", None)
     source = json.loads(path.read_text()) if path else {}
     if not isinstance(source, dict) or set(source) - {"requests", "client_concurrency", "max_num_seqs"}:
@@ -46,10 +55,14 @@ def request_plan(options):
     concurrency = source.get("client_concurrency", 1)
     maximum = getattr(options, "max_num_seqs", 1)
     configured_maximum = source.get("max_num_seqs", maximum)
-    if type(maximum) is not int or maximum != 1 or type(configured_maximum) is not int or configured_maximum != 1:
-        raise ValueError("Online scenarios currently require max_num_seqs=1; client concurrency is queueing only")
+    if type(maximum) is not int or maximum not in (1, 2, 4) or configured_maximum != maximum:
+        raise ValueError("max_num_seqs must be 1, 2 or 4 and match the scenario")
+    if type(configured_maximum) is not int:
+        raise ValueError("Scenario max_num_seqs must be an integer")
     if type(concurrency) is not int or concurrency not in (1, 2):
         raise ValueError("client_concurrency must be 1 or 2")
+    if maximum > 1 and (path is None or concurrency != 1):
+        raise ValueError("Device batch scenarios require explicit groups and one HTTP client")
     entries = (
         source.get("requests")
         if path
@@ -106,7 +119,7 @@ def request_plan(options):
         requests.append(record)
     if concurrency == 2 and not any(a["group"] == b["group"] for a, b in zip(requests, requests[1:])):
         raise ValueError("Two-client scenarios require at least one group containing multiple requests")
-    return {
+    plan = {
         "schema_version": 1,
         "max_num_seqs": 1,
         "client_concurrency": concurrency,
@@ -114,6 +127,18 @@ def request_plan(options):
         "execution_scope": "client_queue_only_device_max_num_seqs_1",
         "requests": requests,
     }
+    if maximum > 1:
+        groups = request_groups(plan)
+        if any(len(group) > maximum for group in groups) or not any(len(group) == maximum for group in groups):
+            raise ValueError("Device batches must fit max_num_seqs and include a full-capacity group")
+        if any(len({request["output_tokens"] for _, request in group}) != 1 for group in groups):
+            raise ValueError("Children in one HTTP prompt batch require identical output token limits")
+        plan.update(
+            max_num_seqs=maximum,
+            admission_policy="single_http_prompt_batch",
+            execution_scope="local_same_step_device_batch",
+        )
+    return plan
 
 
 def plan_provenance(options):
@@ -300,9 +325,11 @@ def server_arguments(options, role):
         "--block-size",
         "128",
         "--max-num-batched-tokens",
-        str(options.prefill_batch_tokens if producer else options.mtp_tokens + 1),
+        str(
+            options.prefill_batch_tokens if producer else getattr(options, "max_num_seqs", 1) * (options.mtp_tokens + 1)
+        ),
         "--num-gpu-blocks-override",
-        str((options.max_model_len + 127) // 128 + 8),
+        str(getattr(options, "max_num_seqs", 1) * ((options.max_model_len + 127) // 128) + 8),
         "--gpu-memory-utilization",
         str(options.memory_utilization),
         "--kv-cache-dtype",
@@ -347,7 +374,12 @@ def server_arguments(options, role):
         args.append("--enforce-eager")
         graph = {"cudagraph_mode": "NONE", "cudagraph_capture_sizes": []}
     else:
-        graph = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [options.mtp_tokens + 1]}
+        graph = {
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [
+                size * (options.mtp_tokens + 1) for size in range(1, getattr(options, "max_num_seqs", 1) + 1)
+            ],
+        }
     args.extend(["--compilation-config", json.dumps(graph)])
     return args
 
@@ -426,6 +458,12 @@ def load_baseline(options):
             raise ValueError("Baseline prompt token IDs differ from the explicit request scenario")
     if plan["client_concurrency"] == 2:
         validate_queue_evidence(plan, baseline.get("queue_evidence", []))
+    if plan["max_num_seqs"] > 1:
+        if reference != "memfabric_gather_resident":
+            raise ValueError("Device batch acceptance requires a measured same-batch resident reference")
+        validate_device_batch_evidence(plan, baseline.get("device_batch_evidence", []))
+    if getattr(options, "require_mtp_acceptance", False):
+        validate_mtp_acceptance(baseline.get("mtp_acceptance_evidence"), rounds)
     return baseline
 
 
@@ -462,12 +500,18 @@ def prepare(options):
     plan = validate_request_lengths(options, model)
     if plan["client_concurrency"] == 2 and (len(prefill_cards) != 1 or len(decode_cards) != 1):
         raise ValueError("Ordered client queue scenarios currently require one device per role")
+    if plan["max_num_seqs"] > 1 and (len(prefill_cards) != 1 or len(decode_cards) != 1):
+        raise ValueError("Device batch acceptance requires one local P device and one local D device")
     if options.mtp_tokens not in (0, 3):
         raise ValueError("Supported validation stages are no MTP or MTP3")
+    if getattr(options, "require_mtp_acceptance", False) and not options.mtp_tokens:
+        raise ValueError("require-mtp-acceptance requires actual MTP tokens")
     if options.mtp_tokens and not model.get("num_nextn_predict_layers"):
         raise ValueError("MTP validation requires real draft layers in the checkpoint")
     if not 0 < options.prefill_batch_tokens <= options.max_model_len:
         raise ValueError("prefill-batch-tokens must be positive and no larger than max-model-len")
+    if options.prefill_batch_tokens < plan["max_num_seqs"]:
+        raise ValueError("prefill-batch-tokens must accommodate every sequence")
     baseline = load_baseline(options)
     run = options.output.resolve()
     run.mkdir(parents=True, exist_ok=False)
@@ -495,6 +539,7 @@ def prepare(options):
         else None,
         "commands": {},
         "cancel_probe": getattr(options, "cancel_probe", False),
+        "require_mtp_acceptance": getattr(options, "require_mtp_acceptance", False),
         "prefetch_flags": {
             "hidden_state": getattr(options, "hidden_state_prefetch", False),
             "indexshare": getattr(options, "indexshare_prefetch", False),
@@ -510,6 +555,18 @@ def prepare(options):
             "from run_online_pd import install_online_audit\n"
             f"install_online_audit({role!r}, {str(run / role)!r})\n"
         )
+        if role == "decode" and plan["max_num_seqs"] > 1:
+            with (boot / "sitecustomize.py").open("a") as stream:
+                stream.write(
+                    "from online_pd_batch import install_device_batch_audit\n"
+                    f"install_device_batch_audit({str(run / role)!r})\n"
+                )
+        if role == "decode" and getattr(options, "require_mtp_acceptance", False):
+            with (boot / "sitecustomize.py").open("a") as stream:
+                stream.write(
+                    "from online_pd_mtp import install_mtp_sampling_audit\n"
+                    f"install_mtp_sampling_audit({str(run / role)!r})\n"
+                )
         args = server_arguments(options, role)
         config["commands"][role] = args
         shell = ["#!/usr/bin/env bash", "set -eo pipefail"]
@@ -638,6 +695,42 @@ def post(url, body, timeout=600):
         return json.load(response)
 
 
+def run_batch_requests(options, run, baseline, plan):
+    """Keep exact golden child order and require actual local decode batching."""
+    records, submissions = [None] * len(plan["requests"]), []
+    for group in request_groups(plan):
+        references = [baseline["rounds"][number] for number, _ in group]
+        body = completion_body(group[0][1], [record["prompt_token_ids"] for record in references])
+        response = post(f"http://127.0.0.1:{options.proxy_port}/v1/completions", body)
+        choices = batch_choices(response, len(group))
+        (run / f"batch-group-{group[0][1]['group']}.json").write_text(json.dumps(response, indent=2) + "\n")
+        for (number, request), reference, choice in zip(group, references, choices):
+            generated = choice.get("token_ids")
+            (run / f"round-{number}.json").write_text(
+                json.dumps({"request": request, "baseline": reference, "online_pd": choice}, indent=2) + "\n"
+            )
+            if generated != reference["output_token_ids"] or len(generated) != request["output_tokens"]:
+                raise RuntimeError(
+                    f"Online batch child differs from its exact resident reference; see round-{number}.json"
+                )
+            records[number] = {
+                "round": number,
+                "request_id": request["request_id"],
+                "group": request["group"],
+                "prompt_tokens": len(reference["prompt_token_ids"]),
+                "output_tokens": len(generated),
+                "tokens_match": True,
+                "first_difference": None,
+            }
+            if getattr(options, "require_mtp_acceptance", False):
+                records[number].update(response_id=response.get("id"), choice_index=choice["index"])
+        submissions.append(batch_submission(group, response))
+    evidence = attach_batch_steps(plan, submissions, read_batch_steps(run / "decode"))
+    (run / "device-batch-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    (run / "queue-evidence.json").write_text("[]\n")
+    return records
+
+
 def run_requests(options, run):
     proxy = f"http://127.0.0.1:{options.proxy_port}"
     baseline_path = run / "baseline-input.json"
@@ -645,6 +738,8 @@ def run_requests(options, run):
         raise RuntimeError("Online model acceptance requires an explicit measured --baseline-results")
     baseline = json.loads(baseline_path.read_text())
     plan = request_plan(options)
+    if plan["max_num_seqs"] > 1:
+        return run_batch_requests(options, run, baseline, plan)
 
     def invoke(number, request):
         reference = baseline["rounds"][number]
@@ -660,7 +755,7 @@ def run_requests(options, run):
         old, new = reference["output_token_ids"], actual["choices"][0]["token_ids"]
         if len(new) != request["output_tokens"] or len(old) != request["output_tokens"] or old != new:
             raise RuntimeError(f"Online P/D differs from its same-mode reference; see round-{number}.json")
-        return {
+        record = {
             "round": number,
             "request_id": request["request_id"],
             "group": request["group"],
@@ -669,6 +764,9 @@ def run_requests(options, run):
             "tokens_match": True,
             "first_difference": None,
         }
+        if getattr(options, "require_mtp_acceptance", False):
+            record.update(response_id=actual.get("id"), choice_index=actual["choices"][0].get("index"))
+        return record
 
     rounds, evidence = run_ordered_requests(
         plan, invoke, lambda: metric_gauges(f"http://127.0.0.1:{options.decode_port}/metrics")
@@ -744,7 +842,26 @@ def validate_audits(run, rounds):
         raise RuntimeError("Online component send/readback hashes differ")
     if not sum(record.get("kvio_get_stats", {}).get("get_descriptors", 0) for record in audits["decode"]):
         raise RuntimeError("Decode did not submit sparse GET descriptors")
+    validate_put_evidence(audits)
     return audits
+
+
+def validate_put_evidence(audits):
+    """Require the descriptor PUT path; legacy direct-copy totals cannot qualify."""
+    totals = {name: 0 for name in ("put_calls", "put_descriptors", "put_bytes")}
+    for record in audits["decode"]:
+        stats = record.get("kvio_get_stats", {})
+        for name in totals:
+            totals[name] += stats.get(name, 0)
+        for legacy, current in (("mock_writeback_planes", "put_descriptors"), ("mock_writeback_bytes", "put_bytes")):
+            if legacy in stats and stats[legacy] != stats.get(current):
+                raise RuntimeError("Legacy writeback totals disagree with descriptor PUT counters")
+    if any(value <= 0 for value in totals.values()):
+        raise RuntimeError("Decode did not commit actual PUT descriptors and bytes")
+    return {
+        **totals,
+        "scope": "actual descriptor PUT submissions; legacy writeback aliases are not independent evidence",
+    }
 
 
 def validate_native_replay(run, decode_eager):
@@ -816,6 +933,11 @@ def main():
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--prefill-batch-tokens", type=int, default=1024)
     parser.add_argument("--mtp-tokens", type=int, default=0)
+    parser.add_argument(
+        "--require-mtp-acceptance",
+        action="store_true",
+        help="Require real positive formal draft acceptance and metrics",
+    )
     parser.add_argument("--decode-eager", action="store_true")
     parser.add_argument("--memory-utilization", type=float, default=0.85)
     parser.add_argument("--rounds", type=int, default=3)
@@ -825,7 +947,7 @@ def main():
     parser.add_argument(
         "--request-scenarios", type=Path, help="Ordered explicit request lengths/tokens and client queue groups"
     )
-    parser.add_argument("--max-num-seqs", type=int, default=1, help="Device sequence capacity; only 1 is validated")
+    parser.add_argument("--max-num-seqs", type=int, choices=(1, 2, 4), default=1, help="Local device sequence capacity")
     parser.add_argument(
         "--cancel-probe",
         action="store_true",
@@ -872,7 +994,15 @@ def main():
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Online P/D startup timed out")
                     time.sleep(1)
+        mtp_before = (
+            fetch_mtp_metrics(options.decode_port, run / "mtp-metrics-before.prom")
+            if options.require_mtp_acceptance
+            else None
+        )
         rounds = run_requests(options, run)
+        mtp_acceptance = (
+            finish_mtp_acceptance(options, run, rounds, mtp_before) if options.require_mtp_acceptance else None
+        )
         cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
         wait_for_clean_audits(run)
         audits = validate_audits(run, config["rounds"])
@@ -890,9 +1020,15 @@ def main():
             "request_scenarios": config["request_scenarios"],
             "request_scenarios_sha256": config["request_scenarios_sha256"],
             "queue_evidence": json.loads((run / "queue-evidence.json").read_text()),
+            "device_batch_evidence": json.loads((run / "device-batch-evidence.json").read_text())
+            if config["request_scenarios"]["max_num_seqs"] > 1
+            else [],
             "cancel_probe": cancel_probe,
             "prefetch_flags": config["prefetch_flags"],
             "prefetch_evidence": prefetch,
+            "put_evidence": validate_put_evidence(audits),
+            "mtp_acceptance_evidence": mtp_acceptance,
+            "require_mtp_acceptance": config["require_mtp_acceptance"],
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     except Exception as error:

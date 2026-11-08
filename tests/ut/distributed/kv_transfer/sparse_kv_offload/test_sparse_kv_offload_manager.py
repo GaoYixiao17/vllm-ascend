@@ -65,8 +65,8 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         backend = MagicMock()
         backend.check_step.side_effect = RuntimeError("KVIO context is poisoned")
         manager.kvio_backend = backend
-        # No tail state is initialized: failure must be checked before either
-        # cloning dirty state or committing accepted pages.
+        # No tail state is initialized: failure must be checked before
+        # generating or submitting accepted-page PUT descriptors.
         with (
             patch("vllm_ascend.ops.triton.sparse_offload_plan.commit_completed_tail_blocks") as commit,
             self.assertRaisesRegex(RuntimeError, "poisoned"),
@@ -74,7 +74,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             manager.writeback_completed_blocks(SimpleNamespace(num_decodes=1), object())
         backend.check_step.assert_called_once_with()
         commit.assert_not_called()
-        backend.record_mock_writeback.assert_not_called()
+        backend.writeback_completed_blocks.assert_not_called()
 
     def test_kvio_mock_budgets_remote_pool_on_device(self):
         specs, config, reserve = _make_memory_plan_inputs()

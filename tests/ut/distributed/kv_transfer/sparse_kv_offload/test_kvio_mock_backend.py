@@ -309,13 +309,3 @@ def test_layer_snapshot_mapping_and_get_use_distinct_registered_regions(packed):
             )
     assert backend.stats["get_descriptors"] == (2 if packed else 4)
     assert backend.stats["gather_calls"] == 2
-
-
-def test_equivalent_writeback_audit_counts_only_completed_planes():
-    backend, names, _, _ = make_layer_backend()
-    before = torch.ones((2, len(names), 1, 2), dtype=torch.int32)
-    after = before.clone()
-    after[:, 0, 0, 0] = 0
-    backend.record_mock_writeback(before, after, PAGE_SIZE)
-    assert backend.stats["mock_writeback_planes"] == 2
-    assert backend.stats["mock_writeback_bytes"] == PAGE_SIZE * (512 + 64) * 2

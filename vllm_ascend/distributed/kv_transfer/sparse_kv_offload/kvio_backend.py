@@ -14,6 +14,9 @@ import torch
 
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_mock_ops import (
     DEFAULT_MAX_IO,
+    ERROR_INVALID,
+    ERROR_OVERFLOW,
+    MOCK_PUT_OPCODE,
     TOPK,
     KVIOPrimitiveMock,
 )
@@ -26,13 +29,16 @@ _PLAN_HEADER_WORDS = 16
 _GATHER_CORES = 32
 _DESCRIPTOR_WORDS = 5
 _HASH_WORDS_PER_IO = 8
-_SCALAR_RESERVE_WORDS = 8
+_SCALAR_RESERVE_WORDS = 9
 _MAX_PLANES = 2
 _MR_WORDS = 2
 _TAIL_SLOTS = 2
 _GATHER_COUNTERS = 2
 _GATHER_PURPOSES = ("demand", "hidden_state", "indexshare")
 _ERROR_LATCH_WORDS = 1
+_PUT_GEOMETRY_WORDS = 6
+_PUT_SNAPSHOT_WORDS = 3
+_PUT_COUNTERS = 3
 
 
 def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
@@ -45,9 +51,11 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     registration = _MAX_PLANES * layers * _MR_WORDS
     scalar_and_mr = (_SCALAR_RESERVE_WORDS + registration) * torch.int64.itemsize
     ready = rows * (_COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS) * torch.int16.itemsize
-    audit = _MAX_PLANES * layers * pools * _TAIL_SLOTS * torch.int32.itemsize
+    audit = _MAX_PLANES * layers * pools * _TAIL_SLOTS * _PUT_SNAPSHOT_WORDS * torch.int64.itemsize
+    audit += _MAX_PLANES * layers * _PUT_GEOMETRY_WORDS * torch.int64.itemsize
     graph_state = len(_GATHER_PURPOSES) * _GATHER_COUNTERS * torch.int64.itemsize
     graph_state += _ERROR_LATCH_WORDS * torch.int32.itemsize
+    graph_state += _PUT_COUNTERS * torch.int64.itemsize
     return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state
 
 
@@ -127,10 +135,11 @@ class KVIOBackend:
         self.prefetch_counters = torch.zeros(
             (len(_GATHER_PURPOSES) - 1, _GATHER_COUNTERS), dtype=torch.int64, device=device
         )
-        self._writeback_stats: dict[str, int] = {
-            "mock_writeback_planes": 0,
-            "mock_writeback_bytes": 0,
-        }
+        self.put_counters = torch.zeros(_PUT_COUNTERS, dtype=torch.int64, device=device)
+        self._writeback_geometry: torch.Tensor | None = None
+        self._writeback_snapshot: torch.Tensor | None = None
+        self._writeback_pools = 0
+        self._writeback_page_size = 0
 
     def _require_host_boundary(self) -> None:
         if self.remote_pool.device.type == "npu" and torch.npu.is_current_stream_capturing():
@@ -141,6 +150,7 @@ class KVIOBackend:
         """Read replay-updated counters once at an explicit host boundary."""
         self._require_host_boundary()
         counters = torch.cat((self.device_counters.view(1, -1), self.prefetch_counters)).cpu().tolist()
+        put_calls, put_descriptors, put_bytes = self.put_counters.cpu().tolist()
         classified = {
             f"{purpose}_{name}": int(value)
             for purpose, values in zip(_GATHER_PURPOSES, counters)
@@ -150,7 +160,11 @@ class KVIOBackend:
             "gather_calls": sum(int(values[0]) for values in counters),
             "get_descriptors": sum(int(values[1]) for values in counters),
             **classified,
-            **self._writeback_stats,
+            "put_calls": int(put_calls),
+            "put_descriptors": int(put_descriptors),
+            "put_bytes": int(put_bytes),
+            "mock_writeback_planes": int(put_descriptors),
+            "mock_writeback_bytes": int(put_bytes),
         }
 
     def check_step(self) -> None:
@@ -306,17 +320,202 @@ class KVIOBackend:
                 _PLAN_HEADER_WORDS,
             )
 
-    def record_mock_writeback(self, before: torch.Tensor, after: torch.Tensor, page_size: int) -> None:
-        """Audit the equivalent tail PUT, distinct from GetPutBatch PUT.
+    def configure_writeback(self, pools: int, page_size: int) -> None:
+        """Allocate tail PUT state before capture; registrations remain stable.
 
-        The existing tail kernel owns accepted-prefix checks and clears dirty
-        only after copying the complete page into this context's remote views.
+        Geometry rows are plane-major, then layer-major: local MR, remote byte
+        offset, remote pages, token bytes, local pool stride, local token count.
         """
-        committed = ((before != 0) & (after == 0)).sum(dim=(2, 3)).cpu().tolist()
-        for index, storage in enumerate(self._layers.values()):
-            for plane, cache in enumerate((storage.key, storage.value)):
-                count = int(committed[plane][index])
-                self._writeback_stats["mock_writeback_planes"] += count
-                self._writeback_stats["mock_writeback_bytes"] += (
-                    count * page_size * cache.shape[-1] * cache.element_size()
-                )
+        self._require_host_boundary()
+        if pools <= 0 or page_size <= 0:
+            raise ValueError("KVIO writeback requires positive pools and page size")
+        if self._writeback_geometry is not None:
+            if (pools, page_size) != (self._writeback_pools, self._writeback_page_size):
+                raise ValueError("KVIO writeback geometry cannot change after registration")
+            return
+        geometry = []
+        for plane in range(_MAX_PLANES):
+            for layer in self._layers.values():
+                cache = layer.key if plane == 0 else layer.value
+                metadata = layer.key_metadata if plane == 0 else layer.value_metadata
+                mr_id = layer.key_mr_id if plane == 0 else layer.value_mr_id
+                width = cache.shape[-1] * cache.element_size() if cache.numel() else 0
+                tokens = self.primitive.local_regions[mr_id].numel() // width if width else 0
+                if width and (tokens % pools or tokens // pools < 3 * page_size):
+                    raise ValueError("KVIO local tail pools need a uniform stride of at least three pages")
+                # Registered MLA caches retain their singleton KV-head axis;
+                # compact test/adapter views omit it. Both have the same
+                # contiguous page * token-bytes layout consumed by the ABI.
+                if width and (
+                    cache.ndim not in (3, 4) or cache.shape[1] != page_size or (cache.ndim == 4 and cache.shape[2] != 1)
+                ):
+                    raise ValueError("KVIO remote tail caches require [pages, page_size, (1), token_dim]")
+                geometry.append((mr_id, int(metadata[0]), int(metadata[1]), width, tokens // pools, tokens))
+        self._writeback_geometry = torch.tensor(geometry, dtype=torch.int64, device=self.remote_pool.device)
+        states = _MAX_PLANES * len(self._layers) * pools * _TAIL_SLOTS
+        self._writeback_snapshot = torch.empty(
+            (states, _PUT_SNAPSHOT_WORDS), dtype=torch.int64, device=self.remote_pool.device
+        )
+        self._writeback_pools, self._writeback_page_size = pools, page_size
+
+    def writeback_completed_blocks(
+        self,
+        tags: torch.Tensor,
+        valid: torch.Tensor,
+        dirty: torch.Tensor,
+        request_pools: torch.Tensor,
+        host_blocks: torch.Tensor,
+        confirmed: torch.Tensor,
+        sampled_token_ids: torch.Tensor,
+        num_requests: int,
+        page_size: int,
+    ) -> None:
+        """PUT accepted complete tail pages, wait, then clear their dirty state.
+
+        The owner serializes this with Gather and joins writers before calling.
+        A batch error preserves every dirty bit and permanently poisons the
+        context. Sampling acceptance and descriptor counts stay on the device.
+        """
+        if self._writeback_geometry is None or self._writeback_snapshot is None:
+            raise RuntimeError("KVIO configure_writeback must run before tail PUT or graph capture")
+        pools, layers = self._writeback_pools, len(self._layers)
+        shape = (_MAX_PLANES, layers, pools, _TAIL_SLOTS)
+        if (
+            page_size != self._writeback_page_size
+            or tags.shape != shape
+            or dirty.shape != shape
+            or valid.shape != (*shape, page_size)
+            or host_blocks.shape != (pools, _TAIL_SLOTS)
+            or confirmed.shape != (pools,)
+            or request_pools.ndim != 1
+            or sampled_token_ids.ndim != 2
+            or not 0 <= num_requests <= min(request_pools.numel(), sampled_token_ids.shape[0])
+            or sampled_token_ids.shape[1] <= 0
+        ):
+            raise ValueError("KVIO writeback tensors must match configured tail geometry and request count")
+        integer_types = (torch.int32, torch.int64)
+        if any(t.dtype not in integer_types for t in (tags, dirty, request_pools, host_blocks, confirmed)):
+            raise ValueError("KVIO tail indices and dirty state must be int32 or int64")
+        if valid.dtype not in (torch.bool, torch.uint8) or sampled_token_ids.dtype not in integer_types:
+            raise ValueError("KVIO tail validity must be bool/uint8 and sampled token IDs must be integer")
+        for tensor in (tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids):
+            if tensor.device != self.remote_pool.device or (
+                tensor is not sampled_token_ids and not tensor.is_contiguous()
+            ):
+                raise ValueError("KVIO tail tensors must be contiguous on the registered device")
+        if num_requests == 0:
+            return
+        ws = self.primitive.workspace
+        if self.remote_pool.device.type == "cpu":
+            self._plan_writeback_cpu(
+                tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids, num_requests
+            )
+        else:
+            from vllm_ascend.ops.triton.kvio_writeback import plan_writeback
+
+            plan_writeback(
+                self._writeback_geometry,
+                self._writeback_snapshot,
+                tags,
+                valid,
+                dirty,
+                request_pools,
+                host_blocks,
+                confirmed,
+                sampled_token_ids,
+                ws,
+                pools,
+                layers,
+                page_size,
+                num_requests,
+            )
+        self._latch_submission_error()
+        self.primitive.transfer(MOCK_PUT_OPCODE)
+        self._latch_submission_error()
+        if self.remote_pool.device.type == "cpu":
+            self._finalize_writeback_cpu(tags, valid, dirty, host_blocks)
+        else:
+            from vllm_ascend.ops.triton.kvio_writeback import finalize_writeback
+
+            finalize_writeback(
+                self._writeback_snapshot,
+                tags,
+                valid,
+                dirty,
+                host_blocks,
+                ws,
+                self.error_latch,
+                self.put_counters,
+                pools,
+                page_size,
+            )
+
+    def _plan_writeback_cpu(self, tags, valid, dirty, request_pools, host_blocks, confirmed, sampled, num_requests):
+        ws = self.primitive.workspace
+        ws.io_nums.zero_()
+        ws.error_code.zero_()
+        pools, page = self._writeback_pools, self._writeback_page_size
+        count, dropped, invalid = 0, 0, False
+        seen = set()
+        for req in range(num_requests):
+            pool = int(request_pools[req])
+            if not 0 <= pool < pools or pool in seen:
+                invalid = True
+                continue
+            seen.add(pool)
+            prefix = int(confirmed[pool]) + int((sampled[req] >= 0).sum())
+            for plane_layer, geometry in enumerate(self._writeback_geometry.tolist()):
+                mr, remote, pages, width, stride, _ = geometry
+                for parity in range(_TAIL_SLOTS):
+                    state = (plane_layer * pools + pool) * _TAIL_SLOTS + parity
+                    logical = int(tags.view(-1)[state])
+                    if (
+                        not width
+                        or logical < 0
+                        or (logical + 1) * page > prefix
+                        or not int(dirty.view(-1)[state])
+                        or not bool(valid.view(-1, page)[state].all())
+                    ):
+                        continue
+                    host = int(host_blocks[pool, parity])
+                    if not 0 <= host < pages:
+                        invalid = True
+                        continue
+                    if count >= self.primitive.max_io or count >= self._writeback_snapshot.shape[0]:
+                        dropped += 1
+                        continue
+                    local_token = pool * stride + stride - 3 * page + parity * 2 * page
+                    block = 2 * (count + 1)
+                    ws.mr_ids[count], ws.block_ids[count] = mr, block
+                    ws.mr_offsets[count], ws.block_lengths[count] = local_token * width, page * width
+                    ws.storage_offsets[count] = 0
+                    offset = 2 * (block & (4 * self.primitive.max_io - 2))
+                    ws.hash_table.view(-1)[offset : offset + 4] = torch.tensor(
+                        [block, remote + host * page * width, 0, 0]
+                    )
+                    self._writeback_snapshot[count] = torch.tensor([state, logical, host])
+                    count += 1
+        ws.io_nums[0], ws.io_nums[1] = count, dropped
+        ws.error_code.fill_(ERROR_OVERFLOW if dropped else ERROR_INVALID if invalid else 0)
+
+    def _finalize_writeback_cpu(self, tags, valid, dirty, host_blocks):
+        ws = self.primitive.workspace
+        count, page = int(ws.io_nums[0]), self._writeback_page_size
+        self.put_counters[0] += 1
+        if int(self.error_latch[0]):
+            return
+        for state, logical, host in self._writeback_snapshot[:count].tolist():
+            pool, parity = (state // _TAIL_SLOTS) % self._writeback_pools, state % _TAIL_SLOTS
+            if (
+                int(tags.view(-1)[state]) != logical
+                or int(host_blocks[pool, parity]) != host
+                or not int(dirty.view(-1)[state])
+                or not bool(valid.view(-1, page)[state].all())
+            ):
+                ws.error_code.fill_(ERROR_INVALID)
+                self._latch_submission_error()
+                return
+        for state in self._writeback_snapshot[:count, 0].tolist():
+            dirty.view(-1)[state] = 0
+        self.put_counters[1] += count
+        self.put_counters[2] += ws.block_lengths[:count].sum()

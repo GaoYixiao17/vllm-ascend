@@ -553,3 +553,63 @@ FULL/MTP3 的 plan 累计为 4426.315 ms、median 3495.670 µs；validate 为 11
 - 默认保持预取关闭：eager 单轮变慢，FULL 的小幅变化尚无重复测量和 profile 归因，不能推广为稳定收益。
 - Profile 证实完整 KVIO 管线及所选 copy/计算区间 overlap，同时 eager dual 增加设备工作；未证明主路径等待改善。
 - 后续先完成重复对照及关键路径归因，再决定是否调节编排；完整模型、多卡和原生 RDMA 需独立验证。
+
+## 12. 功能闭环补充：accepted-tail 描述符 PUT
+
+本节补充后续功能闭环，前述预取性能数字保留为对应历史实现的观测，不能作为本次 PUT 的性能结果。
+整网 M0–M4 的流分组与消费者私有 ready plan 不变，M5 改为以下有序提交：
+
+```mermaid
+flowchart LR
+    S["前向与真实采样完成"] --> E["主流记录 event"]
+    E --> P["KVIO 流：accepted-tail plan"]
+    P --> T["GetPutBatch mock PUT"]
+    T --> W["SendWait"]
+    W --> V["全批次 generation 校验"]
+    V --> C["成功才清 dirty / 更新 PUT 字节计数"]
+    C --> J["finally event 汇合到主流"]
+    J --> B["错误边界检查"]
+    B --> O["样本发布 / tail_writeback_done / pool 复用"]
+```
+
+| 阶段 | 输入与输出 | 依赖与资源 |
+| --- | --- | --- |
+| plan | confirmed、真实 sampled IDs、dirty/valid/tag、host 页 → 稠密页描述符与 generation snapshot | KVIO 流；Vector；不预先拷贝远端 payload |
+| GetPutBatch | local MR、hash 表、动态 io_nums → mock 远端池 | 与 GET 共用稳定 workspace，必须串行；HBM 搬运 |
+| SendWait | 本次 PUT → 完成状态 | 同流等待后才校验、提交 |
+| validate / commit | snapshot 与当前状态一致、sticky error 为零 → 清 dirty、成功字节数 | 独立校验 kernel 完成后才允许任何 dirty 发布 |
+| handoff / check | finally event → 主流；错误 → engine failure | sampled tensor 记录 KVIO 流生命周期；失败不发布本轮样本 |
+
+主串行链是 plan → PUT → Wait → validate → commit。GET 与 PUT 复用同一描述符空间，
+不允许在不同流并发提交。中途 Python 异常也必须在 finally 传回事件，不能提前释放采样 tensor 或复用 pool。
+MemFabric 保留既有直接提交和 TP 可见性等待路径；KVIO 不引入 MemFabric 初始化或地址映射。
+
+算子内部 accepted 数、io_nums 和 generation 校验保留在设备端；整网输出边界仍执行既有 host 错误检查。
+FULL 模型的 Attention 使用原生 Graph replay，步骤收尾由 manager 提交；另有独立设备用例验证同一 PUT Graph
+在 replay 时更新采样/confirmed/请求顺序，无需重新捕获。本轮先验收功能，不声明图模式性能收益。
+
+mock PUT opcode `0x45` 仅为本实现约定，远端段仍是设备内存模拟，不能据此宣称原生 URMA PUT 已验证。
+
+### 12.1 功能验收结果
+
+最终代码通过 911 项 CPU 回归、55 项 NPU 回归。设备验证包含 BF16/C8、多请求与不等宽输入、
+换池复用、有效 sampled 宽度 0–4（含 bonus）、Wait 失败保留 dirty，以及相同 Graph 的动态 PUT replay。
+真实注册路径的四维 cache 与紧凑三维 view 均有字节级 PUT→GET 回归。
+
+真实模型使用各自新引擎的同模式 MemFabric resident 参考，完成以下严格对照：
+
+| 场景 | 正式请求数 | 完整匹配 token | PUT 描述符 / 字节 |
+| --- | --- | --- | --- |
+| FULL/MTP3，自然提示词真实正接受 | 1 | 128 | 9 / 755712 |
+| FULL/MTP3，设备 B2 | 2 | 256 | 18 / 1511424 |
+| FULL/MTP3，设备 B4 | 4 | 512 | 36 / 3022848 |
+| eager/MTP0，设备 B4 | 4 | 512 | 32 / 2686976 |
+
+共 11 条正式请求、1408 个输出 token 完全一致；所有场景开启两类预取，purpose GET 计数均为正。
+B2/B4 的同 rank、同 decode step 实际请求 ID 和 scheduled token 均有记录，区别于 HTTP 排队。
+自然提示词在新参考和 KVIO 中各真实接受 1 个 draft token，CPU 采样前缀与运行时 metric 均一致；
+设备用例的人工 sampled 宽度边界与模型的自然正接受分别记录，不混为同一证据。
+
+所有 KVIO P/D 运行均无 MemFabric 模块加载，组件发送/读回 hash 一致，结束后请求资源归零。
+本次结果只覆盖 TP1、真实八主层模型及 FULL 的真实 draft 层，传输保持 HBM/socket mock。
+原生 RDMA、多 TP 和完整模型在线 P/D 仍待验收；本节没有新增性能采集，不改变第 11 节的历史性能结论。

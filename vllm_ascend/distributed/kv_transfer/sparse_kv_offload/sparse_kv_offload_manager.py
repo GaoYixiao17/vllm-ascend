@@ -1380,6 +1380,8 @@ class SparseKVOffloadManager:
         )
         self.tail_visibility = torch.zeros(1, device=device)
         self.tail_writeback_done = None
+        if getattr(self, "kvio_backend", None) is not None:
+            self.kvio_backend.configure_writeback(self.npu_pool_capacity, self.block_size)
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
         from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
@@ -1413,38 +1415,60 @@ class SparseKVOffloadManager:
                 )
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
-        from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
-
         kvio_backend = getattr(self, "kvio_backend", None)
         if kvio_backend is not None:
             # Target/draft Graphs have completed. Reject a poisoned transfer
             # before accepted pages or sampled tokens can be published.
             kvio_backend.check_step()
-        dirty_before = self.tail_dirty.clone() if kvio_backend is not None else None
-        # KVIO's first mock reuses the accepted-page copy as an equivalent
-        # device-to-segment PUT. It does not claim to exercise PUT descriptors.
-        commit_completed_tail_blocks(
-            self.tail_addresses,
-            self.tail_tags,
-            self.tail_valid,
-            self.tail_dirty,
-            self.tail_request_pools,
-            self.tail_host_blocks,
-            self.tail_confirmed,
-            sampled_token_ids,
-            common.num_decodes,
-            self.topk_buffers_k[0],
-            self.topk_buffers_v[0].shape[-1],
-            self.block_size,
-            self.tp_rank == 0,
-        )
-        if kvio_backend is not None:
-            kvio_backend.record_mock_writeback(dirty_before, self.tail_dirty, self.block_size)
+            self._writeback_kvio_tail(common.num_decodes, sampled_token_ids)
+            # PUT failures must reject this sample, not a later forward. This
+            # host boundary also waits for the caller's completion dependency.
+            kvio_backend.check_step()
+        else:
+            from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
+
+            commit_completed_tail_blocks(
+                self.tail_addresses,
+                self.tail_tags,
+                self.tail_valid,
+                self.tail_dirty,
+                self.tail_request_pools,
+                self.tail_host_blocks,
+                self.tail_confirmed,
+                sampled_token_ids,
+                common.num_decodes,
+                self.topk_buffers_k[0],
+                self.topk_buffers_v[0].shape[-1],
+                self.block_size,
+                self.tp_rank == 0,
+            )
         if self.tp_size > 1:
             # HCCL orders TP0's mapped Host stores before any peer's Graph
             # reads. This is one visibility join per step, independent of layers.
             self.tp_group.all_reduce(self.tail_visibility)
         self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
+
+    def _writeback_kvio_tail(self, num_requests: int, sampled_token_ids: torch.Tensor) -> None:
+        """Order accepted PUT with every GET using the same descriptor storage."""
+        producer = torch_npu.npu.current_stream()
+        self.kvio_stream.wait_event(producer.record_event())
+        sampled_token_ids.record_stream(self.kvio_stream)
+        try:
+            with torch_npu.npu.stream(self.kvio_stream):
+                self.kvio_backend.writeback_completed_blocks(
+                    self.tail_tags,
+                    self.tail_valid,
+                    self.tail_dirty,
+                    self.tail_request_pools,
+                    self.tail_host_blocks,
+                    self.tail_confirmed,
+                    sampled_token_ids,
+                    num_requests,
+                    self.block_size,
+                )
+        finally:
+            # Also protect pool reuse after a partially submitted PUT raises.
+            producer.wait_event(self.kvio_stream.record_event())
 
     def _validate_npu_maintain_capability(self, device: torch.device) -> None:
         # Older kernels silently ignore mode 3. Probe once at initialization,

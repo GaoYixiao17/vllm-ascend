@@ -65,6 +65,9 @@ def test_private_consumer_plans_survive_other_purposes_and_reuse_one_workspace(p
         "hidden_state_get_descriptors": planes * rows,
         "indexshare_gather_calls": 1,
         "indexshare_get_descriptors": 3 * planes * rows,
+        "put_calls": 0,
+        "put_descriptors": 0,
+        "put_bytes": 0,
         "mock_writeback_planes": 0,
         "mock_writeback_bytes": 0,
     }

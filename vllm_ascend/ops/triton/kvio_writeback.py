@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Accepted-tail descriptor PUT planning and post-Wait dirty publication."""
+
+from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
+
+
+@triton.jit
+def _plan_writeback(
+    geometry,
+    snapshot,
+    tags,
+    valid,
+    dirty,
+    request_pools,
+    host_blocks,
+    confirmed,
+    sampled,
+    io_nums,
+    mr_ids,
+    block_ids,
+    offsets,
+    storage_offsets,
+    lengths,
+    hash_table,
+    error,
+    POOLS: tl.constexpr,
+    PLANE_LAYERS: tl.constexpr,
+    PAGE: tl.constexpr,
+    REQUESTS: tl.constexpr,
+    SAMPLE_WIDTH: tl.constexpr,
+    SAMPLE_ROW_STRIDE: tl.constexpr,
+    SAMPLE_COL_STRIDE: tl.constexpr,
+    MAX_IO: tl.constexpr,
+    SNAPSHOT_CAPACITY: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
+    SAMPLE_BLOCK: tl.constexpr,
+    REQUEST_BLOCK: tl.constexpr,
+):
+    # One program owns the dense descriptor prefix. Keep request metadata
+    # scalar and reduce only contiguous token vectors: Ascend lowering cannot
+    # handle the mixed broadcast/vector loop addresses used by a job vector.
+    token_offset = tl.arange(0, PAGE_BLOCK)
+    sample_column = tl.arange(0, SAMPLE_BLOCK)
+    request_index = tl.arange(0, REQUEST_BLOCK)
+    all_pools = tl.load(request_pools + request_index, request_index < REQUESTS, other=-1)
+    count = tl.full((), 0, tl.int64)
+    dropped = tl.full((), 0, tl.int64)
+    invalid = tl.full((), False, tl.int1)
+    capacity: tl.constexpr = min(MAX_IO, SNAPSHOT_CAPACITY)
+    for req in range(REQUESTS):
+        pool = tl.load(request_pools + req).to(tl.int64)
+        pool_ok = (pool >= 0) & (pool < POOLS)
+        repeated = (request_index < REQUESTS) & (request_index != req) & (all_pools == pool)
+        duplicate = tl.sum(repeated.to(tl.int32), 0) > 0
+        invalid = invalid | ~pool_ok | duplicate
+        confirmed_prefix = tl.load(confirmed + pool, pool_ok, other=0).to(tl.int64)
+        samples = tl.load(
+            sampled + req * SAMPLE_ROW_STRIDE + sample_column * SAMPLE_COL_STRIDE,
+            sample_column < SAMPLE_WIDTH,
+            other=-1,
+        )
+        accepted = tl.sum((samples >= 0).to(tl.int32), 0).to(tl.int64)
+        prefix = confirmed_prefix + accepted
+        for plane_layer in range(PLANE_LAYERS):
+            mr = tl.load(geometry + plane_layer * 6)
+            remote = tl.load(geometry + plane_layer * 6 + 1)
+            pages = tl.load(geometry + plane_layer * 6 + 2)
+            width = tl.load(geometry + plane_layer * 6 + 3)
+            stride = tl.load(geometry + plane_layer * 6 + 4)
+            for parity in range(2):
+                state = (plane_layer * POOLS + pool) * 2 + parity
+                logical = tl.load(tags + state, pool_ok, other=-1).to(tl.int64)
+                changed = tl.load(dirty + state, pool_ok, other=0)
+                present = tl.load(valid + state * PAGE + token_offset, pool_ok & (token_offset < PAGE), other=0)
+                complete = tl.sum((present != 0).to(tl.int32), 0) == PAGE
+                eligible = pool_ok & ~duplicate & (width > 0) & (logical >= 0)
+                eligible = eligible & ((logical + 1) * PAGE <= prefix) & (changed != 0) & complete
+                if eligible:
+                    host = tl.load(host_blocks + pool * 2 + parity).to(tl.int64)
+                    host_ok = (host >= 0) & (host < pages)
+                    invalid = invalid | ~host_ok
+                    if host_ok:
+                        if count < capacity:
+                            local_token = pool * stride + stride - 3 * PAGE + parity * 2 * PAGE
+                            block = 2 * (count + 1)
+                            hashed = 2 * (block & (4 * MAX_IO - 2))
+                            tl.store(mr_ids + count, mr)
+                            tl.store(block_ids + count, block)
+                            tl.store(offsets + count, local_token * width)
+                            tl.store(storage_offsets + count, 0)
+                            tl.store(lengths + count, PAGE * width)
+                            tl.store(hash_table + hashed, block)
+                            tl.store(hash_table + hashed + 1, remote + host * PAGE * width)
+                            tl.store(hash_table + hashed + 2, 0)
+                            tl.store(hash_table + hashed + 3, 0)
+                            tl.store(snapshot + count * 3, state)
+                            tl.store(snapshot + count * 3 + 1, logical)
+                            tl.store(snapshot + count * 3 + 2, host)
+                            count += 1
+                        else:
+                            dropped += 1
+    tl.store(io_nums, count)
+    tl.store(io_nums + 1, dropped)
+    tl.store(error, tl.where(dropped > 0, -54, tl.where(invalid, -53, 0)))
+
+
+@triton.jit
+def _validate_completion(
+    snapshot,
+    tags,
+    valid,
+    dirty,
+    host_blocks,
+    io_nums,
+    error,
+    POOLS: tl.constexpr,
+    PAGE: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
+):
+    # The batch has completed, but no dirty state may be published until
+    # all descriptor generations passed this independent validation kernel.
+    token_offset = tl.arange(0, PAGE_BLOCK)
+    count = tl.minimum(tl.load(io_nums), CAPACITY)
+    invalid = tl.full((), False, tl.int1)
+    for index in range(count):
+        state = tl.load(snapshot + index * 3)
+        logical = tl.load(snapshot + index * 3 + 1)
+        host = tl.load(snapshot + index * 3 + 2)
+        current_tag = tl.load(tags + state)
+        current_host = tl.load(host_blocks + (state // 2 % POOLS) * 2 + state % 2)
+        changed = tl.load(dirty + state)
+        present = tl.load(valid + state * PAGE + token_offset, token_offset < PAGE, other=0)
+        complete = tl.sum((present != 0).to(tl.int32), 0) == PAGE
+        legal = (current_tag == logical) & (current_host == host) & (changed != 0) & complete
+        invalid = invalid | ~legal
+    previous = tl.load(error)
+    tl.store(error, tl.where(previous != 0, previous, tl.where(invalid, -53, 0)))
+
+
+@triton.jit
+def _commit_writeback(
+    snapshot, dirty, io_nums, lengths, error_latch, counters, CAPACITY: tl.constexpr, BLOCK: tl.constexpr
+):
+    index = tl.arange(0, BLOCK)
+    count = tl.load(io_nums)
+    active = (index < count) & (index < CAPACITY)
+    success = tl.load(error_latch) == 0
+    state = tl.load(snapshot + index * 3, active, other=0)
+    size = tl.load(lengths + index, active, other=0)
+    tl.store(dirty + state, 0, active & success)
+    tl.store(counters, tl.load(counters) + 1)
+    tl.store(counters + 1, tl.load(counters + 1) + tl.where(success, count, 0))
+    tl.store(counters + 2, tl.load(counters + 2) + tl.where(success, tl.sum(size, 0), 0))
+
+
+def plan_writeback(
+    geometry,
+    snapshot,
+    tags,
+    valid,
+    dirty,
+    request_pools,
+    host_blocks,
+    confirmed,
+    sampled,
+    workspace,
+    pools,
+    layers,
+    page_size,
+    num_requests,
+):
+    """Emit dense whole-page descriptors; never pre-copy the remote payload."""
+    _plan_writeback[(1,)](
+        geometry,
+        snapshot,
+        tags,
+        valid,
+        dirty,
+        request_pools,
+        host_blocks,
+        confirmed,
+        sampled,
+        workspace.io_nums,
+        workspace.mr_ids,
+        workspace.block_ids,
+        workspace.mr_offsets,
+        workspace.storage_offsets,
+        workspace.block_lengths,
+        workspace.hash_table,
+        workspace.error_code,
+        pools,
+        2 * layers,
+        page_size,
+        num_requests,
+        sampled.shape[1],
+        sampled.stride(0),
+        sampled.stride(1),
+        workspace.mr_ids.numel(),
+        snapshot.shape[0],
+        triton.next_power_of_2(page_size),
+        triton.next_power_of_2(sampled.shape[1]),
+        triton.next_power_of_2(num_requests),
+    )
+
+
+def finalize_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, error_latch, counters, pools, page_size):
+    """After Wait, validate generation globally before clearing any dirty bit."""
+    capacity = min(snapshot.shape[0], workspace.mr_ids.numel())
+    block = triton.next_power_of_2(capacity)
+    _validate_completion[(1,)](
+        snapshot,
+        tags,
+        valid,
+        dirty,
+        host_blocks,
+        workspace.io_nums,
+        workspace.error_code,
+        pools,
+        page_size,
+        capacity,
+        triton.next_power_of_2(page_size),
+    )
+    latch_submission_error(workspace.error_code, error_latch)
+    _commit_writeback[(1,)](
+        snapshot,
+        dirty,
+        workspace.io_nums,
+        workspace.block_lengths,
+        error_latch,
+        counters,
+        capacity,
+        block,
+    )

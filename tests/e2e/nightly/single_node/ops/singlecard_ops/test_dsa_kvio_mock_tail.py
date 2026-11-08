@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""KVIO mock tail integration; equivalent PUT copies, no RDMA/MemFabric.
+"""KVIO mock tail integration through descriptor PUT, without RDMA/MemFabric.
 
 Uses the same prepare/Prolog/accepted-page helpers as the existing sparse KV
 tail tests, through the actual manager and its KVIO remote segment views.
@@ -43,6 +43,7 @@ class _TailCase:
         self.manager.layer_name_to_offload_id = {LAYER: 0}
         self.manager.topk_buffers_k, self.manager.topk_buffers_v = keys, values
         self.manager.kvio_backend = self.backend
+        self.manager.kvio_stream = torch.npu.Stream()
         self.manager.addr_k_bases = [keys[0].data_ptr()]
         self.manager.addr_v_bases = [values[0].data_ptr()]
         remote_key, remote_value = self.backend.remote_caches(LAYER)

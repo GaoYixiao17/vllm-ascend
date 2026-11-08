@@ -133,7 +133,7 @@ def make_audits(path):
             "component_hashes": {"request/generation/0/k": "digest"},
         }
         if role == "decode":
-            audit["kvio_get_stats"] = {"get_descriptors": 4}
+            audit["kvio_get_stats"] = {"get_descriptors": 4, "put_calls": 1, "put_descriptors": 2, "put_bytes": 128}
             audit.update(active_requests=0, owned_blocks=0)
         else:
             audit.update(active_requests=0, sessions=0, progress_entries=0, cancelled_requests=0)
@@ -725,3 +725,431 @@ def test_prefetch_flags_or_warmup_calls_alone_do_not_count_as_work(runner, optio
     audits["decode"][0]["kvio_get_stats"]["hidden_state_get_descriptors"] = 1
     with pytest.raises(RuntimeError, match="Disabled"):
         runner.validate_prefetch_evidence(options, audits)
+
+
+def write_device_batch(options, capacity=2):
+    options.max_num_seqs = capacity
+    options.request_scenarios = options.model.parent / "device-batch.json"
+    source = {
+        "client_concurrency": 1,
+        "max_num_seqs": capacity,
+        "requests": [
+            {"request_id": f"child-{index}", "prompt_tokens": 2177 + 128 * index, "output_tokens": 128, "group": 0}
+            for index in range(capacity)
+        ],
+    }
+    options.request_scenarios.write_text(json.dumps(source))
+    return source
+
+
+def device_batch_step(plan, response_id="cmpl-measured"):
+    children = [f"{response_id}-{number}" for number in range(len(plan["requests"]))]
+    return {
+        "rank": 0,
+        "step": 7,
+        "model_forward_completed": True,
+        "scheduled_tokens": {child: 1 for child in children},
+        "input_request_ids": children,
+        "decode_request_ids": children,
+        "computed_tokens": {
+            child: {"computed": request["prompt_tokens"] + 3, "prompt": request["prompt_tokens"]}
+            for child, request in zip(children, plan["requests"])
+        },
+        "total_scheduled_tokens": len(children),
+    }
+
+
+def measured_batch_baseline(runner, options):
+    baseline = resident_baseline(options)
+    plan = runner.request_plan(options)
+    baseline["config"].update(
+        prompt_tokens=None, output_tokens=None, rounds=len(plan["requests"]), **runner.plan_provenance(options)
+    )
+    baseline["rounds"] = [
+        {
+            "round": number,
+            **request,
+            "prompt_token_ids": [number + 1] * request["prompt_tokens"],
+            "output_token_ids": [number + 7] * request["output_tokens"],
+        }
+        for number, request in enumerate(plan["requests"])
+    ]
+    submission = runner.batch_submission(
+        runner.request_groups(plan)[0],
+        {"id": "cmpl-measured", "choices": [{"index": i} for i in range(len(plan["requests"]))]},
+    )
+    baseline["device_batch_evidence"] = runner.attach_batch_steps(plan, [submission], [device_batch_step(plan)])
+    options.baseline_results.write_text(json.dumps(baseline))
+    return baseline
+
+
+@pytest.mark.parametrize("capacity", [2, 4])
+@pytest.mark.parametrize("mtp", [0, 3])
+def test_device_batch_launch_budgets_cover_all_actual_request_rows(runner, options, capacity, mtp):
+    write_device_batch(options, capacity)
+    options.mtp_tokens, options.decode_eager, options.prepare_only = mtp, False, True
+    run, config = runner.prepare(options)
+    plan = config["request_scenarios"]
+    assert plan["execution_scope"] == "local_same_step_device_batch"
+    assert plan["admission_policy"] == "single_http_prompt_batch"
+    assert plan["client_concurrency"] == 1 and plan["max_num_seqs"] == capacity
+    for role in ("prefill", "decode"):
+        args = config["commands"][role]
+        assert args[args.index("--max-num-seqs") + 1] == str(capacity)
+        assert args[args.index("--num-gpu-blocks-override") + 1] == str(capacity * 64 + 8)
+    args = config["commands"]["decode"]
+    assert args[args.index("--max-num-batched-tokens") + 1] == str(capacity * (mtp + 1))
+    assert json.loads(args[args.index("--compilation-config") + 1])["cudagraph_capture_sizes"] == [
+        n * (mtp + 1) for n in range(1, capacity + 1)
+    ]
+    assert "install_device_batch_audit" in (run / "decode/bootstrap/sitecustomize.py").read_text()
+    assert "install_device_batch_audit" not in (run / "prefill/bootstrap/sitecustomize.py").read_text()
+
+
+@pytest.mark.parametrize(
+    "failure", ["capacity", "no_full_group", "too_many", "http_clients", "different_limits", "multi_card"]
+)
+def test_invalid_device_batch_scope_is_rejected_before_launch(runner, options, failure):
+    source = write_device_batch(options)
+    if failure == "capacity":
+        options.max_num_seqs = source["max_num_seqs"] = 3
+    elif failure == "no_full_group":
+        source["requests"][1]["group"] = 1
+    elif failure == "too_many":
+        source["requests"].append({**source["requests"][0], "request_id": "third"})
+    elif failure == "http_clients":
+        source["client_concurrency"] = 2
+    elif failure == "different_limits":
+        source["requests"][1]["output_tokens"] = 64
+    else:
+        options.decode_devices = "1,2"
+    options.request_scenarios.write_text(json.dumps(source))
+    with pytest.raises(ValueError):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+@pytest.mark.parametrize("capacity", [2, 4])
+def test_same_batch_resident_golden_requires_every_child_and_actual_local_step(runner, options, capacity):
+    write_device_batch(options, capacity)
+    baseline = measured_batch_baseline(runner, options)
+    assert runner.load_baseline(options) == baseline
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "queue_only", "wrong_child", "prefill", "split_step", "wrong_prompt", "not_resident"]
+)
+def test_batch_golden_rejects_queue_and_partial_or_unrelated_forward_evidence(runner, options, failure):
+    write_device_batch(options)
+    baseline = measured_batch_baseline(runner, options)
+    evidence = baseline["device_batch_evidence"]
+    step = evidence[0]["runner_step"]
+    if failure == "missing":
+        baseline.pop("device_batch_evidence")
+    elif failure == "queue_only":
+        evidence[0]["runner_step"] = {"running": 1, "waiting": 1}
+    elif failure == "wrong_child":
+        evidence[0]["external_request_ids"][0] = "cmpl-other-0"
+    elif failure == "prefill":
+        step["decode_request_ids"] = []
+    elif failure == "split_step":
+        step["scheduled_tokens"].pop("cmpl-measured-1")
+    elif failure == "wrong_prompt":
+        step["computed_tokens"]["cmpl-measured-0"]["prompt"] = 1
+    else:
+        baseline.pop("reference_backend")
+        baseline["config"].update(sparse_offload=False, kv_connector=None)
+        baseline["config"].pop("reference_backend")
+    options.baseline_results.write_text(json.dumps(baseline))
+    with pytest.raises(ValueError):
+        runner.load_baseline(options)
+
+
+def test_old_single_request_golden_cannot_be_used_for_device_batch(runner, options):
+    resident_baseline(options)
+    write_device_batch(options)
+    with pytest.raises(ValueError, match="provenance"):
+        runner.load_baseline(options)
+
+
+@pytest.mark.parametrize("capacity", [2, 4])
+def test_device_batch_posts_one_prompt_list_and_maps_exact_choice_indices(runner, options, monkeypatch, capacity):
+    write_device_batch(options, capacity)
+    baseline = measured_batch_baseline(runner, options)
+    run, _ = runner.prepare(options)
+    step = device_batch_step(runner.request_plan(options), "cmpl-live")
+    (run / "decode/batch-steps-dp0.jsonl").write_text(json.dumps(step) + "\n")
+    calls = []
+
+    def post(url, body):
+        calls.append((url, body))
+        return {
+            "id": "cmpl-live",
+            "choices": [
+                {"index": i, "token_ids": record["output_token_ids"]}
+                for i, record in reversed(list(enumerate(baseline["rounds"])))
+            ],
+        }
+
+    monkeypatch.setattr(runner, "post", post)
+    records = runner.run_requests(options, run)
+    assert len(calls) == 1 and len(calls[0][1]["prompt"]) == capacity
+    assert calls[0][1]["prompt"] == [record["prompt_token_ids"] for record in baseline["rounds"]]
+    assert [record["round"] for record in records] == list(range(capacity))
+    assert all(record["tokens_match"] for record in records)
+    evidence = json.loads((run / "device-batch-evidence.json").read_text())
+    runner.validate_device_batch_evidence(runner.request_plan(options), evidence)
+    assert json.loads((run / "queue-evidence.json").read_text()) == []
+
+
+@pytest.mark.parametrize("indices", [[0, 0], [0], [0, 2], [False, 1]])
+def test_duplicate_missing_or_invalid_batch_choices_are_not_silently_reordered(runner, indices):
+    with pytest.raises(ValueError):
+        runner.batch_choices({"id": "cmpl-live", "choices": [{"index": value} for value in indices]}, 2)
+
+
+def test_batch_observer_records_completed_real_input_without_device_reads(runner, tmp_path):
+    from online_pd_batch import _observe_runner
+
+    result = object()
+    identifiers = ["cmpl-live-0-12345678", "cmpl-live-1-12345678"]
+
+    class Runner:
+        def execute_model(self, scheduler_output):
+            self.execute_model_state = object()
+            return result
+
+    _observe_runner(Runner, tmp_path)
+    worker = Runner()
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    worker.input_batch = SimpleNamespace(req_ids=identifiers)
+    worker.requests = {
+        identifier: SimpleNamespace(num_computed_tokens=2200, prompt_token_ids=[7] * 2177) for identifier in identifiers
+    }
+    output = SimpleNamespace(
+        num_scheduled_tokens={identifier: 1 for identifier in identifiers}, total_num_scheduled_tokens=2
+    )
+    assert worker.execute_model(output) is result
+    records = runner.read_batch_steps(tmp_path)
+    assert len(records) == 1 and records[0]["model_forward_completed"] is True
+    assert records[0]["decode_request_ids"] == ["cmpl-live-0", "cmpl-live-1"]
+    assert records[0]["computed_tokens"]["cmpl-live-1"] == {"computed": 2200, "prompt": 2177}
+
+
+def test_empty_connector_poll_is_not_reported_as_a_completed_batch_forward(runner, tmp_path):
+    from online_pd_batch import _observe_runner
+
+    class Runner:
+        execute_model_state = None
+
+        def execute_model(self, scheduler_output):
+            return None
+
+    _observe_runner(Runner, tmp_path)
+    assert Runner().execute_model(SimpleNamespace(num_scheduled_tokens={}, total_num_scheduled_tokens=0)) is None
+    assert runner.read_batch_steps(tmp_path) == []
+
+
+@pytest.mark.parametrize("failure", ["put_calls", "put_descriptors", "put_bytes", "legacy_only", "legacy_mismatch"])
+def test_online_acceptance_requires_new_descriptor_put_not_old_copy_counters(runner, tmp_path, failure):
+    make_audits(tmp_path)
+    path = tmp_path / "decode/worker-dp0.json"
+    audit = json.loads(path.read_text())
+    stats = audit["kvio_get_stats"]
+    if failure == "legacy_only":
+        for name in ("put_calls", "put_descriptors", "put_bytes"):
+            stats.pop(name)
+        stats.update(mock_writeback_planes=2, mock_writeback_bytes=128)
+    elif failure == "legacy_mismatch":
+        stats.update(mock_writeback_planes=2, mock_writeback_bytes=256)
+    else:
+        stats[failure] = 0
+    path.write_text(json.dumps(audit))
+    with pytest.raises(RuntimeError, match="PUT|writeback"):
+        runner.validate_audits(tmp_path, 3)
+
+
+def test_descriptor_put_aliases_may_be_compared_but_are_not_extra_evidence(runner, tmp_path):
+    make_audits(tmp_path)
+    audits = runner.validate_audits(tmp_path, 3)
+    audits["decode"][0]["kvio_get_stats"].update(mock_writeback_planes=2, mock_writeback_bytes=128)
+    assert runner.validate_put_evidence(audits)["put_bytes"] == 128
+
+
+def mtp_evidence_fixture():
+    rounds = [{"round": 0, "response_id": "cmpl-formal", "choice_index": 0}]
+    row = {
+        "rank": 0,
+        "step": 1,
+        "internal_request_id": "cmpl-formal-0-12345678",
+        "external_request_id": "cmpl-formal-0",
+        "scheduled_draft_count": 3,
+        "scheduled_draft_ids": [11, 22, 33],
+        "sampled_width_including_bonus": 2,
+        "sampled_token_ids": [11, 99],
+        "accepted_draft_tokens": 1,
+    }
+    evidence = {
+        "formal_request_ids": ["cmpl-formal-0"],
+        "sampling_rows": [row],
+        "accepted_draft_tokens": 1,
+        "metrics_delta": {
+            "vllm:spec_decode_num_drafts_total": 1,
+            "vllm:spec_decode_num_draft_tokens_total": 3,
+            "vllm:spec_decode_num_accepted_tokens_total": 1,
+            "vllm:request_decode_time_seconds_count": 1,
+        },
+    }
+    return rounds, evidence
+
+
+def test_positive_mtp_flag_requires_actual_mtp_before_prepare(runner, options):
+    options.require_mtp_acceptance = True
+    with pytest.raises(ValueError, match="requires actual MTP"):
+        runner.prepare(options)
+    assert not options.output.exists()
+
+
+def test_positive_mtp_audit_is_explicit_and_does_not_change_sampling_flags(runner, options):
+    options.require_mtp_acceptance, options.mtp_tokens, options.prepare_only = True, 3, True
+    expected = runner.server_arguments(options, "decode")
+    run, config = runner.prepare(options)
+    assert config["commands"]["decode"] == expected
+    assert "install_mtp_sampling_audit" in (run / "decode/bootstrap/sitecustomize.py").read_text()
+    assert "install_mtp_sampling_audit" not in (run / "prefill/bootstrap/sitecustomize.py").read_text()
+
+
+def test_required_mtp_reference_must_itself_have_positive_real_acceptance(runner, options):
+    options.require_mtp_acceptance, options.mtp_tokens, options.rounds = True, 3, 1
+    baseline = resident_baseline(options)
+    with pytest.raises(ValueError, match="MTP"):
+        runner.load_baseline(options)
+    rounds, evidence = mtp_evidence_fixture()
+    baseline["rounds"][0].update(rounds[0])
+    baseline["mtp_acceptance_evidence"] = evidence
+    options.baseline_results.write_text(json.dumps(baseline))
+    assert runner.load_baseline(options) == baseline
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["bonus_only", "too_many", "wrong_prefix", "wrong_request", "duplicate", "metrics", "decode_count", "width"],
+)
+def test_positive_mtp_rejects_bonus_other_requests_and_unverified_acceptance(runner, failure):
+    rounds, evidence = mtp_evidence_fixture()
+    row = evidence["sampling_rows"][0]
+    if failure == "bonus_only":
+        row.update(sampled_width_including_bonus=1, sampled_token_ids=[99], accepted_draft_tokens=0)
+    elif failure == "too_many":
+        row.update(sampled_width_including_bonus=5, sampled_token_ids=[11, 22, 33, 44, 55], accepted_draft_tokens=4)
+    elif failure == "wrong_prefix":
+        row["sampled_token_ids"] = [98, 99]
+    elif failure == "wrong_request":
+        row["external_request_id"] = "cmpl-other-0"
+    elif failure == "duplicate":
+        evidence["sampling_rows"].append(dict(row))
+    elif failure == "metrics":
+        evidence["metrics_delta"]["vllm:spec_decode_num_accepted_tokens_total"] = 2
+    elif failure == "decode_count":
+        evidence["metrics_delta"]["vllm:request_decode_time_seconds_count"] = 2
+    else:
+        row["sampled_width_including_bonus"] = 3
+    with pytest.raises(ValueError, match="MTP"):
+        runner.validate_mtp_acceptance(evidence, rounds)
+
+
+def test_formal_mtp_metrics_exclude_warmup_cancel_and_recovery_request_ids(runner, options, tmp_path):
+    from online_pd_mtp import finish_mtp_acceptance
+
+    rounds, evidence = mtp_evidence_fixture()
+    (tmp_path / "decode").mkdir()
+    extra = {**evidence["sampling_rows"][0], "external_request_id": "cmpl-cancel-0"}
+    (tmp_path / "decode/mtp-sampling-dp0.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in [extra, *evidence["sampling_rows"]]) + "\n"
+    )
+    before = {name: 7 for name in evidence["metrics_delta"]}
+    after = {name: before[name] + value for name, value in evidence["metrics_delta"].items()}
+    result = finish_mtp_acceptance(options, tmp_path, rounds, before, metrics_reader=lambda *args: after)
+    assert result["accepted_draft_tokens"] == 1
+    assert result["sampling_rows"] == evidence["sampling_rows"]
+    assert (tmp_path / "mtp-acceptance.json").is_file()
+
+
+def test_mtp_sampling_observer_uses_cpu_result_request_order_and_excludes_bonus(runner, tmp_path):
+    from online_pd_mtp import _observe_sampling
+
+    first, second = "cmpl-first-0-12345678", "cmpl-second-0-12345678"
+    result = SimpleNamespace(req_ids=[second, first], sampled_token_ids=[[9], [11, 99]])
+
+    class Runner:
+        use_async_scheduling = False
+
+        def sample_tokens(self):
+            self.execute_model_state = None
+            return result
+
+    _observe_sampling(Runner, tmp_path)
+    worker = Runner()
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
+    worker.execute_model_state = SimpleNamespace(
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={first: [11, 22, 33], second: [4, 5, 6]})
+    )
+    assert worker.sample_tokens() is result
+    rows = [json.loads(line) for line in (tmp_path / "mtp-sampling-dp0.jsonl").read_text().splitlines()]
+    assert [row["external_request_id"] for row in rows] == ["cmpl-second-0", "cmpl-first-0"]
+    assert [row["accepted_draft_tokens"] for row in rows] == [0, 1]
+    assert rows[1]["scheduled_draft_ids"] == [11, 22, 33]
+
+
+def test_batch_and_mtp_import_observers_compose_on_one_runner_import(runner, monkeypatch):
+    import online_pd_audit as audit
+
+    monkeypatch.delitem(sys.modules, audit.RUNNER_MODULE, raising=False)
+    monkeypatch.setattr(
+        sys, "meta_path", [finder for finder in sys.meta_path if not hasattr(finder, "kvio_benchmark_runner_observers")]
+    )
+    calls = []
+
+    class Loader:
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            module.NPUModelRunner = type("Runner", (), {})
+            calls.append("base")
+
+    def find_spec(fullname, path=None):
+        return importlib.util.spec_from_loader(fullname, Loader())
+
+    monkeypatch.setattr(audit.importlib.machinery.PathFinder, "find_spec", find_spec)
+    audit.install_runner_observer(lambda cls: calls.append("batch"))
+    audit.install_runner_observer(lambda cls: calls.append("mtp"))
+    finder = sys.meta_path[0]
+    assert len(finder.kvio_benchmark_runner_observers) == 2
+    spec = finder.find_spec(audit.RUNNER_MODULE)
+    spec.loader.exec_module(SimpleNamespace())
+    assert calls == ["base", "batch", "mtp"]
+
+
+def test_mtp_schedule_padding_is_not_a_token_or_accepted_draft(runner):
+    rounds, evidence = mtp_evidence_fixture()
+    padding = {
+        **evidence["sampling_rows"][0],
+        "step": 0,
+        "scheduled_draft_ids": [-1, -1, -1],
+        "sampled_width_including_bonus": 1,
+        "sampled_token_ids": [99],
+        "accepted_draft_tokens": 0,
+    }
+    evidence["sampling_rows"].insert(0, padding)
+    assert runner.validate_mtp_acceptance(evidence, rounds) is evidence
+    padding.update(sampled_width_including_bonus=2, sampled_token_ids=[11, 99], accepted_draft_tokens=1)
+    with pytest.raises(ValueError, match="prefix"):
+        runner.validate_mtp_acceptance(evidence, rounds)
+
+
+def test_unrecognized_negative_draft_tokens_do_not_count_as_padding(runner):
+    rounds, evidence = mtp_evidence_fixture()
+    evidence["sampling_rows"][0]["scheduled_draft_ids"][-1] = -2
+    with pytest.raises(ValueError, match="Invalid"):
+        runner.validate_mtp_acceptance(evidence, rounds)

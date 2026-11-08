@@ -93,6 +93,7 @@ class KVIOPrimitiveMock:
         self._model_id = torch.zeros(1, **options)
         self._pd_flag = torch.zeros(1, **options)
         self._get_opcode = torch.full((1,), GET_OPCODE, **options)
+        self._put_opcode = torch.full((1,), MOCK_PUT_OPCODE, **options)
 
     def _validate_plan(
         self,
@@ -437,15 +438,17 @@ class KVIOPrimitiveMock:
         self.transfer()
         return ready
 
-    def transfer(self) -> torch.Tensor:
+    def transfer(self, opcode: int = GET_OPCODE) -> torch.Tensor:
         """Submit the existing plan and wait, preserving descriptor/error state."""
+        if opcode not in (GET_OPCODE, MOCK_PUT_OPCODE):
+            raise ValueError("KVIO mock transfer supports only GET and mock PUT")
         ws = self.workspace
         self.get_put_batch(
             self._task_id,
             self._model_id,
             self._pd_flag,
             ws.io_nums,
-            self._get_opcode,
+            self._get_opcode if opcode == GET_OPCODE else self._put_opcode,
             ws.mr_ids,
             ws.block_ids,
             ws.mr_offsets,

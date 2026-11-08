@@ -167,7 +167,7 @@ per-request lengths. It replaces the fixed `--rounds`, `--prompt-tokens` and
 
 This checks two sequential requests followed by two overlapping clients, with
 one device request executing at a time. It does not validate device batching.
-`--max-num-seqs` currently accepts only 1. Each concurrent group starts after
+With `--max-num-seqs 1`, each concurrent group starts after
 Decode becomes idle; the controller observes one running request and zero
 waiting requests before submitting its successor, then requires an actual
 waiting request while its predecessor remains incomplete. Metrics are updated
@@ -213,6 +213,116 @@ Final validation waits for zero active requests and owned blocks on D, and
 zero active requests, sessions, progress entries and active cancellation state
 on P. Only completed receipts contribute successful hash pairs; partial
 cancelled payloads are never counted as completed transfers.
+
+## Actual device batches of 2 or 4
+
+`--max-num-seqs 2` or `4` selects a separate device-batch acceptance mode.
+Each scenario group is sent as one HTTP completion with a
+`prompt: list[list[int]]`; vLLM expands it into independent child requests.
+`client_concurrency` must be 1 because a single HTTP request contains the
+whole group. At least one group must fill the selected capacity, no group
+may exceed it, and children in one group must have the same output limit.
+Groups complete in their declared order. For example:
+
+```json
+{
+  "client_concurrency": 1,
+  "max_num_seqs": 2,
+  "requests": [
+    {"request_id": "batch-child-a", "prompt_tokens": 2177, "output_tokens": 128, "group": 0},
+    {"request_id": "batch-child-b", "prompt_tokens": 4095, "output_tokens": 128, "group": 0}
+  ]
+}
+```
+
+This stage requires one local P card and one separate local D card. Increasing
+DP and summing activity across workers does not prove a local device batch.
+The D token budget covers `max_num_seqs * (MTP width + 1)`, block allocation
+covers all requests, and FULL capture sizes cover each active request count.
+P remains eager and chunked; D supports eager or native FULL/MTP3 validation.
+These settings prepare the test and do not themselves establish acceptance.
+
+A benchmark observer wraps the actual local `NPUModelRunner.execute_model`
+without changing scheduling or model computation. It records successful
+forwards with exact scheduled child IDs, token counts, input-batch IDs and
+CPU request progress. A qualifying step must contain every child from the
+same HTTP group on one rank, after each child's prompt has been computed.
+The actual response ID and each unique choice index identify the children;
+missing, duplicate or unrelated choices fail. Both an incomplete prefill and
+`running=1, waiting=1` fail the device-batch gate. Raw observations are in
+`decode/batch-steps-dp*.jsonl`; `device-batch-evidence.json` preserves the
+matching local step for every group.
+
+Acquire a new **same-batch resident reference** on fresh P/D processes before
+running KVIO. The reference must use the same model, mode, MTP configuration,
+capacity, HTTP prompt grouping, exact child input order and output lengths,
+and must itself record qualifying local decode steps. Existing sequential
+or queue-only goldens cannot qualify, even when their prompts happen to match.
+The acceptance environment's temporary
+`/tmp/kvio_resident_device_batch_reference.py` collects the explicit MemFabric
+Gather/resident reference with the same audit helper. Preserve that collector
+and its launch configuration with the reference artifacts. Reference collection
+uses MemFabric independently; the KVIO runtime retains its existing backend.
+Then run the ordinary controller with the new measured baseline:
+
+```bash
+python3 benchmarks/sparse_kv_offload/run_online_pd.py \
+  --model /path/to/checkpoint --env /path/to/runtime-env.sh \
+  --binding-dir /path/to/matching-torch-extension \
+  --request-scenarios /path/to/batch2.json --max-num-seqs 2 \
+  --mtp-tokens 0 --decode-eager \
+  --baseline-results /path/to/same-batch-resident/baseline.json \
+  --output /tmp/kvio-online-device-batch2
+```
+
+Every child must match its own measured output token IDs exactly. Batched
+HTTP submission, capacity flags or a scheduler gauge alone never replace
+this check or the same-step execution gate. The existing capacity-1 scenario
+normalization and strict golden provenance remain unchanged.
+
+## Descriptor PUT evidence and positive MTP acceptance
+
+Online acceptance additionally requires positive `put_calls`,
+`put_descriptors` and `put_bytes` counters from the actual descriptor PUT path.
+The tested request lengths and generated tails must exercise writeback.
+`summary.put_evidence` preserves these counters. When legacy
+`mock_writeback_planes` or `mock_writeback_bytes` aliases are present, they
+must agree with the new counters; old direct-copy totals alone cannot satisfy
+the gate.
+
+`--require-mtp-acceptance` enables a separate positive-acceptance gate. It
+defaults to false and requires `--mtp-tokens 3`. The measured same-mode
+reference must itself contain verified positive MTP evidence; a historical
+zero-acceptance reference cannot qualify. The flag installs a benchmark-only
+sampling observer without changing proposals, rejection sampling or weights.
+
+The observer captures each request's scheduled draft token IDs before
+`sample_tokens`, then records its returned CPU request IDs and sampled token
+lists. A sampled width of 1 contains only the bonus token and proves no
+accepted draft. Every claimed accepted token must equal the corresponding
+prefix of that exact request's scheduled draft IDs, with the bonus excluded.
+No additional device readback is introduced by this observer.
+
+Actual speculative accepted/drafted metrics are read before and after the
+formal requests. The controller waits for the completed-decode request count
+to cover exactly those requests, filters sampling observations by actual HTTP
+response ID and child choice index, and requires a positive accepted total
+that exactly equals the metric delta. This window closes before any separate
+cancellation/recovery probe. Warmup, unrelated requests and bonus tokens cannot
+satisfy it. Raw metrics and `mtp-acceptance.json` preserve the evidence;
+`summary.mtp_acceptance_evidence` records the verified result.
+
+Natural-prompt screening remains exploratory. Even when a real probe observes
+positive acceptance, collect a fresh same-mode resident reference on new
+engines before the KVIO comparison. The temporary acceptance-environment
+collector `/tmp/kvio_resident_positive_mtp_reference.py` installs the same
+observer and writes `baseline.json` only after the positive gate passes. A
+fresh selected prompt that accepts zero fails this gate; its diagnostic
+outputs are retained. An explicit scenario containing the original natural
+probe's prompt prefix/order may then be measured on another fresh engine.
+Probe outputs from an existing cache history must never be reused as golden
+outputs. The ordinary KVIO controller then uses the independently measured
+baseline with `--require-mtp-acceptance` and retains exact token matching.
 
 ## KVIO prefetch validation
 
@@ -420,3 +530,68 @@ or exhausted timeout is fatal for that worker. Polling raises an error requiring
 rebuild; the implementation does not continue with incomplete KV or rely on
 upstream HMA recompute. A stale-generation packet rejected before touching an
 active request does not poison the new allocation.
+
+## Functional closure: descriptor PUT and actual device batches (2026-11-08)
+
+Accepted-tail writeback now emits whole-page PUT descriptors into the existing
+workspace, executes mock GetPutBatch and SendWait, validates every generation,
+and clears dirty state only after the entire batch succeeds. It no longer
+copies payloads directly before recording PUT statistics. Invalid or overflowing
+batches move no bytes; completion failures retain dirty state and poison the
+context. The manager joins the shared KVIO stream, including interrupted
+submissions, and checks failures before publishing that step's sampled output.
+MemFabric retains its existing tail-copy and TP visibility path.
+
+Real manager caches use `[pages, page_size, 1, token_dim]`; the backend also
+accepts compact `[pages, page_size, token_dim]` views. The first B2 startup
+exposed a three-dimensional-only validation check. The corrected check preserves
+single-head/page-size validation, with BF16/C8 PUT-to-GET regression coverage.
+
+A fresh FULL/MTP3 resident reference for a natural counting prompt accepted one
+actual draft token. Its matching KVIO run generated all 128 output tokens
+exactly, with accepted-token metrics and the CPU sampling audit both equal to
+one. At the positive step, scheduled drafts were `[1122, 18557, 11661]` and
+returned samples were `[1122, 5120]`: token `1122` was accepted, while `5120`
+was the bonus. No draft weights, proposals or sampling decisions were changed.
+The reference was collected on new engines, independently of the exploratory
+prompt screening. This model observation is separate from synthetic boundary
+coverage; it does not establish positive acceptance at every page boundary.
+
+| Actual online KVIO case | Requests × output tokens | Exact resident comparison | Committed PUT descriptors | PUT bytes |
+| --- | --- | --- | --- | --- |
+| FULL/MTP3, natural positive acceptance | 1 × 128 | passed | 9 | 755712 |
+| FULL/MTP3, device B2 | 2 × 128 | passed | 18 | 1511424 |
+| FULL/MTP3, device B4 | 4 × 128 | passed | 36 | 3022848 |
+| eager/MTP0, device B4 | 4 × 128 | passed | 32 | 2686976 |
+
+B2's local rank 0, step 3 scheduled four verification tokens for each of two
+independent completion children, eight tokens total. B4 FULL recorded four
+children with four tokens each at rank 0, step 3, sixteen tokens total. B4 eager
+recorded four children with one token each at rank 0, step 2. All eleven formal
+requests, 1408 output tokens, matched their independent references. Each child had finished
+its own prefill, so this is actual device batching. The separate device fixture
+covers BF16/C8, three request pools, unequal query widths, reordered ownership,
+pool reuse, synthetic valid sampled widths 0–4 (including the bonus), native
+Lookup/GET/SFA readback,
+dynamic PUT Graph replay and failed completion without dirty publication.
+
+All four cases enabled hidden-state and IndexShare prefetch with prediction
+budget 256; each enabled purpose submitted actual GET descriptors. Successful
+P/D component send/readback hashes matched, with zero failures and no retained
+request allocations.
+
+The combined CPU regression passed 911 tests, and the final five-file NPU
+regression passed all 55 cases on the frozen production sources. Scoped CI passed for all changed
+files. Full-repository CI retains seven existing C++ codespell findings in the
+SFA operator sources; those unrelated files are outside this change.
+Evidence and frozen source hashes are retained locally under
+`benchmarks/sparse_kv_offload/results/kvio_closure_20261108`, with raw model runs
+under `/tmp/kvio-closure-20261108` in the validation container.
+
+This remains TP1 online P/D with the real eight-main-layer checkpoint, its
+actual draft layer for FULL/MTP3, packed C8 model KV, eager P and eager/FULL D. KVIO worker
+audits require no MemFabric modules, matching component hashes, real GET/PUT
+activity and released request resources. The remote pool is device memory and
+the online ingress is a socket mock. Native RDMA, native PUT opcode semantics,
+TP greater than one, asynchronous scheduling and full-model online P/D remain
+unverified. No new graph-mode performance improvement is claimed here.
