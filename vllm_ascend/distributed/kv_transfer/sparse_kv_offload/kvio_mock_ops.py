@@ -434,6 +434,11 @@ class KVIOPrimitiveMock:
             key_mr_id=key_mr_id,
             value_mr_id=value_mr_id,
         )
+        self.transfer()
+        return ready
+
+    def transfer(self) -> torch.Tensor:
+        """Submit the existing plan and wait, preserving descriptor/error state."""
         ws = self.workspace
         self.get_put_batch(
             self._task_id,
@@ -450,7 +455,7 @@ class KVIOPrimitiveMock:
             ws.error_code,
         )
         self.send_wait(self._task_id, ws.io_nums, ws.wait_out)
-        return ready
+        return ws.error_code
 
     def check_error(self) -> None:
         """Synchronizing eager boundary check; do not call inside capture."""

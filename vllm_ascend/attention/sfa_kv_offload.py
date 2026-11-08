@@ -1063,10 +1063,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if prediction is not None and layer_name == plan.group[0]:
             membership = prediction.consume(layer_name, plan)
         if getattr(self, "use_gather_sfa", False):
-            kvio = getattr(manager, "kvio_backend", None) is not None
-            if prefetch is None and not kvio:
+            kvio_backend = getattr(manager, "kvio_backend", None)
+            if prefetch is None and kvio_backend is None:
                 raise RuntimeError("Dual prefetch requires IndexShare Gather state")
-            if kvio or layer_name == plan.group[0]:
+            if kvio_backend is not None or layer_name == plan.group[0]:
                 membership = manager.gather_kv(layer_name, plan, membership)
             elif membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
@@ -1086,6 +1086,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 cache_lengths,
                 block_table=block_table,
             )
+            if kvio_backend is not None:
+                attn_output = kvio_backend.guard_attention_output(attn_output)
             followers_ready = None if prefetch is None else prefetch.submit_group(layer_name, plan)
             if prediction is not None:
                 prediction.submit_transfer(layer_name, followers_ready)

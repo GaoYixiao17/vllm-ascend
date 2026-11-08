@@ -30,6 +30,8 @@ _SCALAR_RESERVE_WORDS = 8
 _MAX_PLANES = 2
 _MR_WORDS = 2
 _TAIL_SLOTS = 2
+_GATHER_COUNTERS = 2
+_ERROR_LATCH_WORDS = 1
 
 
 def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
@@ -43,7 +45,8 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     scalar_and_mr = (_SCALAR_RESERVE_WORDS + registration) * torch.int64.itemsize
     ready = rows * (_COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS) * torch.int16.itemsize
     audit = _MAX_PLANES * layers * pools * _TAIL_SLOTS * torch.int32.itemsize
-    return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit
+    graph_state = _GATHER_COUNTERS * torch.int64.itemsize + _ERROR_LATCH_WORDS * torch.int32.itemsize
+    return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state
 
 
 @dataclass(frozen=True)
@@ -115,12 +118,45 @@ class KVIOBackend:
         self.consumer_plan = torch.empty(
             (max_rows, 1, _COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS), dtype=torch.int16, device=device
         )
-        self.stats: dict[str, int] = {
-            "gather_calls": 0,
-            "get_descriptors": 0,
+        # Context failure survives every subsequent plan/replay. Recovery
+        # requires a new context; neither a successful batch nor a read clears it.
+        self.error_latch = torch.zeros(_ERROR_LATCH_WORDS, dtype=torch.int32, device=device)
+        self.device_counters = torch.zeros(_GATHER_COUNTERS, dtype=torch.int64, device=device)
+        self._writeback_stats: dict[str, int] = {
             "mock_writeback_planes": 0,
             "mock_writeback_bytes": 0,
         }
+
+    def _require_host_boundary(self) -> None:
+        if self.remote_pool.device.type == "npu" and torch.npu.is_current_stream_capturing():
+            raise RuntimeError("KVIO host checks and statistics must run outside graph capture")
+
+    @property
+    def stats(self) -> dict[str, int]:
+        """Read replay-updated counters once at an explicit host boundary."""
+        self._require_host_boundary()
+        calls, descriptors = self.device_counters.cpu().tolist()
+        return {"gather_calls": int(calls), "get_descriptors": int(descriptors), **self._writeback_stats}
+
+    def check_step(self) -> None:
+        """Reject a failed forward before accepted KV or tokens are published.
+
+        Reading the status does not recover a poisoned context. The owner must
+        rebuild the engine and its registered buffers after an error.
+        """
+        self._require_host_boundary()
+        code = int(self.error_latch.cpu()[0])
+        if code:
+            raise RuntimeError(f"KVIO mock context is poisoned by error code {code}; rebuild the engine")
+
+    def guard_attention_output(self, output: torch.Tensor) -> torch.Tensor:
+        """Discard a failed/all-masked SFA result, including any NaNs.
+
+        Safe routes alone do not guarantee finite native SFA output. Selecting
+        zeros (rather than multiplying by zero) prevents NaN propagation, while
+        check_step still rejects the complete failed forward on the host.
+        """
+        return torch.where(self.error_latch.view(()) == 0, output, torch.zeros_like(output))
 
     def host_metadata(self, layer_name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Return offsets/pages for the unchanged 12-argument Gather ABI."""
@@ -173,7 +209,7 @@ class KVIOBackend:
         if plan.control_offset != _COMPACT_PLAN_CONTROL or rows > self.consumer_plan.shape[0]:
             raise ValueError("KVIO Gather requires a bounded compact turbo plan")
         ready = self.consumer_plan[:rows]
-        self.primitive.gather(
+        self.primitive.plan(
             plan.topk,
             membership,
             plan.common_inputs.stable_prefix_lens,
@@ -189,14 +225,47 @@ class KVIOBackend:
             key_mr_id=layer.key_mr_id,
             value_mr_id=layer.value_mr_id,
         )
-        # Eager-only validation intentionally synchronizes before SFA can use
-        # routes whose transfer failed. Graph support needs device error state.
-        self.primitive.check_error()
-        # This eager-only audit is deliberate; no descriptor payload is read
-        # back to implement the transport itself.
-        self.stats["gather_calls"] += 1
-        self.stats["get_descriptors"] += int(self.primitive.workspace.io_nums[0].item())
+        self._latch_submission_error()
+        self.primitive.transfer()
+        self._finalize_gather(ready, plan.block_table)
         return ready
+
+    def _latch_submission_error(self) -> None:
+        error = self.primitive.workspace.error_code
+        if self.remote_pool.device.type == "cpu":
+            if int(self.error_latch[0]) == 0:
+                self.error_latch.copy_(error)
+            error.copy_(self.error_latch)
+        else:
+            from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
+
+            latch_submission_error(error, self.error_latch)
+
+    def _finalize_gather(self, ready: torch.Tensor, physical_table: torch.Tensor) -> None:
+        workspace = self.primitive.workspace
+        if self.remote_pool.device.type == "cpu":
+            self._latch_submission_error()
+            self.device_counters[0] += 1
+            if int(self.error_latch[0]):
+                ready[..., _COMPACT_PLAN_CONTROL - TOPK : _COMPACT_PLAN_CONTROL].zero_()
+                ready[..., _COMPACT_PLAN_CONTROL + 4] = -1
+                physical_table.zero_()
+            else:
+                self.device_counters[1] += workspace.io_nums[0]
+        else:
+            from vllm_ascend.ops.triton.kvio_graph import finalize_gather
+
+            finalize_gather(
+                workspace.error_code,
+                self.error_latch,
+                workspace.io_nums,
+                self.device_counters,
+                ready,
+                physical_table,
+                _COMPACT_PLAN_CONTROL,
+                TOPK,
+                _PLAN_HEADER_WORDS,
+            )
 
     def record_mock_writeback(self, before: torch.Tensor, after: torch.Tensor, page_size: int) -> None:
         """Audit the equivalent tail PUT, distinct from GetPutBatch PUT.
@@ -208,5 +277,7 @@ class KVIOBackend:
         for index, storage in enumerate(self._layers.values()):
             for plane, cache in enumerate((storage.key, storage.value)):
                 count = int(committed[plane][index])
-                self.stats["mock_writeback_planes"] += count
-                self.stats["mock_writeback_bytes"] += count * page_size * cache.shape[-1] * cache.element_size()
+                self._writeback_stats["mock_writeback_planes"] += count
+                self._writeback_stats["mock_writeback_bytes"] += (
+                    count * page_size * cache.shape[-1] * cache.element_size()
+                )

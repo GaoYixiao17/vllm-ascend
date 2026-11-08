@@ -1547,8 +1547,6 @@ class SparseKVOffloadConfig:
         if self.transfer_backend == "kvio":
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("KVIO mock currently requires tensor_parallel_size=1")
-            if not vllm_config.model_config.enforce_eager:
-                raise ValueError("KVIO mock currently requires enforce_eager=true")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:

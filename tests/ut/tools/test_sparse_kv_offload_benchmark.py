@@ -111,10 +111,11 @@ def test_prefetch_arguments(controller, options, indexshare, prediction):
         assert offload["prefetch_top_k"] == 2048
 
 
-def test_kvio_arguments_select_mock_fixture_without_memfabric(controller, options):
+@pytest.mark.parametrize("eager", [False, True])
+def test_kvio_arguments_select_mock_fixture_without_memfabric(controller, options, eager):
     options.transfer_backend = "kvio"
     options.kvio_mock = True
-    options.enforce_eager = True
+    options.enforce_eager = eager
     args, _ = controller.build_arguments(options)
     offload = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
     assert offload["transfer_backend"] == "kvio" and offload["kvio_mock"]
@@ -122,17 +123,20 @@ def test_kvio_arguments_select_mock_fixture_without_memfabric(controller, option
     assert connector["kv_connector"] == "KVIOMockSnapshotConnector"
     assert connector["kv_connector_extra_config"]["transfer_backend"] == "kvio"
     assert "memfabric" not in json.dumps(connector).lower()
-    assert "--enforce-eager" in args and "--no-async-scheduling" in args
-    assert json.loads(args[args.index("--compilation-config") + 1])["cudagraph_mode"] == "NONE"
+    assert ("--enforce-eager" in args) == eager
+    assert "--no-async-scheduling" in args
+    graph = json.loads(args[args.index("--compilation-config") + 1])
+    assert graph == (
+        {"cudagraph_mode": "NONE", "cudagraph_capture_sizes": []}
+        if eager
+        else {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4 * options.local_bs]}
+    )
 
 
-@pytest.mark.parametrize("field", ["kvio_mock", "enforce_eager"])
-def test_kvio_arguments_require_explicit_supported_mode(controller, options, field):
+def test_kvio_arguments_require_explicit_mock_mode(controller, options):
     options.transfer_backend = "kvio"
-    options.kvio_mock = True
-    options.enforce_eager = True
-    setattr(options, field, False)
-    with pytest.raises(ValueError, match="--kvio-mock --enforce-eager"):
+    options.kvio_mock = False
+    with pytest.raises(ValueError, match="--kvio-mock"):
         controller.build_arguments(options)
 
 
@@ -151,16 +155,33 @@ def test_memfabric_arguments_reject_kvio_mock_flag(controller, options):
         controller.build_arguments(options)
 
 
-def test_kvio_prepare_uses_independent_bootstrap(controller, options, monkeypatch):
+@pytest.mark.parametrize("eager", [False, True])
+def test_kvio_prepare_uses_independent_bootstrap(controller, options, monkeypatch, eager):
     options.transfer_backend = "kvio"
     options.kvio_mock = True
-    options.enforce_eager = True
+    options.enforce_eager = eager
     monkeypatch.setattr(
         controller.subprocess, "check_output", lambda *args, **kwargs: "test-head\n" if kwargs.get("text") else b""
     )
     run, config = controller.prepare(options)
-    assert config["transfer_backend"] == "kvio" and config["kvio_mock"] and config["enforce_eager"]
+    assert config["transfer_backend"] == "kvio" and config["kvio_mock"]
+    assert config["enforce_eager"] == eager
     assert (run / "bootstrap/sitecustomize.py").read_bytes() == (SCRIPTS / "kvio_worker_bootstrap.py").read_bytes()
+
+
+def test_kvio_bootstrap_installs_native_graph_audit_without_mutating_restore(monkeypatch):
+    graph, head = SimpleNamespace(install=Mock()), SimpleNamespace(install=Mock())
+    restore = SimpleNamespace(install=Mock(), patch=Mock())
+    original_patch = restore.patch
+    for name, module in (("graph_audit", graph), ("head_weight_compare", head), ("staged_kv_restore", restore)):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "benchmark_paths", SimpleNamespace(BINDING_DIR=None))
+    runpy.run_path(str(SCRIPTS / "kvio_worker_bootstrap.py"))
+    graph.install.assert_called_once_with()
+    head.install.assert_called_once_with()
+    assert restore.patch is original_patch
+    targets = restore.install.call_args.kwargs["targets"]
+    assert "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker" not in targets
 
 
 @pytest.fixture
@@ -211,6 +232,8 @@ def test_kvio_snapshot_fixture_uploads_allocated_blocks(kvio_snapshot_module, tm
     assert not remote[0].any()
     audit = json.loads((tmp_path / "kvio-mock-dp0.json").read_text())
     assert audit["mock"] and not audit["online_pd"]
+    assert audit["counter_sources"]["gather_calls"] == "device"
+    assert audit["counter_sources"]["mock_writeback_bytes"] == "host_tail_commit_audit"
     assert audit["memfabric_modules"] == sorted(
         name for name in sys.modules if name == "memfabric_hybrid" or name.startswith("memfabric_hybrid.")
     )
@@ -219,13 +242,25 @@ def test_kvio_snapshot_fixture_uploads_allocated_blocks(kvio_snapshot_module, tm
 def test_kvio_snapshot_audit_records_loaded_memfabric_modules(kvio_snapshot_module, tmp_path, monkeypatch):
     worker = kvio_snapshot_module.KVIOMockSnapshotWorker.__new__(kvio_snapshot_module.KVIOMockSnapshotWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
-    worker.offload_manager = SimpleNamespace(kvio_backend=SimpleNamespace(remote_pool_bytes=16, stats={}))
+    worker.offload_manager = SimpleNamespace(
+        kvio_backend=SimpleNamespace(remote_pool_bytes=16, stats={}, check_step=Mock())
+    )
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", ModuleType("memfabric_hybrid"))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid.transfer", ModuleType("memfabric_hybrid.transfer"))
     worker.write_audit()
     audit = json.loads((tmp_path / "kvio-mock-dp0.json").read_text())
     assert "memfabric_hybrid" in audit["memfabric_modules"]
     assert "memfabric_hybrid.transfer" in audit["memfabric_modules"]
+
+
+def test_kvio_snapshot_audit_rejects_failed_context(kvio_snapshot_module, tmp_path):
+    worker = kvio_snapshot_module.KVIOMockSnapshotWorker.__new__(kvio_snapshot_module.KVIOMockSnapshotWorker)
+    worker.offload_manager = SimpleNamespace(
+        kvio_backend=SimpleNamespace(check_step=Mock(side_effect=RuntimeError("failed")))
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        worker.write_audit()
+    assert not (tmp_path / "kvio-mock-dp0.json").exists()
 
 
 @pytest.mark.parametrize("already_imported", [False, True])
@@ -587,7 +622,10 @@ def test_profile_rank_selection(tmp_path, monkeypatch, rank, selected):
 
 @pytest.mark.parametrize("profile", [True, False])
 @pytest.mark.parametrize("kvio", [True, False])
-def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio):
+@pytest.mark.parametrize("eager", [True, False])
+@pytest.mark.parametrize("native_replay", [True, False])
+def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio, eager, native_replay):
+    """Check shutdown and acceptance for each execution and profiling mode."""
     run = tmp_path / "run"
     run.mkdir()
     for rank in range(16):
@@ -629,6 +667,8 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio):
 
     def measure(run, config, label, profiling=False):
         labels.append((label, profiling))
+        if not eager and native_replay:
+            (run / "service.log").write_text("Replaying aclgraph\n")
         return dict(
             mean_stable_tpot_ms=21.0, steady_global_tps=2200.0, counters=dict(zip(controller.COUNTERS, [10, 30, 24]))
         )
@@ -669,8 +709,16 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio):
     if not profile:
         argv.append("--no-profile")
     if kvio:
-        argv.extend(["--transfer-backend", "kvio", "--kvio-mock", "--enforce-eager"])
+        argv.extend(["--transfer-backend", "kvio", "--kvio-mock"])
+    if eager:
+        argv.append("--enforce-eager")
     monkeypatch.setattr(sys, "argv", argv)
+    if kvio and not eager and not native_replay:
+        with pytest.raises(AssertionError, match="actual native ACLGraph replay"):
+            controller.main()
+        assert process.poll() == 0
+        assert not (run / "summary.json").exists()
+        return
     controller.main()
     result = json.loads((run / "summary.json").read_text())
     assert result["status"] == "passed"
@@ -678,9 +726,13 @@ def test_controller_lifecycle(controller, tmp_path, monkeypatch, profile, kvio):
     assert result["tpot_ms"] == 21.0
     assert result["mtp_acceptance"] == 0.8
     assert result["tokens_per_step"] == pytest.approx(3.4)
+    assert result["execution_mode"] == ("eager" if eager else "FULL_DECODE_ONLY")
     assert len(labels) == 4 + int(profile)
     assert parsed == ([[0, 3]] if profile else [])
     if kvio:
         assert len(result["kvio_mock_audits"]) == 16
         assert "not real RDMA" in result["performance_scope"]
-        assert result["graph_audit"]["enforce_eager"]
+        if eager:
+            assert result["graph_audit"]["enforce_eager"]
+        else:
+            assert result["graph_audit"]["native_replay_observed"]

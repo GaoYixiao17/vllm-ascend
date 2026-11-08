@@ -798,7 +798,7 @@ class TestSparseKVOffloadConfig(TestBase):
                 )
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
-    def test_kvio_requires_tp1_eager_decode(self, _device):
+    def test_kvio_requires_tp1_and_accepts_graph_decode(self, _device):
         vc = SimpleNamespace(
             cache_config=SimpleNamespace(cache_dtype="int8"),
             model_config=SimpleNamespace(
@@ -824,8 +824,7 @@ class TestSparseKVOffloadConfig(TestBase):
             config._validate_preconditions(vc)
         vc.parallel_config.tensor_parallel_size = 1
         vc.model_config.enforce_eager = False
-        with self.assertRaisesRegex(ValueError, "enforce_eager=true"):
-            config._validate_preconditions(vc)
+        config._validate_preconditions(vc)
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
     def test_fused_lookup_accepts_one_million_context_and_rejects_larger(self, _device):

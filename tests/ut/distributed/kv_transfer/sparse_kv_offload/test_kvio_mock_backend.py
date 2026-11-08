@@ -293,6 +293,7 @@ def test_layer_snapshot_mapping_and_get_use_distinct_registered_regions(packed):
     plan = SimpleNamespace(
         topk=topk,
         control_offset=control,
+        block_table=torch.arange(2 * HOT_STRIDE // PAGE_SIZE, dtype=torch.int32).view(2, -1),
         common_inputs=SimpleNamespace(
             stable_prefix_lens=torch.tensor([1], dtype=torch.int32),
             full_kv_block_table=torch.tensor([[3]], dtype=torch.int32),

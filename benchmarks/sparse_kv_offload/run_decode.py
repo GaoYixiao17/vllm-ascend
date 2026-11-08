@@ -45,8 +45,8 @@ def build_arguments(options):
     backend = getattr(options, "transfer_backend", "memfabric")
     mock = getattr(options, "kvio_mock", False)
     eager = getattr(options, "enforce_eager", False)
-    if backend == "kvio" and (not mock or not eager):
-        raise ValueError("KVIO acceptance requires --kvio-mock --enforce-eager")
+    if backend == "kvio" and not mock:
+        raise ValueError("KVIO acceptance requires --kvio-mock")
     if mock and backend != "kvio":
         raise ValueError("--kvio-mock requires --transfer-backend kvio")
     # 64K/128 = 512 prefix blocks, plus five decode blocks and shared headroom.
@@ -389,6 +389,11 @@ def main():
         else:
             audit = json.loads((run / f"graph-bs{options.local_bs}-dp0.json").read_text())
             assert audit["graph_tokens"] == 4 * options.local_bs and "FULL" in audit["graph_mode"], audit
+            if options.kvio_mock:
+                assert "Replaying aclgraph" in (run / "service.log").read_text(errors="replace"), (
+                    "KVIO FULL acceptance requires an actual native ACLGraph replay"
+                )
+                audit["native_replay_observed"] = True
         rounds = [measure(run, config, f"{prefix}-r{i}") for i in (1, 2, 3)]
         counts = {key: sum(row["counters"][key] for row in rounds) for key in COUNTERS}
         drafts, proposed, accepted = (counts[key] for key in COUNTERS)
@@ -411,6 +416,7 @@ def main():
             "tps_definition": "sum of per-request steady output token rates across 16 ranks",
             "transfer_backend": config["transfer_backend"],
             "kvio_mock": config["kvio_mock"],
+            "execution_mode": "eager" if options.enforce_eager else "FULL_DECODE_ONLY",
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2))
         subprocess.run([sys.executable, str(BUNDLE / "check_repeatability.py"), str(run)], check=True)

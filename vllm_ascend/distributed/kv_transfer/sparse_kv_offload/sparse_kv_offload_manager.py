@@ -1383,6 +1383,10 @@ class SparseKVOffloadManager:
         from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
 
         kvio_backend = getattr(self, "kvio_backend", None)
+        if kvio_backend is not None:
+            # Target/draft Graphs have completed. Reject a poisoned transfer
+            # before accepted pages or sampled tokens can be published.
+            kvio_backend.check_step()
         dirty_before = self.tail_dirty.clone() if kvio_backend is not None else None
         # KVIO's first mock reuses the accepted-page copy as an equivalent
         # device-to-segment PUT. It does not claim to exercise PUT descriptors.

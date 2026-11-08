@@ -100,6 +100,7 @@ class KVIOMockSnapshotWorker:
 
     def write_audit(self) -> None:
         backend = self.offload_manager.kvio_backend
+        backend.check_step()
         rank = self.vllm_config.parallel_config.data_parallel_rank
         (RUN / f"kvio-mock-dp{rank}.json").write_text(
             json.dumps(
@@ -113,6 +114,12 @@ class KVIOMockSnapshotWorker:
                     ),
                     "remote_pool_bytes": backend.remote_pool_bytes,
                     "stats": dict(backend.stats),
+                    "counter_sources": {
+                        "gather_calls": "device",
+                        "get_descriptors": "device",
+                        "mock_writeback_planes": "host_tail_commit_audit",
+                        "mock_writeback_bytes": "host_tail_commit_audit",
+                    },
                 },
                 indent=2,
             )

@@ -788,7 +788,7 @@ def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
         get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache[..., :0]),
         indexshare_prefetch=None,
         hidden_state_prefetch=None,
-        kvio_backend=object(),
+        kvio_backend=SimpleNamespace(guard_attention_output=lambda output: calls.append("guard") or output),
         gather_kv=gather,
         plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
         finish_npu_fused_layer=lambda *args: calls.append("finish"),
@@ -811,5 +811,5 @@ def test_kvio_without_prefetch_gathers_each_layer_before_resident_sfa(leader):
         )
     gather.assert_called_once_with(layer, plan, member)
     convert.assert_called_once_with(topk, ready, table, 2080)
-    assert calls == ["get_wait", "sfa", "finish"]
+    assert calls == ["get_wait", "sfa", "guard", "finish"]
     fused.assert_not_called()

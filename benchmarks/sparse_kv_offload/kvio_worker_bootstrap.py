@@ -3,8 +3,8 @@
 
 """Install only the offline KVIO mock fixture; leave MemFabric imports unused."""
 
+import graph_audit
 import head_weight_compare
-import profile_hook
 import staged_kv_restore as restore
 from benchmark_paths import BINDING_DIR
 
@@ -34,4 +34,4 @@ def patch(module):
 
 restore.install(targets=TARGETS, patch_module=patch)
 head_weight_compare.install()
-profile_hook.install()
+graph_audit.install()
