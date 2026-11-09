@@ -152,9 +152,13 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         tp_size = getattr(parallel, "tensor_parallel_size", 1)
         if tp_size not in (1, 2, 4, 8):
             raise ValueError("KVIO online P/D supports only symmetric TP1, TP2, TP4 or TP8")
-        if tp_size > 1:
-            if getattr(vllm_config, "speculative_config", None) is not None:
-                raise ValueError("KVIO online P/D multi-rank TP currently requires MTP disabled")
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if (
+            tp_size > 1
+            and speculative is not None
+            and (getattr(speculative, "method", None) != "mtp" or speculative.num_speculative_tokens != 3)
+        ):
+            raise ValueError("KVIO online P/D multi-rank TP supports only disabled speculation or MTP3")
         if not self.use_layerwise:
             raise ValueError("KVIO online P/D requires use_layerwise=true")
         if self.is_producer and not vllm_config.model_config.enforce_eager:
