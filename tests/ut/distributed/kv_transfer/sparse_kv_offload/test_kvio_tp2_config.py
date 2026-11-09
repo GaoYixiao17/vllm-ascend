@@ -68,14 +68,16 @@ def test_tp_rejects_unimplemented_execution_or_missing_connector(failure, enforc
         offload()._validate_preconditions(vc)
 
 
-@pytest.mark.parametrize("prefetch", ["prefetch_indexshare_kv", "enable_prefetch_with_hidden_states"])
+@pytest.mark.parametrize("hidden,followers", [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
 @pytest.mark.parametrize("tp", [2, 4, 8])
-def test_tp_prefetch_requires_a_separate_validated_stage(prefetch, enforce_eager, tp):
+def test_tp_accepts_independent_and_combined_prefetch(hidden, followers, enforce_eager, tp):
     vc = config(tp)
     vc.model_config.enforce_eager = enforce_eager
-    with pytest.raises(ValueError, match="prefetch"):
-        offload(**{prefetch: True})._validate_preconditions(vc)
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
+        options = offload(enable_prefetch_with_hidden_states=hidden, prefetch_indexshare_kv=followers)
+        options._validate_preconditions(vc)
+    assert options.use_gather_sfa
 
 
 def test_tp1_graph_behavior_is_preserved():

@@ -155,11 +155,6 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         if tp_size > 1:
             if getattr(vllm_config, "speculative_config", None) is not None:
                 raise ValueError("KVIO online P/D multi-rank TP currently requires MTP disabled")
-            if any(
-                getattr(offload_config, name, False)
-                for name in ("prefetch_indexshare_kv", "enable_prefetch_with_hidden_states")
-            ):
-                raise ValueError("KVIO online P/D multi-rank TP currently requires prefetch disabled")
         if not self.use_layerwise:
             raise ValueError("KVIO online P/D requires use_layerwise=true")
         if self.is_producer and not vllm_config.model_config.enforce_eager:

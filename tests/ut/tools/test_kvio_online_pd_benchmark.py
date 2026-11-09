@@ -1235,7 +1235,7 @@ def test_tp2_roles_use_one_dp_group_and_two_tp_shards(runner, options):
         assert "install_tp_execution_audit" in (run / role / "bootstrap/sitecustomize.py").read_text()
 
 
-@pytest.mark.parametrize("failure", ["odd_cards", "extra_dp", "mtp", "batch", "hidden", "indexshare"])
+@pytest.mark.parametrize("failure", ["odd_cards", "extra_dp", "mtp", "batch"])
 def test_tp2_first_stage_rejects_unverified_execution_combinations(runner, options, failure):
     configure_tp2(options)
     if failure == "odd_cards":
@@ -1244,12 +1244,8 @@ def test_tp2_first_stage_rejects_unverified_execution_combinations(runner, optio
         options.decode_devices = "2,3,4,5"
     elif failure == "mtp":
         options.mtp_tokens = 3
-    elif failure == "batch":
-        options.max_num_seqs = 2
-    elif failure == "hidden":
-        options.hidden_state_prefetch = True
     else:
-        options.indexshare_prefetch = True
+        options.max_num_seqs = 2
     with pytest.raises(ValueError):
         runner.prepare(options)
     assert not options.output.exists()
@@ -1786,7 +1782,7 @@ def test_scaled_tp_commands_keep_symmetric_dp1_and_matching_compilation(runner, 
 
 
 @pytest.mark.parametrize("tp_size", [4, 8])
-@pytest.mark.parametrize("failure", ["extra_dp", "missing_card", "mtp", "batch", "hidden", "indexshare"])
+@pytest.mark.parametrize("failure", ["extra_dp", "missing_card", "mtp", "batch"])
 def test_scaled_tp_rejects_asymmetric_or_unverified_combinations(runner, options, tp_size, failure):
     configure_tp(options, tp_size)
     if failure == "extra_dp":
@@ -1795,10 +1791,8 @@ def test_scaled_tp_rejects_asymmetric_or_unverified_combinations(runner, options
         options.decode_devices = ",".join(map(str, range(tp_size, 2 * tp_size - 1)))
     elif failure == "mtp":
         options.mtp_tokens = 3
-    elif failure == "batch":
-        options.max_num_seqs = 2
     else:
-        setattr(options, "hidden_state_prefetch" if failure == "hidden" else "indexshare_prefetch", True)
+        options.max_num_seqs = 2
     with pytest.raises(ValueError):
         runner.prepare(options)
     assert not options.output.exists()
@@ -1931,3 +1925,26 @@ def test_scaled_tp_cannot_hide_one_rank_failure_in_totals(runner, options, tmp_p
         path.write_text(json.dumps(audit))
     with pytest.raises(RuntimeError):
         runner.validate_audits(tmp_path, 1, topology=topology)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("hidden,indexshare", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("eager", [True, False])
+def test_tp_prefetch_prepare_preserves_exact_flags_and_installs_acceptance_observer(
+    runner, options, tp_size, hidden, indexshare, eager
+):
+    configure_tp(options, tp_size)
+    options.decode_eager, options.compilation_mode = eager, 0
+    options.hidden_state_prefetch, options.indexshare_prefetch = hidden, indexshare
+    options.prefetch_top_k = 256
+    options.prepare_only = True
+    run, config = runner.prepare(options)
+    assert config["prefetch_flags"] == {"hidden_state": hidden, "indexshare": indexshare, "prefetch_top_k": 256}
+    args = config["commands"]["decode"]
+    sparse = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
+    assert sparse["enable_prefetch_with_hidden_states"] is hidden
+    assert sparse["prefetch_indexshare_kv"] is indexshare
+    assert sparse["prefetch_top_k"] == 256
+    assert "install_prefetch_audit" in (run / "decode/bootstrap/sitecustomize.py").read_text()
+    assert "install_prefetch_audit" not in (run / "prefill/bootstrap/sitecustomize.py").read_text()
+    assert not (run / "prefill.pid").exists()

@@ -84,7 +84,7 @@ def _observe_native_replay(graph_cls, active_forward, forward_context):
     graph_cls.replay = replay
 
 
-def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=None):
+def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=None, prefetch_stats=None):
     """Observe actual completed forwards on every rank, without device readback."""
     original = cls.execute_model
     active_forward = ContextVar("kvio_benchmark_tp_forward", default=None)
@@ -93,6 +93,9 @@ def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=Non
 
     @wraps(original)
     def execute(self, scheduler_output, *args, **kwargs):
+        # Explicitly enabled functional acceptance only. Keep readbacks outside
+        # model execution/capture; the performance controller never enables it.
+        before = prefetch_stats(self) if prefetch_stats is not None else None
         events = []
         token = active_forward.set(events)
         try:
@@ -117,6 +120,9 @@ def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=Non
         }
         if graph_cls is not None:
             record["native_graph_replays"] = events
+        if prefetch_stats is not None:
+            record["prefetch_device_before"] = before
+            record["prefetch_device_after"] = prefetch_stats(self)
         with (destination / f"tp-forwards-dp{dp}-tp{tp}.jsonl").open("a") as stream:
             stream.write(json.dumps(record) + "\n")
         return result
@@ -124,10 +130,19 @@ def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=Non
     cls.execute_model = execute
 
 
-def install_tp_execution_audit(directory, *, native_replay=False):
+def install_tp_execution_audit(directory, *, native_replay=False, prefetch=False):
     destination = Path(directory)
 
     def observe(cls):
+        snapshots = None
+        if prefetch:
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+                get_sparse_kv_offload_manager,
+            )
+
+            def snapshots(runner):
+                return get_sparse_kv_offload_manager().kvio_backend.stats
+
         if native_replay:
             # Lazy worker-only imports; the CLI and CPU evidence validators do
             # not load torch/NPU or alter production model-runner source.
@@ -135,9 +150,15 @@ def install_tp_execution_audit(directory, *, native_replay=False):
 
             from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 
-            _observe_tp_forward(cls, destination, graph_cls=UpdatableGraph, forward_context=get_forward_context)
+            _observe_tp_forward(
+                cls,
+                destination,
+                graph_cls=UpdatableGraph,
+                forward_context=get_forward_context,
+                prefetch_stats=snapshots,
+            )
         else:
-            _observe_tp_forward(cls, destination)
+            _observe_tp_forward(cls, destination, prefetch_stats=snapshots)
 
     install_runner_observer(observe)
 

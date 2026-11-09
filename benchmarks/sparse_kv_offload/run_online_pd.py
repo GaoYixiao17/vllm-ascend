@@ -33,6 +33,7 @@ from online_pd_batch import (
 )
 from online_pd_cancel_probe import run_cancel_probe
 from online_pd_mtp import fetch_mtp_metrics, finish_mtp_acceptance, validate_mtp_acceptance
+from online_pd_prefetch import collect_prefetch_execution, snapshot_prefetch
 from online_pd_topology import (
     collect_tp_execution_evidence,
     collect_tp_native_replay_evidence,
@@ -539,10 +540,8 @@ def prepare(options):
         or len(decode_cards) != topology["tensor_parallel_size"]
         or options.mtp_tokens
         or getattr(options, "max_num_seqs", 1) != 1
-        or getattr(options, "hidden_state_prefetch", False)
-        or getattr(options, "indexshare_prefetch", False)
     ):
-        raise ValueError("TP acceptance requires exactly one TP group per role, MTP0, capacity 1 and no prefetch")
+        raise ValueError("TP acceptance requires exactly one TP group per role, MTP0 and capacity 1")
     ports = [
         getattr(options, name)
         for name in (
@@ -622,6 +621,9 @@ def prepare(options):
         },
         **plan_provenance(options),
     }
+    prefetch_requested = bool(
+        getattr(options, "hidden_state_prefetch", False) or getattr(options, "indexshare_prefetch", False)
+    )
     for role, cards in (("prefill", prefill_cards), ("decode", decode_cards)):
         boot = run / role / "bootstrap"
         boot.mkdir(parents=True)
@@ -642,12 +644,20 @@ def prepare(options):
                     "from online_pd_mtp import install_mtp_sampling_audit\n"
                     f"install_mtp_sampling_audit({str(run / role)!r})\n"
                 )
+        if (
+            role == "decode"
+            and topology["tensor_parallel_size"] > 1
+            and (getattr(options, "hidden_state_prefetch", False) or getattr(options, "indexshare_prefetch", False))
+        ):
+            with (boot / "sitecustomize.py").open("a") as stream:
+                stream.write("from online_pd_prefetch import install_prefetch_audit\ninstall_prefetch_audit()\n")
         if topology["tensor_parallel_size"] > 1:
             with (boot / "sitecustomize.py").open("a") as stream:
                 stream.write(
                     "from online_pd_topology import install_tp_execution_audit\n"
                     f"install_tp_execution_audit({str(run / role)!r}, "
-                    f"native_replay={role == 'decode' and not options.decode_eager!r})\n"
+                    f"native_replay={role == 'decode' and not options.decode_eager!r}, "
+                    f"prefetch={role == 'decode' and prefetch_requested!r})\n"
                 )
         args = server_arguments(options, role)
         config["commands"][role] = args
@@ -750,6 +760,8 @@ def install_online_audit(role, directory):
             )
             manager = getattr(self, "offload_manager", None)
             backend = getattr(manager, "kvio_backend", None)
+            if manager is not None and hasattr(manager, "_benchmark_prefetch_launches"):
+                audit["prefetch_audit"] = snapshot_prefetch(manager)
             if backend is not None:
                 audit["kvio_get_stats"] = backend.stats
                 store = getattr(backend, "shared_store", None)
@@ -1006,7 +1018,7 @@ def validate_native_replay(run, decode_eager):
     return True
 
 
-def validate_prefetch_evidence(options, audits):
+def validate_prefetch_evidence(options, audits, *, run=None, rounds=None):
     """Require actual device descriptor work from each selected prefetch.
 
     Counters are updated by Gather during eager execution and graph replay.
@@ -1031,9 +1043,15 @@ def validate_prefetch_evidence(options, audits):
             raise RuntimeError(f"Disabled {purpose} prefetch unexpectedly submitted descriptors")
     if any(enabled.values()) and counts["demand_get_descriptors"] <= 0:
         raise RuntimeError("Prefetch acceptance requires actual demand Gather/fallback descriptor evidence")
+    rank_evidence = None
+    if getattr(options, "tensor_parallel_size", 1) > 1 and any(enabled.values()):
+        if run is None or rounds is None:
+            raise RuntimeError("TP prefetch acceptance requires exact formal request and replay evidence")
+        rank_evidence = collect_prefetch_execution(options, audits, parallel_topology(options), run, rounds)
     return {
         "enabled": enabled,
         "prefetch_top_k": getattr(options, "prefetch_top_k", 2048),
+        "rank_evidence": rank_evidence,
         "device_counters": counts,
         "scope": "actual descriptor submissions; device tests and exact model tokens check prediction reuse/fallback",
     }
@@ -1155,7 +1173,7 @@ def main():
         cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
         wait_for_clean_audits(run, topology=config["parallel_topology"])
         audits = validate_audits(run, config["rounds"], topology=config["parallel_topology"])
-        prefetch = validate_prefetch_evidence(options, audits)
+        prefetch = validate_prefetch_evidence(options, audits, run=run, rounds=rounds)
         replay_observed = validate_native_replay(run, options.decode_eager)
         result = {
             "status": "passed",

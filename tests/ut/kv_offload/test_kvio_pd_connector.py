@@ -141,7 +141,7 @@ def test_kvio_allows_symmetric_tp_eager_without_prefetch_or_mtp(producer, tp):
 
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
 @pytest.mark.parametrize("tp", [2, 4, 8])
-@pytest.mark.parametrize("feature", ["tp16", "mtp", "indexshare", "hidden"])
+@pytest.mark.parametrize("feature", ["tp16", "mtp"])
 def test_kvio_tp_rejects_features_outside_the_supported_scope(feature, enforce_eager, tp):
     vc = config()
     vc.parallel_config.tensor_parallel_size = tp
@@ -149,16 +149,27 @@ def test_kvio_tp_rejects_features_outside_the_supported_scope(feature, enforce_e
     options = offload()
     if feature == "tp16":
         vc.parallel_config.tensor_parallel_size = 16
-    elif feature == "mtp":
-        vc.speculative_config = SimpleNamespace(num_speculative_tokens=3)
-    elif feature == "indexshare":
-        options.prefetch_indexshare_kv = True
     else:
-        options.enable_prefetch_with_hidden_states = True
+        vc.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = False, True, True
-    with pytest.raises(ValueError, match="symmetric TP1, TP2, TP4 or TP8|MTP|prefetch"):
+    with pytest.raises(ValueError, match="symmetric TP1, TP2, TP4 or TP8|MTP"):
         connector._validate_kvio_config(vc, options)
+
+
+@pytest.mark.parametrize("hidden,followers", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "full"])
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_kvio_consumer_accepts_independent_and_combined_tp_prefetch(hidden, followers, enforce_eager, tp):
+    vc = config()
+    vc.parallel_config.tensor_parallel_size = tp
+    vc.model_config.enforce_eager = enforce_eager
+    options = offload()
+    options.enable_prefetch_with_hidden_states = hidden
+    options.prefetch_indexshare_kv = followers
+    connector = object.__new__(connector_module.SfaRemoteD2HConnector)
+    connector.is_producer, connector.is_consumer, connector.use_layerwise = False, True, True
+    connector._validate_kvio_config(vc, options)
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])

@@ -190,6 +190,7 @@ class _PendingPrediction:
     plan: object
     capture_generation: object = None
     plan_ready: object = None
+    capture_streams: list | None = None
 
 
 class DsaHiddenStatePrefetch:
@@ -238,9 +239,11 @@ class DsaHiddenStatePrefetch:
         self.transfer_stream.synchronize()
         self.pending.clear()
 
-    def _join_pending(self):
-        torch_npu.npu.current_stream().wait_stream(self.stream)
-        torch_npu.npu.current_stream().wait_stream(self.transfer_stream)
+    def _join_pending(self, streams=None):
+        # A failed prediction can leave transfer_stream unforked. ACLGraph
+        # may only join streams that participated in this capture.
+        for stream in (self.stream, self.transfer_stream) if streams is None else streams:
+            torch_npu.npu.current_stream().wait_stream(stream)
         if self.pending:
             self.manager.plan_backend.npu_capture_needs_reset = True
         self.pending.clear()
@@ -304,15 +307,20 @@ class DsaHiddenStatePrefetch:
             and finalizers is not None
             and not getattr(context, "_dsa_hidden_prefetch_finalizer", False)
         ):
-            finalizers.callback(self._join_pending)
+            context._dsa_hidden_prefetch_streams = []
+            finalizers.callback(self._join_pending, context._dsa_hidden_prefetch_streams)
             context._dsa_hidden_prefetch_finalizer = True
         if name in pending:
             raise RuntimeError("hidden-state prediction reentered before its target consumed it")
         # Register before submitting work so an interrupted plan/Gather is
         # drained before these pool rows are reassigned.
         prediction = _PendingPrediction(None, None, self.manager.plan_backend._capture_generation())
+        if context.capturing and finalizers is not None:
+            prediction.capture_streams = context._dsa_hidden_prefetch_streams
         pending[name] = prediction
         self.stream.wait_event(torch_npu.npu.current_stream().record_event())
+        if prediction.capture_streams is not None and self.stream not in prediction.capture_streams:
+            prediction.capture_streams.append(self.stream)
         with torch_npu.npu.stream(self.stream):
             starts = torch.cat((torch.zeros_like(cumulative[:1]), cumulative[:-1]))
             history = indexer_metadata.actual_seq_lengths_key - (cumulative - starts)
@@ -377,6 +385,8 @@ class DsaHiddenStatePrefetch:
         target = self.targets[name]
         prediction_plan = prediction.plan
         self.transfer_stream.wait_event(prediction.plan_ready)
+        if prediction.capture_streams is not None and self.transfer_stream not in prediction.capture_streams:
+            prediction.capture_streams.append(self.transfer_stream)
         self.transfer_stream.wait_event(
             after_event if after_event is not None else torch_npu.npu.current_stream().record_event()
         )

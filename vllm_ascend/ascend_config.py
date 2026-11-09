@@ -1555,8 +1555,6 @@ class SparseKVOffloadConfig:
                     )
                 if vllm_config.speculative_config is not None:
                     raise ValueError("KVIO multi-rank TP currently requires MTP disabled")
-                if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
-                    raise ValueError("KVIO multi-rank TP currently requires both prefetch options disabled")
                 parallel = vllm_config.parallel_config
                 if any(
                     getattr(parallel, dimension, 1) != 1

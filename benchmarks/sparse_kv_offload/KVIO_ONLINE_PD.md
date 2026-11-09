@@ -220,9 +220,10 @@ cancelled payloads are never counted as completed transfers.
 `--tensor-parallel-size` is independent of the device lists. With
 `--prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2`, each
 role has TP2, DP1 and EP2. The device lists do not become two DP replicas.
-For TP2/TP4/TP8, each role requires exactly one complete TP group, eager or native FULL Decode,
-MTP0, capacity 1 and both KVIO prefetch flags disabled. Prefill remains eager. The existing TP1
-capacity-2/4, FULL and MTP paths keep their existing settings.
+For TP2/TP4/TP8, each role requires exactly one complete TP group, eager or
+native FULL Decode, MTP0 and capacity 1. Either prefetch option can be enabled
+independently or together; both default off. Prefill remains eager. The existing
+TP1 capacity-2/4, FULL and MTP paths keep their existing settings.
 
 The cold main KV segment is shared inside the D TP group. P rank 0 sends main
 KV to D rank 0; each P rank sends its local indexer and scales to the matching
@@ -298,7 +299,8 @@ for P4→D4, or TP8 with devices 0–7 and 8–15. Both roles remain DP1, with
 EP equal to TP. The same shared cold pool, per-rank indexer/scales and local
 hot cache, owner-only PUT and all-rank completion protocol apply. The indexer
 cache layout remains the model's existing layout; it is not manually divided
-by TP. PP/CP remain 1, MTP and prefetch remain disabled, and capacity stays 1.
+by TP. PP/CP remain 1, MTP remains disabled, and capacity stays 1. Select
+`--hidden-state-prefetch`, `--indexshare-prefetch` or both for prefetch validation.
 Asymmetric TP and multi-node sharing are outside this expansion.
 
 The acceptance environment's independent
@@ -894,3 +896,99 @@ These samples characterize this controlled client workload, not a general
 speedup guarantee. Snapshots cover selected source/vendor/binding hashes and
 weight identities, not every framework/CANN binary or environment variable.
 Native RDMA, full 78-layer performance and mode 3 compilation remain unmeasured.
+
+## Multi-TP prefetch implementation and acceptance
+
+The TP2/4/8 guards now admit hidden-state prediction and IndexShare follower
+prefetch independently or together. The cold-store layout, owner-only PUT,
+rank-local hot caches and all-rank completion protocol are unchanged. This
+stage retains symmetric TP, DP1, PP/CP1, BS1 and MTP0 with mock transport.
+
+Each worker predicts and reconciles its own TopK routes. Existing GLM prediction
+coefficients are indexed by TP rank; they were not recalibrated for these TP
+sizes. Their prediction quality affects extra GET work. Formal Reconcile and
+the remaining demand Gather determine correctness when predictions miss.
+IndexShare followers use separate consumer plans and exact historical TopK.
+Every Gather purpose shares the worker's serialized KVIO descriptor stream.
+
+Hidden-state capture cleanup now joins only the prediction/transfer streams
+actually forked in that capture. An interrupted projection or prediction plan
+must not join an unforked transfer stream. Successful capture still joins both;
+incomplete predictions retain the existing reset/drain behavior before pool
+reuse. MemFabric dispatch uses the same prefetch lifecycle.
+
+The generated multi-TP prefetch benchmark bootstrap enables extra functional
+observation. Each Decode rank reports actual configuration, initialized
+pipelines, completed prediction/transfer/consume/reconcile launches and zero
+pending work. Per-formal-forward device-counter snapshots prove actual GET
+calls/descriptors for each enabled purpose and zero work for disabled purposes.
+Every formal request on every rank must contribute demand/fallback and enabled
+prefetch work. FULL contributions additionally require an actual native replay
+in the same completed forward. Capture-only or warmup-only evidence cannot
+qualify; BS1 observations containing multiple request IDs are rejected.
+
+These boundary readbacks are acceptance instrumentation and are not used by
+the separate performance controller. They do not establish kernel-level overlap
+or graph performance. Use fresh same-TP/mode/history resident references and
+fresh KVIO services for hidden-only, IndexShare-only and dual comparisons.
+Device integration tests use explicit prediction IDs; real model comparisons
+are required to cover prediction arithmetic and TP model execution.
+
+### TP2 prefetch acceptance (2026-11-09)
+
+The real eight-main-layer GLM W4A8C8 model passed all six TP2 combinations:
+hidden-only, IndexShare-only and dual, each in eager and native FULL mode 0,
+using a 256-candidate prediction budget. A separate dual FULL run passed the
+default 2048-candidate budget. Each fresh engine received the same four ordered
+prompts (2177/4095/4096/4225 tokens), with 128 outputs each and no extra
+performance warmup. All 28 requests and 3584 output tokens exactly matched
+fresh same-TP/mode/history MemFabric Gather/resident references.
+
+Independent review re-read raw rounds, per-rank forward/replay JSONL and worker
+audits. Each FULL variant recorded 512 successful formal native replays per D
+rank, 128 per request. Every selected prefetch purpose had positive formal
+request/rank device-counter deltas; disabled purposes had zero calls and
+descriptors. All 72 component hash pairs per variant matched; only owner TP0
+submitted 32 PUT descriptors and 2686976 bytes. Peer PUT was zero, the cold
+inode was shared, and requests were released without failures or MemFabric
+imports on KVIO workers.
+
+The TP2 device matrix passed all twelve BF16/C8 single/dual-prefetch eager/FULL
+cases; TP1's ten existing prefetch cases also passed. The integrated CPU
+regression passed 1593 tests. The twelve code/test files passed scoped CI;
+full-repository CI retains the seven preexisting C++ codespell findings.
+These are functional results; extra acceptance instrumentation is enabled.
+TP4/TP8 scale results are recorded separately after their independent gates.
+
+### TP4/TP8 prefetch scale acceptance (2026-11-09)
+
+Both topologies passed hidden-only, IndexShare-only and dual in eager and
+native FULL mode 0 at the default 2048-candidate budget. Each fresh variant
+used four ordered requests and a fresh same-TP/mode/history resident reference.
+
+| Topology | Prediction budget | Variants | Exact output tokens | Formal native replays per D rank per FULL variant |
+| --- | --- | --- | --- | --- |
+| TP2 | 256 | 6 | 3072 / 3072 | 512 |
+| TP2 dual FULL supplement | 2048 | 1 | 512 / 512 | 512 |
+| TP4 | 2048 | 6 | 3072 / 3072 | 512 |
+| TP8 | 2048 | 6 | 3072 / 3072 | 512 |
+
+All 76 requests and 9728 output tokens passed exact comparison. Independent
+review reconstructed raw requests, reference tokens, every formal rank/forward
+and purpose-counter delta, native replay, component hashes and worker cleanup.
+Each FULL request had 128 actual native replays on every D rank; capture and
+warmup did not qualify. Every selected purpose had formal request/rank device
+work; disabled purposes stayed at zero. Only owner TP0 submitted PUTs.
+
+The remaining 24 TP4/TP8 device cases passed with zero skips or failures,
+bringing this stage to 36 new multicard cases plus 10 existing TP1 cases.
+After the final model pair exited, all eight dual-chip boards, sixteen compute
+devices, had no running processes. Evidence, source snapshots, helpers and
+review reports are retained locally under
+`benchmarks/sparse_kv_offload/results/kvio_tp_prefetch_20261109`, excluded from
+the commit. The initial binding-loader smoke failure is retained as a diagnostic;
+matching bindings were loaded before all formal device acceptance runs.
+
+This closes multi-TP prefetch functionality for the eight-layer W4A8C8,
+BS1/MTP0, symmetric DP1/EP=TP mock configuration. It does not measure prefetch
+speedup or validate native RDMA, compiled mode 3, MTP/batching or all 78 layers.

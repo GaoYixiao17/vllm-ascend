@@ -857,3 +857,79 @@ Python 观察开销。计时控制器通过 87 项 CPU 测试，独立复核器�
 这是同一 KVIO 配置的受控客户端测量，不构成普遍性能保证或 MemFabric 对比。
 快照只覆盖选定源码/vendor/binding hash 和权重文件身份，未穷尽框架/CANN 二进制及
 环境变量。完整 78 层、原生 RDMA 性能及 mode 3 编译仍需单独验收。
+
+## 18. 多 TP 预取接入与验收边界
+
+TP2/4/8 分别支持 hidden states 预取、IndexShare 跨层预取和双预取，默认均关闭。
+继续使用对称 TP、DP1、PP/CP1、BS1、MTP0 与 mock 数据面，保留 MemFabric 分支。
+不改变共享冷池、逐 rank 热缓存、owner-only PUT 和整组完成协议。
+
+模块依赖沿用前文：source hidden → 预测 Q/只读 Indexer → prediction Lookup →
+预测 Gather；source Attention → follower 精确 Gather；target Indexer 与预测
+payload 在 formal Reconcile 汇合，剩余 miss 经 demand Gather 完成后进入 resident
+Attention。预测计算可以与主模型计算并行；所有目的的 Plan/GET/Wait 在同一个
+worker KVIO stream 上串行，并向各调用流返回完成事件。leader miss 补读仍在
+Attention 的依赖链上。每个 rank 使用自己的预测、Lookup 状态和私有 consumer plan。
+
+hidden-state 预测继续按 TP rank 读取既有 GLM 系数，未针对 TP2/4/8 重新拟合。
+预测质量影响额外搬运，正确性由正式 Reconcile 和 miss 补读保证。IndexShare 使用
+精确 TopK，follower ready plan 与共享 membership 保持独立。
+
+本次修复 capture 异常清理：只汇合本次已实际 fork 的 prediction/transfer stream。
+如果 Q 投影或 prediction plan 提前失败，transfer stream 尚未参与 capture，就不应
+等待该流；正常路径仍汇合两条流，未完成预测继续触发 reset/drain 后才复用 pool。
+不增加生产热路径设备读回、collective 或算子接口。
+
+整网功能审计逐 rank 记录真实开关、实例、成功 start/transfer/consume/reconcile 和
+pending 清零；逐正式 forward 读取 purpose 设备计数前后差值。每条正式请求、每个
+rank 均要求 demand 与已开启预取有真实调用/描述符增量，关闭项始终为零。FULL
+还要求同一成功 forward 内真实 native replay 返回，warmup/capture-only 不计入。
+当前 BS1 拒绝一条 forward 包含多个 request ID，避免重复归属同一份设备工作量。
+
+这些额外同步仅由功能验收 bootstrap 开启，不进入独立性能计时控制器；不能据此证明
+逐算子 overlap 或性能收益。设备集成用例提供显式预测 ID，真实模型对照负责预测
+计算与 TP 模型执行；每种 TP/模式采集新 resident 参考，各变体使用相同四请求历史。
+
+### 18.1 TP2 真实模型验收
+
+八主层 GLM W4A8C8 模型已通过 hidden-only、IndexShare-only、dual 的 eager 与
+native FULL mode 0 六配置，预测预算 256；另补默认预算 2048 的 dual FULL。
+每个 fresh engine 按相同四请求历史处理 2177/4095/4096/4225 输入，各输出 128 token，
+无额外性能 warmup。共 28 请求、3584 token 与新采集的同 TP/模式/history
+MemFabric Gather/resident 参考精确一致。
+
+独立复核重新读取 raw round、逐 rank forward/replay JSONL 和 worker audit。
+每个 FULL 变体的每 D rank 均有 512 次正式 native replay，每请求 128 次；
+每请求/每 rank 的已开启 purpose 均有实际设备计数增量，关闭项为零。每组 72 对
+组件 hash 全匹配，仅 owner PUT 32 描述符/2686976 字节，peer PUT 为零；
+冷池 inode 一致、请求释放、失败为零，KVIO worker 未加载 MemFabric。
+
+12 项 TP2 BF16/C8 eager/FULL 设备矩阵及原有 10 项 TP1 预取回归全部通过，
+集成 CPU 回归 1593 项通过；12 个代码/测试文件范围 CI 通过，全仓保留原有
+7 处 C++ codespell 问题。本结果仅证明功能，TP4/TP8 扩展须通过各自独立门槛。
+
+### 18.2 TP4/TP8 扩展与本批闭环
+
+TP4、TP8 均以默认预测预算 2048，通过 hidden-only、IndexShare-only、dual 的
+eager/native FULL mode 0 六配置，各使用新采集的同 TP/模式/四请求历史参考。
+
+| 拓扑 | 预测预算 | 变体数 | 精确输出 token | 每 FULL 变体每 D rank 正式 replay |
+| --- | --- | --- | --- | --- |
+| TP2 | 256 | 6 | 3072/3072 | 512 |
+| TP2 dual FULL 补充 | 2048 | 1 | 512/512 | 512 |
+| TP4 | 2048 | 6 | 3072/3072 | 512 |
+| TP8 | 2048 | 6 | 3072/3072 | 512 |
+
+共 76 请求、9728 token 精确匹配。独立复核重新读取原始请求/参考 token、逐 rank
+正式 forward 和 purpose 计数增量、native replay、组件 hash 与资源释放。
+每条 FULL 请求在每 D rank 均有 128 次真实 replay；capture/warmup 不计入，
+已开启 purpose 每请求/每 rank 有实际设备工作量，关闭项为零，仅 TP0 提交 PUT。
+
+TP4/TP8 另 24 项 BF16/C8 eager/native Graph 设备用例全部通过且零跳过；
+本批共 36 项新增多卡与 10 项原有 TP1 设备测试通过。最终八块双芯片设备、
+16 个计算设备均无运行进程。代码快照、原始结果和独立复核本地保留在
+`benchmarks/sparse_kv_offload/results/kvio_tp_prefetch_20261109`，不随提交上传。
+
+范围仍为八主层 W4A8C8、BS1/MTP0、对称 TP、DP1/EP=TP 和 mock 传输。
+本批完成预取功能闭环，未形成预取性能收益、原生 RDMA、mode 3、MTP/批处理
+或完整 78 层的验收结论。后续各阶段重新冻结源码、采集对应参考并单独验收。
