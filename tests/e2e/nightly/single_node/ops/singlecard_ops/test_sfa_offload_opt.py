@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """A3 SfaOffloadOpt consumes actual fused Lookup plans, including dynamic pools."""
 
+import socket
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -24,6 +26,9 @@ def mapped_host_pool():
     config = offload.OffloadConfig()
     config.device_id, config.rank_id, config.world_size = 0, 0, 1
     config.scene = offload.Scene.SHARED
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        config.store_url = f"tcp://127.0.0.1:{listener.getsockname()[1]}"
     config.reserve_size = config.alloc_size = 128 * 1024 * 1024
     assert offload.initialize(config) == 0
     yield offload
@@ -31,11 +36,14 @@ def mapped_host_pool():
     offload.uninitialize()
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("touch_host_boundary", [False, True])
 @pytest.mark.parametrize("query_counts", [(1,), (4,), (1, 4), (4, 4, 4, 4)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("graph_mode", [False, True])
-def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, dtype, graph_mode, touch_host_boundary):
+def test_fused_lookup_attention_and_host_commit(
+    mapped_host_pool, query_counts, dtype, graph_mode, touch_host_boundary, compact
+):
     torch.manual_seed(8192)
     batch, rows = len(query_counts), sum(query_counts)
     options = {"dtype": torch.int32, "device": "npu"}
@@ -67,7 +75,8 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
     host[:, :, 512:640].copy_((torch.randn(batch * pages, PAGE, 64).to(dtype) * 0.1).view(torch.int8))
     host[:, :, 640:].copy_(torch.full((batch * pages, PAGE, 4), 0.01).view(torch.int8))
     saved_host = host.clone()
-    hot = host[0, 0].npu().repeat(batch * STRIDE, 1).view(-1, PAGE, RECORD)
+    cache_stride = 16768 if compact else STRIDE
+    hot = host[0, 0].npu().repeat(batch * cache_stride, 1).view(-1, PAGE, RECORD)
     graph = None
     try:
         # Second transaction sees hits populated by the first one. The negative
@@ -82,6 +91,20 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
             )
             mapped, _, membership, attention_topk, query_table, info, host_table, _ = outputs
             torch.npu.synchronize()
+            if compact:
+                membership = membership.reshape(rows, -1)
+                membership = torch.cat((membership[:, :32], membership[:, 14336:]), dim=-1).contiguous()
+                # Exercise turbo's larger pool with high miss/hit slots; Lookup
+                # state stays unchanged and the consumer maps all slots equally.
+                routes = membership[:, 32:2080]
+                routes.copy_(torch.where(routes > 0, routes + 4096, torch.where(routes < 0, routes - 4096, routes)))
+                membership[:, 2083] = 32
+                membership[:, 2086] = cache_stride
+                membership[:, 2094] += 4096
+                query_table = (
+                    membership[:, 2084].int().view(rows, 1) * (cache_stride // PAGE)
+                    + torch.arange(cache_stride // PAGE, **options).view(1, -1)
+                ).contiguous()
             initial_hot = hot.clone()
             args = dict(
                 query=query,
@@ -97,8 +120,8 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
                 stable_prefix_lens=info[3],
                 scale_value=576**-0.5,
                 resident_indices=mapped.unsqueeze(1),
-                resident_seq_lengths=torch.full((rows,), STRIDE, **options),
-                membership_control_offset=16384,
+                resident_seq_lengths=torch.full((rows,), cache_stride, **options),
+                membership_control_offset=2080 if compact else 16384,
                 output_tokens=rows + 2,
             )
             host.copy_(saved_host)
@@ -131,7 +154,8 @@ def test_fused_lookup_attention_and_host_commit(mapped_host_pool, query_counts, 
             graph.reset()
 
 
-def test_opt_meta_shape_and_layout_rejection():
+@pytest.mark.parametrize("control", [2080, 16384])
+def test_opt_meta_shape_and_layout_rejection(control):
     if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "sfa_offload_opt"):
         pytest.skip("Build the SfaOffloadOpt binding first")
     args = dict(
@@ -139,7 +163,7 @@ def test_opt_meta_shape_and_layout_rejection():
         kv_cache=torch.empty((STRIDE // PAGE, PAGE, RECORD), dtype=torch.int8, device="meta"),
         host_kv_cache=torch.empty((33, PAGE, RECORD), dtype=torch.int8, device="meta"),
         topk_indices=torch.empty((4, TOPK), dtype=torch.int32, device="meta"),
-        membership=torch.empty((4, 1, 16400), dtype=torch.int16, device="meta"),
+        membership=torch.empty((4, 1, control + 16), dtype=torch.int16, device="meta"),
         block_table=torch.empty((4, STRIDE // PAGE), dtype=torch.int32, device="meta"),
         block_status=torch.empty((4, 1, TOPK + 16), dtype=torch.int32, device="meta"),
         host_block_table=torch.empty((4, 33), dtype=torch.int32, device="meta"),
@@ -148,6 +172,7 @@ def test_opt_meta_shape_and_layout_rejection():
         stable_prefix_lens=torch.empty(4, dtype=torch.int32, device="meta"),
         scale_value=576**-0.5,
         output_tokens=16,
+        membership_control_offset=control,
     )
     output = torch.ops._C_ascend.sfa_offload_opt(**args)
     assert output.shape == (16, 16, 512)

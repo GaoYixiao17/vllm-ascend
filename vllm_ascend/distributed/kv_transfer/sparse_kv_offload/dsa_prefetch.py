@@ -32,7 +32,13 @@ class DsaIndexSharePrefetch:
         self.manager = manager
         self.stream = torch_npu.npu.Stream()
         self.pending = {}
-        followers = max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+        config = getattr(manager, "sparse_kv_offload_config", None)
+        self.prefetch_enabled = config is None or getattr(config, "prefetch_indexshare_kv", True)
+        followers = (
+            max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+            if self.prefetch_enabled
+            else 0
+        )
         self.consumer_plans = torch.empty(
             (followers, manager.max_num_topk_rows, 1, indexshare_plan_width(manager.lookup_backend)),
             dtype=torch.int16,
@@ -59,8 +65,12 @@ class DsaIndexSharePrefetch:
         """
         if layer_name != plan.group[0]:
             raise ValueError("Leader Gather requires an IndexShare group leader")
+        return self.gather_layer(layer_name, plan, membership)
+
+    def gather_layer(self, layer_name, plan, membership):
+        """Complete this layer's misses synchronously into a private plan."""
         if self.leader_consumer_plan is None:
-            raise RuntimeError("Leader Gather requires both prefetches")
+            raise RuntimeError("Independent Gather requires attention_backend='gather_sfa'")
         layer = self.manager._get_offload_layer_id(layer_name)
         host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(layer_name)
         return torch.ops._C_ascend.dsa_kv_gather(
@@ -89,7 +99,7 @@ class DsaIndexSharePrefetch:
 
     def submit_group(self, layer_name, plan):
         """Queue separate follower copies after the leader SFA; return the last event."""
-        if layer_name != plan.group[0] or len(plan.group) == 1:
+        if not self.prefetch_enabled or layer_name != plan.group[0] or len(plan.group) == 1:
             return None
         context = get_forward_context()
         finalizers = getattr(context, "_graph_capture_finalizers", None)

@@ -45,7 +45,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
     get_sparse_kv_offload_manager,
 )
-from vllm_ascend.ops.triton.sparse_offload_plan import resident_plan_inputs
+from vllm_ascend.ops.triton.sparse_offload_plan import legacy_overlap_membership, resident_plan_inputs
 from vllm_ascend.utils import enable_dsa_cp
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -235,6 +235,12 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             and not self.enable_sparse_sfa_c8
         ):
             raise NotImplementedError("sfa_offload_opt requires packed sparse C8 attention")
+        if (
+            self.offload_attention_backend == "npu_fused_sparse_attention_overlap"
+            and not self.use_gather_sfa
+            and self.enable_sparse_sfa_c8
+        ):
+            raise NotImplementedError("Legacy overlap requires FP16/BF16 KV")
         self.supports_returned_output = (
             self.lookup_backend in ("turbo_lookup", "fused_lookup_update") and self.qk_rope_head_dim > 0
         )
@@ -1064,8 +1070,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             membership = prediction.consume(layer_name, plan)
         if getattr(self, "use_gather_sfa", False):
             if prefetch is None:
-                raise RuntimeError("Dual prefetch requires IndexShare Gather state")
-            if layer_name == plan.group[0]:
+                raise RuntimeError("gather_sfa requires Gather state")
+            if not prefetch.prefetch_enabled:
+                membership = prefetch.gather_layer(layer_name, plan, membership)
+            elif layer_name == plan.group[0]:
                 membership = prefetch.gather_leader(layer_name, plan, membership)
             elif membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
@@ -1120,37 +1128,65 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 attn_output = attn_output[0]
             manager.finish_npu_fused_layer(layer_name, plan)
             return self._pad_to_input_tokens(attn_output, output_tokens)
-        offload_inputs = {}
-        if self.enable_sparse_sfa_c8:
-            assert plan.resident_layout is not None
-            indices, block_table, lengths = plan.resident_layout
-            query = torch.cat((ql_nope_decode, q_pe_decode), dim=-1)
-            offload_inputs.update(resident_indices=indices, resident_seq_lengths=lengths)
-        else:
-            query = ql_nope_decode
-            block_table = plan.block_table
-            offload_inputs.update(
-                query_rope=q_pe_decode,
-                kv_cache_rope=selection_v.view(-1, self.block_size, selection_v.shape[-1]),
-                host_kv_cache_rope=self._flatten_pa_cache(host_v),
+        if getattr(self, "offload_attention_backend", "sfa_offload") == "npu_fused_sparse_attention_overlap":
+            private_plan = legacy_overlap_membership(
+                membership,
+                plan.topk.shape[1],
+                plan.control_offset,
+                out=manager.legacy_overlap_plan[:num_tokens],
             )
-        attn_output = self._require_custom_op(getattr(self, "offload_attention_backend", "sfa_offload"))(
-            query=query,
-            kv_cache=selection_k,
-            host_kv_cache=self._flatten_pa_cache(host_k),
-            topk_indices=plan.topk,
-            membership=membership,
-            block_table=block_table,
-            block_status=plan.block_status,
-            host_block_table=common.full_kv_block_table,
-            actual_seq_lengths_query=common.full_q_actual_seq,
-            actual_seq_lengths_kv=common.full_kv_actual_seq,
-            stable_prefix_lens=common.stable_prefix_lens,
-            scale_value=self.scale,
-            membership_control_offset=plan.control_offset,
-            output_tokens=output_tokens,
-            **offload_inputs,
-        )
+            attn_output = self._require_custom_op("npu_fused_sparse_attention_overlap")(
+                query=torch.cat((ql_nope_decode, q_pe_decode), dim=-1).contiguous(),
+                selection_k_rope=selection_v.view(-1, self.block_size, selection_v.shape[-1]),
+                selection_kv_cache=selection_k,
+                selection_kv_block_table=plan.block_table[:num_tokens],
+                selection_kv_block_status=plan.block_status,
+                selection_membership_map=private_plan,
+                selection_topk_indices=plan.topk.unsqueeze(1),
+                full_k_rope=self._flatten_pa_cache(host_v),
+                full_kv_cache=self._flatten_pa_cache(host_k),
+                full_kv_block_table=common.full_kv_block_table,
+                full_kv_actual_seq=common.full_kv_actual_seq,
+                full_q_actual_seq=common.full_q_actual_seq,
+                scale_value=self.scale,
+                sparse_block_size=1,
+                selection_topk_block_size=1,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                sparse_mode=3,
+            )
+        else:
+            offload_inputs = {}
+            if self.enable_sparse_sfa_c8:
+                assert plan.resident_layout is not None
+                indices, block_table, lengths = plan.resident_layout
+                query = torch.cat((ql_nope_decode, q_pe_decode), dim=-1)
+                offload_inputs.update(resident_indices=indices, resident_seq_lengths=lengths)
+            else:
+                query = ql_nope_decode
+                block_table = plan.block_table
+                offload_inputs.update(
+                    query_rope=q_pe_decode,
+                    kv_cache_rope=selection_v.view(-1, self.block_size, selection_v.shape[-1]),
+                    host_kv_cache_rope=self._flatten_pa_cache(host_v),
+                )
+            attn_output = self._require_custom_op(getattr(self, "offload_attention_backend", "sfa_offload"))(
+                query=query,
+                kv_cache=selection_k,
+                host_kv_cache=self._flatten_pa_cache(host_k),
+                topk_indices=plan.topk,
+                membership=membership,
+                block_table=block_table,
+                block_status=plan.block_status,
+                host_block_table=common.full_kv_block_table,
+                actual_seq_lengths_query=common.full_q_actual_seq,
+                actual_seq_lengths_kv=common.full_kv_actual_seq,
+                stable_prefix_lens=common.stable_prefix_lens,
+                scale_value=self.scale,
+                membership_control_offset=plan.control_offset,
+                output_tokens=output_tokens,
+                **offload_inputs,
+            )
         followers_ready = None if prefetch is None else prefetch.submit_group(layer_name, plan)
         if prediction is not None:
             prediction.submit_transfer(layer_name, followers_ready)

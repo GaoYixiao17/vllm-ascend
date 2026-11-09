@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Independent Gather and ordinary SFA with their own mapped Host pool."""
+"""Gather and legacy fused SFA consumers with their own mapped Host pool."""
 
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.sfa_kv_offload import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
-from vllm_ascend.ops.triton.sparse_offload_plan import resident_plan_inputs
+from vllm_ascend.ops.triton.sparse_offload_plan import legacy_overlap_membership, resident_plan_inputs
 from vllm_ascend.utils import enable_custom_op
 
 
@@ -23,6 +24,9 @@ def indexshare_host_pool():
     config = offload.OffloadConfig()
     config.device_id, config.rank_id, config.world_size = 0, 0, 1
     config.scene = offload.Scene.SHARED
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        config.store_url = f"tcp://127.0.0.1:{listener.getsockname()[1]}"
     config.reserve_size = config.alloc_size = 128 * 1024 * 1024
     assert offload.initialize(config) == 0
     yield offload
@@ -30,9 +34,18 @@ def indexshare_host_pool():
     offload.uninitialize()
 
 
-@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "consumer,dtype",
+    [
+        ("independent", torch.int8),
+        ("independent", torch.bfloat16),
+        ("independent", torch.float16),
+        ("legacy", torch.bfloat16),
+        ("legacy", torch.float16),
+    ],
+)
 @pytest.mark.parametrize("graph_mode", [False, True])
-def test_independent_gather_resident_sfa(dtype, graph_mode, indexshare_host_pool):
+def test_gather_sfa_consumers(consumer, dtype, graph_mode, indexshare_host_pool):
     """Real Host misses, private ready plans, pool permutation and graph replay."""
     torch.manual_seed(20261106)
     rows, page, control, heads = 4, 128, 2080, 16
@@ -54,10 +67,16 @@ def test_independent_gather_resident_sfa(dtype, graph_mode, indexshare_host_pool
     member = torch.zeros((rows, 1, control + 16), dtype=torch.int16, device="npu")
     member[:, 0, control - 2048 : control - 2048 + 3] = torch.tensor([-1, -3, 5], device="npu")
     pools = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device="npu")
+    member[:, 0, control] = 0x5A4D
+    member[:, 0, control + 1] = 0x5A45
+    member[:, 0, control + 2] = 2048
+    member[:, 0, control + 3] = 32
     member[:, 0, control + 4] = pools.to(torch.int16)
+    member[:, 0, control + 5] = 0x5A44
     member[:, 0, control + 6] = stride
     leader_membership = member.clone()
-    pool_table = torch.arange(2 * stride // page, dtype=torch.int32, device="npu").view(2, -1)
+    pool_table = torch.zeros((rows, stride // page), dtype=torch.int32, device="npu")
+    pool_table[:2] = torch.arange(2 * stride // page, dtype=torch.int32, device="npu").view(2, -1)
     host_table = pools.view(rows, 1)
     prefix = torch.full((rows,), 100, dtype=torch.int32, device="npu")
     lengths = torch.full((rows,), stride, dtype=torch.int32, device="npu")
@@ -109,7 +128,37 @@ def test_independent_gather_resident_sfa(dtype, graph_mode, indexshare_host_pool
             if rope_width:
                 hot_v[:, 0].copy_(host_v[:, 7].npu())
 
+    status = torch.zeros((rows, 1, 2064), dtype=torch.int32, device="npu")
+    visible = prefix + 1
+    legacy_workspace = torch.empty((rows, 1, 16400), dtype=torch.int16, device="npu")
+
     def run():
+        if consumer == "legacy":
+            private = legacy_overlap_membership(leader_membership, 2048, control, out=legacy_workspace)
+            return (
+                torch.ops._C_ascend.npu_fused_sparse_attention_overlap(
+                    query=torch.cat((query, query_rope), dim=-1),
+                    selection_k_rope=hot_v.view(-1, page, rope_width),
+                    selection_kv_cache=hot_k.view(-1, page, width),
+                    selection_kv_block_table=pool_table,
+                    selection_kv_block_status=status,
+                    selection_membership_map=private,
+                    selection_topk_indices=topk.unsqueeze(1),
+                    full_k_rope=host_v,
+                    full_kv_cache=host_k,
+                    full_kv_block_table=host_table,
+                    full_kv_actual_seq=visible,
+                    full_q_actual_seq=cumulative,
+                    scale_value=impl.scale,
+                    sparse_block_size=1,
+                    selection_topk_block_size=1,
+                    layout_query="TND",
+                    layout_kv="PA_BSND",
+                    sparse_mode=3,
+                ),
+                None,
+                None,
+            )
         ready = prefetch.gather_leader("leader", plan, leader_membership)
         indices, table = resident_plan_inputs(topk, ready, pool_table, control)
         output = DeviceOperator.execute_sparse_flash_attention_process(
@@ -127,9 +176,15 @@ def test_independent_gather_resident_sfa(dtype, graph_mode, indexshare_host_pool
 
     def check(result):
         output, indices, table = result
-        assert indices.cpu()[:, 0, :3].tolist() == [[0, 2, 4]] * rows
-        assert (indices.cpu()[:, 0, 3:] == -1).all()
-        torch.testing.assert_close(table.cpu(), pool_table.cpu().index_select(0, pools.cpu().long()), rtol=0, atol=0)
+        if consumer == "independent":
+            assert indices.cpu()[:, 0, :3].tolist() == [[0, 2, 4]] * rows
+            assert (indices.cpu()[:, 0, 3:] == -1).all()
+            torch.testing.assert_close(
+                table.cpu(), pool_table.cpu().index_select(0, pools.cpu().long()), rtol=0, atol=0
+            )
+        torch.testing.assert_close(hot_k.cpu()[:, [0, 2, 4]], host_k[:, [7, 9, 100]], rtol=0, atol=0)
+        if rope_width:
+            torch.testing.assert_close(hot_v.cpu()[:, [0, 2, 4]], host_v[:, [7, 9, 100]], rtol=0, atol=0)
         selected_k = host_k[:, [7, 9, 100]].contiguous()
         if packed:
             scale = selected_k[..., 640:].contiguous().view(torch.float32)

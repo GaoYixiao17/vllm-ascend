@@ -216,11 +216,18 @@ def allocate_kv_offload_topk_profile_buffers(
                 torch.empty(workspace_bytes, dtype=torch.int8, device="npu"),
             )
         )
-        if sparse_kv_offload_config.prefetch_indexshare_kv:
+        if getattr(
+            sparse_kv_offload_config, "attention_backend", "sfa_offload"
+        ) == "npu_fused_sparse_attention_overlap" and not getattr(sparse_kv_offload_config, "use_gather_sfa", False):
+            legacy_bytes = rows * FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT * torch.int16.itemsize
+            buffers.append((torch.empty(legacy_bytes, dtype=torch.int8, device="npu"), torch.empty(0, device="npu")))
+        if sparse_kv_offload_config.prefetch_indexshare_kv or sparse_kv_offload_config.use_gather_sfa:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import indexshare_plan_width
 
-            followers = max(len(group) - 1 for group in groups)
-            ready_plans = followers + int(sparse_kv_offload_config.enable_prefetch_with_hidden_states)
+            followers = (
+                max(len(group) - 1 for group in groups) if sparse_kv_offload_config.prefetch_indexshare_kv else 0
+            )
+            ready_plans = followers + int(sparse_kv_offload_config.use_gather_sfa)
             workspace = (
                 ready_plans
                 * rows
@@ -644,8 +651,7 @@ class SparseKVOffloadManager:
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
             if sparse_kv_offload_config.use_gather_sfa:
                 logger.info_once(
-                    "Both sparse KV prefetches are enabled: using independent Gather and resident SFA; "
-                    "attention_backend=%s is ignored.",
+                    "Using independent Gather and resident SFA: attention_backend=%s.",
                     sparse_kv_offload_config.attention_backend,
                 )
                 DsaPlanBackend.validate_operators(
@@ -1002,7 +1008,17 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
-            if self.sparse_kv_offload_config.prefetch_indexshare_kv:
+            self.legacy_overlap_plan = (
+                torch.empty(
+                    (self.max_num_topk_rows, 1, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT),
+                    dtype=torch.int16,
+                    device=device,
+                )
+                if self.sparse_kv_offload_config.attention_backend == "npu_fused_sparse_attention_overlap"
+                and not self.sparse_kv_offload_config.use_gather_sfa
+                else None
+            )
+            if self.sparse_kv_offload_config.prefetch_indexshare_kv or self.sparse_kv_offload_config.use_gather_sfa:
                 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
 
                 self.indexshare_prefetch = DsaIndexSharePrefetch(self)

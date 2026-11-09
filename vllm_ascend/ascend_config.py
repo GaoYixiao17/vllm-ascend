@@ -1479,8 +1479,10 @@ class SparseKVOffloadConfig:
     enabled: bool = False
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
-    # Select the attention consumer; ignored when both prefetches force Gather + SFA.
-    attention_backend: Literal["sfa_offload", "sfa_offload_opt"] = "sfa_offload"
+    # Select the attention consumer independently of KV prefetch settings.
+    attention_backend: Literal["sfa_offload", "sfa_offload_opt", "npu_fused_sparse_attention_overlap", "gather_sfa"] = (
+        "sfa_offload"
+    )
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
@@ -1495,8 +1497,8 @@ class SparseKVOffloadConfig:
 
     @property
     def use_gather_sfa(self) -> bool:
-        """Both prefetches force independent Gather and resident-only SFA."""
-        return self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states
+        """Select independent Gather and resident-only SFA explicitly."""
+        return self.attention_backend == "gather_sfa"
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1510,6 +1512,8 @@ class SparseKVOffloadConfig:
             raise ValueError("hidden-state prefetch requires lookup_backend='turbo_lookup'")
         if self.prefetch_indexshare_kv and self.lookup_backend == "cpu":
             raise ValueError("IndexShare prefetch requires an NPU Lookup backend")
+        if self.use_gather_sfa and self.lookup_backend == "cpu":
+            raise ValueError("gather_sfa requires an NPU Lookup backend")
         if self.async_maintain and self.lookup_backend != "turbo_lookup":
             raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='turbo_lookup'")
         return self
@@ -1531,8 +1535,17 @@ class SparseKVOffloadConfig:
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:
                 raise ValueError("sfa_offload_opt currently supports A3 only; A5 integration is pending")
-            if self.lookup_backend != "fused_lookup_update" or vllm_config.cache_config.cache_dtype != "int8":
-                raise ValueError("sfa_offload_opt requires fused_lookup_update and cache_dtype='int8'")
+            if self.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or (
+                vllm_config.cache_config.cache_dtype != "int8"
+            ):
+                raise ValueError("sfa_offload_opt requires NPU Lookup and cache_dtype='int8'")
+
+        if (
+            self.attention_backend == "npu_fused_sparse_attention_overlap"
+            and not self.use_gather_sfa
+            and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
+        ):
+            raise ValueError("npu_fused_sparse_attention_overlap requires FP16/BF16 KV (cache_dtype='auto')")
 
         if self.lookup_backend == "fused_lookup_update":
             if self.keep_device_kv_cache is False and vllm_config.kv_transfer_config is None:

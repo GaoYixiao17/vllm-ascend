@@ -164,13 +164,17 @@ def test_prefetch_requires_native_gather():
         module.DsaIndexSharePrefetch(manager)
 
 
+@pytest.mark.parametrize("backend", ["sfa_offload", "npu_fused_sparse_attention_overlap", "gather_sfa"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_cache_registration_initializes_optional_prefetch(enabled):
+def test_cache_registration_initializes_optional_prefetch(enabled, backend):
     cache = torch.empty((1, 128, 1, 16), dtype=torch.bfloat16)
     manager = MagicMock(
         lookup_backend="turbo_lookup",
         sparse_kv_offload_config=SimpleNamespace(
-            prefetch_indexshare_kv=enabled, enable_prefetch_with_hidden_states=False
+            prefetch_indexshare_kv=enabled,
+            enable_prefetch_with_hidden_states=False,
+            attention_backend=backend,
+            use_gather_sfa=backend == "gather_sfa",
         ),
         offload_layer_names=["layer.0"],
         tp_rank=0,
@@ -195,8 +199,9 @@ def test_cache_registration_initializes_optional_prefetch(enabled):
         manager_module.SparseKVOffloadManager.register_kv_caches(manager, {"layer.0": (cache,) * 6})
     manager._initialize_npu_lookup_states.assert_called_once_with(cache.device)
     manager._validate_npu_maintain_capability.assert_called_once_with(cache.device)
-    assert prefetch.call_count == int(enabled)
-    if enabled:
+    assert prefetch.call_count == int(enabled or backend == "gather_sfa")
+    assert (manager.legacy_overlap_plan is not None) == (backend == "npu_fused_sparse_attention_overlap")
+    if enabled or backend == "gather_sfa":
         assert manager.indexshare_prefetch is prefetch.return_value
 
 
@@ -209,7 +214,8 @@ def test_private_plan_budget_covers_all_mtp_rows(backend, width):
     "backend,width,hidden",
     [("turbo_lookup", 2096, False), ("fused_lookup_update", 16400, False), ("turbo_lookup", 2096, True)],
 )
-def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
+@pytest.mark.parametrize("gather", [False, True])
+def test_profile_budget_accounts_for_ready_plans(backend, width, hidden, gather):
     group = tuple(f"layer.{i}" for i in range(4))
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=65536, hf_text_config=SimpleNamespace(hidden_size=6144)),
@@ -217,7 +223,10 @@ def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
         cache_config=SimpleNamespace(block_size=128),
     )
     options = SimpleNamespace(
-        lookup_backend=backend, prefetch_indexshare_kv=True, enable_prefetch_with_hidden_states=hidden
+        lookup_backend=backend,
+        prefetch_indexshare_kv=True,
+        enable_prefetch_with_hidden_states=hidden,
+        use_gather_sfa=gather,
     )
     empty = torch.empty
 
@@ -234,7 +243,7 @@ def test_profile_budget_accounts_for_ready_plans(backend, width, hidden):
         buffers = manager_module.allocate_kv_offload_topk_profile_buffers(
             {name: SimpleNamespace(store_on_host=True) for name in group}, config, options
         )
-    assert buffers[-2 if hidden else -1][0].numel() == (3 + int(hidden)) * 8 * width * torch.int16.itemsize
+    assert buffers[-2 if hidden else -1][0].numel() == (3 + int(gather)) * 8 * width * torch.int16.itemsize
 
 
 @pytest.mark.parametrize("exact", [False, True])
@@ -454,6 +463,7 @@ def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicte
         lookup_backend="turbo_lookup",
         prefetch_indexshare_kv=True,
         enable_prefetch_with_hidden_states=True,
+        attention_backend="gather_sfa",
     )
     private = torch.ones_like(plan.membership) if predicted else plan.membership
     with (
@@ -476,8 +486,8 @@ def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicte
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("attention", ["sfa_offload", "sfa_offload_opt"])
-def test_dual_prefetch_overrides_attention_backend_preconditions(device, attention):
+@pytest.mark.parametrize("attention", ["gather_sfa"])
+def test_explicit_gather_backend_preconditions(device, attention):
     vc = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="bfloat16"),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536),
@@ -501,3 +511,84 @@ def test_dual_prefetch_overrides_attention_backend_preconditions(device, attenti
         )
     assert config.use_gather_sfa
     assert config.attention_backend == attention
+
+
+@pytest.mark.parametrize("backend,dtype", [("sfa_offload_opt", "int8"), ("npu_fused_sparse_attention_overlap", "auto")])
+@pytest.mark.parametrize("indexshare", [False, True])
+def test_hidden_prefetch_accepts_explicit_fused_backends(backend, dtype, indexshare):
+    vc = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=dtype),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        use_v2_model_runner=False,
+    )
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
+        options = SparseKVOffloadConfig.from_additional_config(
+            vc,
+            dict(
+                enabled=True,
+                lookup_backend="turbo_lookup",
+                attention_backend=backend,
+                enable_prefetch_with_hidden_states=True,
+                prefetch_indexshare_kv=indexshare,
+            ),
+        )
+    assert not options.use_gather_sfa
+    assert options.attention_backend == backend
+
+
+@pytest.mark.parametrize("indexshare", [False, True])
+def test_legacy_fused_rejects_packed_kv_before_launch(indexshare):
+    options = SparseKVOffloadConfig(
+        enabled=True,
+        lookup_backend="turbo_lookup",
+        attention_backend="npu_fused_sparse_attention_overlap",
+        prefetch_indexshare_kv=indexshare,
+        enable_prefetch_with_hidden_states=True,
+    )
+    with pytest.raises(ValueError, match="requires FP16/BF16 KV"):
+        options._validate_preconditions(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="int8")))
+
+
+@pytest.mark.parametrize("indexshare", [False, True])
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize(
+    "attention", ["gather_sfa", "sfa_offload", "sfa_offload_opt", "npu_fused_sparse_attention_overlap"]
+)
+def test_attention_selection_is_independent_of_prefetch(indexshare, hidden, attention):
+    config = SparseKVOffloadConfig(
+        lookup_backend="turbo_lookup",
+        attention_backend=attention,
+        prefetch_indexshare_kv=indexshare,
+        enable_prefetch_with_hidden_states=hidden,
+    )
+    assert config.use_gather_sfa == (attention == "gather_sfa")
+
+
+def test_gather_backend_rejects_cpu_lookup():
+    with pytest.raises(ValueError, match="gather_sfa requires an NPU Lookup"):
+        SparseKVOffloadConfig(attention_backend="gather_sfa")
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_explicit_gather_without_indexshare_copies_each_layer_without_prefetch(hidden):
+    manager, plan = inputs("turbo_lookup")
+    manager.sparse_kv_offload_config = SparseKVOffloadConfig(
+        lookup_backend="turbo_lookup", attention_backend="gather_sfa", enable_prefetch_with_hidden_states=hidden
+    )
+    with (
+        patch.object(module.torch_npu.npu, "Stream"),
+        patch.object(module.torch.ops._C_ascend, "dsa_kv_gather", create=True) as gather,
+    ):
+        state = module.DsaIndexSharePrefetch(manager)
+        assert not state.prefetch_enabled
+        assert state.consumer_plans.shape[0] == 0
+        for layer in plan.group:
+            state.gather_layer(layer, plan, plan.membership)
+            assert state.submit_group(layer, plan) is None
+        assert gather.call_count == len(plan.group)
+        assert not state.pending

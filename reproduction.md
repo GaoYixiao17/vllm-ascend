@@ -1158,14 +1158,14 @@ A3 本次配置、重复性和算子计数保存在
 `benchmarks/sparse_kv_offload/a3/turbo_prefetch_leader_only_20261105/`，
 仅供检查分流行为参考，不是 A5、64K、BS12 的性能基线。
 
-## 双预取强制使用独立 KVGather＋原始 SFA（2026-11-06）
+## 显式独立 KVGather＋原始 SFA 与双预取
 
-当前主框架新增以下优先级规则：当 sparse KV offload 已启用，且
-`prefetch_indexshare_kv=true` 与 `enable_prefetch_with_hidden_states=true`
-同时成立时，所有卸载 attention 层（包括 cohort leader、follower 和 MTP 层）
-统一使用独立 `dsa_kv_gather` 与普通 SFA，不再选择融合 attention 算子。
-此时忽略 `attention_backend` 的算子选择及其专属兼容性检查；例如配置为
-`sfa_offload_opt`，也不会检查或调用该融合算子。
+通过 `attention_backend="gather_sfa"` 显式选择独立 `dsa_kv_gather` 与普通 SFA。
+该选择与 `prefetch_indexshare_kv`、`enable_prefetch_with_hidden_states` 无关：
+不开预取、单预取和双预取均可使用分离算子。两个预取同时开启也不会覆盖其他
+attention 后端，后端各自的平台及 KV dtype 校验始终有效。
+
+以下是双预取＋分离算子的配置：
 
 ```json
 {
@@ -1173,7 +1173,7 @@ A3 本次配置、重复性和算子计数保存在
   "sparse_kv_offload_config": {
     "enabled": true,
     "lookup_backend": "turbo_lookup",
-    "attention_backend": "sfa_offload",
+    "attention_backend": "gather_sfa",
     "async_maintain": true,
     "keep_device_kv_cache": false,
     "dram_size_per_dp_GB": 48,
@@ -1186,9 +1186,9 @@ A3 本次配置、重复性和算子计数保存在
 ```
 
 将上述内容合并到原启动命令的 `--additional-config`，保留其他实验所需配置。
-无需新增环境变量，也无需填写新的 `attention_backend` 值。该字段仍只接受已有
-枚举值；这里的“忽略”不表示接受任意字符串。`async_maintain` 控制元数据维护，
-不是触发独立 attention 路径的第三个条件，设为 `false` 时双预取仍使用独立算子。
+无需新增环境变量。`async_maintain` 控制元数据维护，不决定 attention 后端。
+默认后端仍为 `sfa_offload`；从旧版双预取配置迁移时，必须显式设置
+`attention_backend="gather_sfa"` 才会选择分离路径。
 
 ### 数据流与约束
 
@@ -1211,10 +1211,12 @@ A3 本次配置、重复性和算子计数保存在
   会覆盖主框架实现，且主框架仍保留原有 FP8 兼容性限制；不要直接套用旧 A5
   隔离 runner 后就认定本功能生效，需同步适配实际导入路径并独立验证。
 
-两个 prefetch 未同时开启时，保持现有行为：关闭 hidden-state 预取的 INT8
-`turbo_lookup + prefetch_indexshare_kv` 仍是 leader 用 `sfa_offload`、follower
-用独立 Gather＋普通 SFA；关闭 IndexShare 预取而只启用 hidden-state 预取时，
-attention 仍按原配置选择融合后端。CPU Lookup 不能启用这两个预取功能。
+上述 leader/follower 流程描述开启 IndexShare 预取的情况。关闭该预取时，
+`gather_sfa` 在每层 attention 前同步 Gather；hidden-state 预取可独立开关。
+分离后端要求 NPU Lookup，支持 `turbo_lookup` 和 `fused_lookup_update`；
+hidden-state 预取仍只支持 `turbo_lookup`。CPU Lookup 不支持分离后端或这些预取。
+选择融合后端时保留已有预取消费逻辑（包括已完成预取的 C8 follower 使用驻留 SFA
+的优化），双预取不再强制将所有层改为分离算子。
 
 ### 复现和验证
 
@@ -1249,7 +1251,7 @@ python -m pytest -q \
   tests/e2e/nightly/single_node/ops/singlecard_ops/test_dual_prefetch_sfa.py
 ```
 
-验收时分别用 `attention_backend=sfa_offload`、`sfa_offload_opt` 检查同一双预取
+验收时使用 `attention_backend=gather_sfa`，分别检查不开预取、单预取及双预取
 配置的实际分流。profiling 应出现 `DsaKvGather` 和普通 SFA，三个融合 attention
 入口 `sfa_offload`、`sfa_offload_opt`、`npu_fused_sparse_attention_overlap`
 的原生任务调用数均应为0。Gather 次数可能包括预测 Gather 和 leader 正式补齐，
@@ -1261,7 +1263,10 @@ python -m pytest -q \
 SFA 的环境无需为本次 Python/Triton 框架改动重新构建 native 算子。仍需确保
 实际进程导入的是更新后的源码，且所有相关框架文件一起更新。
 
-本机 A3 验证已扩展到整网：GLM-5.2-w4a8c8，78 个主层与 MTP 层均启用
+### 2026-11-06 历史验收（旧控制规则）
+
+以下结果使用旧版双预取强制切换规则，供历史对照；当前复现必须显式配置
+`attention_backend="gather_sfa"`。本机 A3 验证已扩展到整网：GLM-5.2-w4a8c8，78 个主层与 MTP 层均启用
 卸载，恢复真实64K INT8 KV，TP4/DP2/EP8、MTP3，主模型 FULL 图、draft eager。
 BS=2 的三轮512-token输出逐 token 一致，并全部匹配相同快照的全 HBM 参照。
 BS=2 未采样平均 TPOT 为24.761 ms/token，全 HBM 参照为21.059 ms/token；
@@ -1297,3 +1302,96 @@ BS12与BS2全HBM的完整序列有差异，融合BS12基线也有相同现象，
 这是 A3 的真实 KV 恢复 decode 验证；A5 和在线 P/D 网络传输仍需在目标环境
 单独验证。完整 `bash format.sh ci` 在 pre-commit 安装依赖时因缺少 SOCKS
 支持中断；本次相关 Python 的 Ruff 与补丁空白检查通过。
+
+
+## kvio主分支：三个 attention 配置复测与兼容适配（2026-11-06）
+
+本轮在 `dsa-offload-develop-kvio` / `915a1c1f6` 上重新编译，并经确认补充旧/opt
+融合后端与 hidden-state 预取的兼容适配。当时 `attention_backend` 接受
+`sfa_offload`、`sfa_offload_opt`、`npu_fused_sparse_attention_overlap` 三个显式值。
+该节记录2026-11-06旧控制规则下的实验。当时双预取覆盖后端选择；当前已取消
+该规则，分离算子必须显式配置 `attention_backend="gather_sfa"`。
+
+共同配置为 offload enabled、`lookup_backend=turbo_lookup`、
+`enable_prefetch_with_hidden_states=true`、`async_maintain=true`、
+`keep_device_kv_cache=false`、TopK2048。三项的差异如下：
+
+| 测试 | prefetch_indexshare_kv | attention_backend | --kv-cache-dtype | 实际 attention |
+| --- | --- | --- | --- | --- |
+| 1（历史配置） | true | sfa_offload_opt（当时被覆盖；当前复现改用gather_sfa） | int8 | 独立Gather＋普通量化SFA |
+| 2 | false | npu_fused_sparse_attention_overlap | auto（本模型BF16） | 旧overlap融合 |
+| 3 | false | sfa_offload_opt | int8 | opt融合 |
+
+旧overlap不能直接消费packed C8 KV；使用auto保留BF16主KV，历史C8快照按原scale
+反量化恢复。opt仍要求A3与INT8 KV，但现在同时接受turbo紧凑计划（控制偏移2080）
+及fused_lookup_update宽计划（16384）。hidden预取仍只允许turbo_lookup。
+旧算子适配使用GPU私有宽计划，不覆盖共享cohort计划，工作区可复用并纳入显存预算。
+本轮C++改动在Torch binding校验层，native ABI及计算内核不变，需要重新编译binding。
+
+正式矩阵统一采用64K、全局BS8、TP4/DP2/EP8、MTP3、FULL bucket16、draft eager，
+每请求输出512 token。旧算子BF16缓存开销较大，因此降低批量完成同BS功能对照；
+额外保留了BS12双预取的合并后复测结果。三项均完成三轮输出及八卡profiling，
+各自输出多重集合跨轮一致，24/24条测量输出均答出`answer:7319`。
+
+三项平均TPOT分别为30.488、28.466、36.635 ms/token。dtype及MTP接收率不同，
+这些数字不能直接作为纯算子性能比较。实际采样中每rank：测试1为1,185次Gather＋
+969次普通量化SFA，融合attention为0；测试2/3各为216次预测Gather＋969次指定融合。
+
+严格的测试1/3逐token对齐未通过：每轮2/8条完整序列匹配，其余最早在token86
+出现差异。原始`failed_output_check`记录保留；设备数值容差回归通过不等于整网
+精度完全等价。本轮通过的是运行、分流、任务答案与跨轮稳定性检查。
+
+[完整报告、编译日志、代码差异及profiling](benchmarks/sparse_kv_offload/a3/kvio_main_three_cases_20261106/README.md)
+包含复现脚本、308项UT、14项Gather/旧融合设备用例、68项opt回归（含Meta）的记录。
+人工短TopK诊断未通过的边界也已单独保留，不能将其解释为已支持任意手工计划。
+
+
+## 显式选择独立 Gather＋SFA（2026-11-09，替代此前双预取强制切换规则）
+
+当前配置规则详见上文“显式独立 KVGather＋原始 SFA 与双预取”。以下为关闭
+两种预取、仅启用分离后端的示例；双预取示例见上文。复用历史脚本时，需将配置
+中的 attention_backend 显式改为 `gather_sfa` 才会走分离算子。
+
+```json
+{
+  "sparse_kv_offload_config": {
+    "enabled": true,
+    "lookup_backend": "turbo_lookup",
+    "attention_backend": "gather_sfa",
+    "prefetch_indexshare_kv": false,
+    "enable_prefetch_with_hidden_states": false,
+    "async_maintain": true
+  }
+}
+```
+
+两种预取开关可以分别开启或关闭，均不改变所选 attention 后端：
+
+| attention_backend | 独立 Gather＋SFA 路径 |
+| --- | --- |
+| gather_sfa | 显式启用，与预取开关无关 |
+| sfa_offload | 保留原融合后端及已有预取消费逻辑 |
+| sfa_offload_opt | 保留 opt 融合后端及已有预取消费逻辑 |
+| npu_fused_sparse_attention_overlap | 保留旧 overlap 融合后端及已有预取消费逻辑 |
+
+`gather_sfa` 要求 NPU Lookup（turbo_lookup 或 fused_lookup_update），不支持 CPU Lookup。
+不开 IndexShare 预取时，每层在 attention 前同步 Gather；开启后，leader 同步 Gather，
+follower 消费预取完成的私有计划。hidden-state 预取可独立开启，仍要求 turbo_lookup。
+其他后端的设备和 KV dtype 限制保持有效，即使同时开启双预取也不会被绕过。
+默认后端仍为 `sfa_offload`。本次为框架侧修改，无需重新编译 C++ 算子。
+
+
+### 2026-11-09 显式分离配置的八卡整网复测
+
+已使用上文双预取配置（`attention_backend="gather_sfa"`、两个预取均true）完成
+A3 GLM-5.2-w4a8c8真实64K快照恢复测试：BS8、TP4/DP2/EP8、MTP3、主模型FULL
+bucket16、draft eager、INT8主KV、78个主层及MTP层卸载，每请求输出512 token。
+三轮24/24答案正确，每DP完整输出序列多重集合跨轮一致，并逐token匹配此前同BS
+分离方案。平均TPOT29.758 ms/token；本次没有做融合后端性能或精度等价对照。
+
+八个rank均采集到1,185次DsaKvGather、969次KvQuantSparseFlashAttention，
+融合attention调用为0。首次启动因控制端口44046占用失败，使用空闲的API端口8898
+及P/D端口45120–45127后通过。复现时需检查端口；不要停止其他实验来释放端口。
+
+[本次脚本、完整输出、原生算子审计和profiling](benchmarks/sparse_kv_offload/a3/explicit_gather_sfa_20261109/README.md)
+包含完整启动命令。本测试仅覆盖A3真实KV恢复decode，A5和在线P/D传输须另行验证。

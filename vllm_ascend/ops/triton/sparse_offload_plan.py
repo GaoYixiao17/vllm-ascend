@@ -681,3 +681,64 @@ def resident_plan_inputs(topk, membership, pool_table, control_offset):
         debug=True,
     )
     return indices, table
+
+
+_LEGACY_PLAN_CONTROL_OFFSET = 16384
+_PLAN_CONTROL_WORDS = 16
+
+
+@triton.jit
+def _legacy_overlap_membership(
+    source,
+    destination,
+    SOURCE_CONTROL: tl.constexpr,
+    TARGET_CONTROL: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    target = destination + row * (TARGET_CONTROL + 16)
+    # The old operator owns a full legacy membership row. Keep its scratch
+    # private so native updates cannot corrupt a shared cohort miss plan.
+    for chunk in range(tl.cdiv(TARGET_CONTROL - TOPK, BLOCK)):
+        offset = chunk * BLOCK + col
+        tl.store(target + offset, 0, offset < TARGET_CONTROL - TOPK)
+    original = source + row * (SOURCE_CONTROL + 16)
+    route = tl.load(original + SOURCE_CONTROL - TOPK + col, col < TOPK, other=0)
+    tl.store(target + TARGET_CONTROL - TOPK + col, route, col < TOPK)
+    header = tl.load(original + SOURCE_CONTROL + col, col < 16, other=0)
+    header = tl.where(col == 3, TARGET_CONTROL - TOPK, header)
+    tl.store(target + TARGET_CONTROL + col, header, col < 16)
+
+
+def legacy_overlap_membership(membership, topk_width, control_offset, *, out=None):
+    """Publish a private wide signed-route plan for the legacy fused consumer."""
+    if (
+        membership.ndim != 3
+        or membership.shape[1:] != (1, control_offset + _PLAN_CONTROL_WORDS)
+        or membership.dtype != torch.int16
+        or not membership.is_contiguous()
+        or topk_width != 2048
+        or control_offset not in (2080, _LEGACY_PLAN_CONTROL_OFFSET)
+    ):
+        raise ValueError("Legacy overlap requires a complete INT16 NPU Lookup plan and TopK2048")
+    shape = (membership.shape[0], 1, _LEGACY_PLAN_CONTROL_OFFSET + _PLAN_CONTROL_WORDS)
+    result = torch.empty(shape, dtype=membership.dtype, device=membership.device) if out is None else out
+    if (
+        result.shape != shape
+        or result.dtype != membership.dtype
+        or result.device != membership.device
+        or not result.is_contiguous()
+        or result.data_ptr() == membership.data_ptr()
+    ):
+        raise ValueError("Legacy overlap requires matching private INT16 output storage")
+    _legacy_overlap_membership[(membership.shape[0],)](
+        membership,
+        result,
+        control_offset,
+        _LEGACY_PLAN_CONTROL_OFFSET,
+        topk_width,
+        2048,
+    )
+    return result

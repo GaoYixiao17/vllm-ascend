@@ -803,11 +803,11 @@ class TestSparseKVOffloadConfig(TestBase):
             SparseKVOffloadConfig(attention_backend="unknown")
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
-    def test_opt_attention_requires_fused_lookup_and_int8(self, _device):
+    def test_opt_attention_requires_npu_lookup_and_int8(self, _device):
         vc = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16"))
         for lookup in ("cpu", "turbo_lookup", "fused_lookup_update"):
             config = SparseKVOffloadConfig(enabled=True, attention_backend="sfa_offload_opt", lookup_backend=lookup)
-            with self.assertRaisesRegex(ValueError, "requires fused_lookup_update"):
+            with self.assertRaisesRegex(ValueError, "requires NPU Lookup"):
                 config._validate_preconditions(vc)
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A5)
