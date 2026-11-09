@@ -2,12 +2,14 @@
 
 ## 1. 分析范围
 
-- 模型/阶段：GLM-5.2 DSA decode，包括 MTP verify/draft 行；当前 KVIO mock 限 TP/PP/CP1。
+- 模型/阶段：GLM-5.2 DSA decode，包括 MTP verify/draft 行；PP/PCP/DCP=1。
+  TP1/2/4/8 的模型、MTP、batch 与预取组合以各节已验证范围为准。
 - 执行模式：eager 与 `npugraph_ex` / FULL aclgraph，使用显式 NPU stream/event。
 - 分析对象：hidden-state 预测、IndexShare 跨层预取与 KVIO Gather 的接入。
 - 整网位置：既有输入/Embedding → 各层主计算与 Attention → LM Head/采样 → accepted-tail 提交。
   下文只展开本轮涉及的 Decode KV 子路径；Embedding、MLP/MoE、LM Head 保持既有实现。
-- KVIO 数据面仍为接口 mock：远端段是独立 NPU 内存池；不据此证明真实 RDMA/URMA 性能。
+- KVIO 数据面仍为接口 mock：冷段使用设备 mock 池或 TP 组共享 mapped-host segment，
+  以具体组合为准；不据此证明真实 RDMA/URMA 性能。
 - 代码入口：
   [Attention](../../../vllm_ascend/attention/sfa_kv_offload.py)、
   [manager](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py)、
@@ -933,3 +935,124 @@ TP4/TP8 另 24 项 BF16/C8 eager/native Graph 设备用例全部通过且零跳�
 范围仍为八主层 W4A8C8、BS1/MTP0、对称 TP、DP1/EP=TP 和 mock 传输。
 本批完成预取功能闭环，未形成预取性能收益、原生 RDMA、mode 3、MTP/批处理
 或完整 78 层的验收结论。后续各阶段重新冻结源码、采集对应参考并单独验收。
+
+## 19. MTP/batch、planner 修复与完整模型验收
+
+多 TP 预取已通过 `72ec661ade13100274da29b3aa4445412ebcad44` 发布。
+MTP/batch 支持对称 TP2/4/8、MTP3、BS2/4；实际模型通过范围以下表为准。
+fresh reference/KVIO 必须匹配模型、拓扑、模式、MTP、HTTP child 分组及完整请求历史。
+联合核对响应、round、真实 batch forward 与采样；设备增量和物理 replay 按 rank/step
+计一次。自然接受只计 draft prefix，排除 bonus/padding，与 canonical TP0 metrics
+一次对应，正式 MTP 组必须正接受。TP0 是 main PUT 唯一 owner，全部 rank 完成
+generation 校验后才发布；prompt hash 不能替代 accepted-tail byte/readback 验证。
+
+### 19.1 消除逐层 planner 特化
+
+mock `_plan` 的 `HOST_K/HOST_V/KEY_MR/VALUE_MR` 改为显式 int64 runtime scalar，
+并使用 `do_not_specialize`；形状/geometry 仍为 constexpr，接口、GET/PUT/Wait 和设备
+动态 `io_nums` 不变，Graph 每层节点保留该层稳定标量。必要修复及两项测试已通过
+`b81ddd4f1` 发布。
+
+旧完整模型 BS2 尝试在约 562 秒持续生成 150 个完整 binary/151 个 IR，IR 含逐层
+offset/MR，随后触发原 HTTP 600 秒期限。这证明持续逐层编译，不构成已证明的
+deadlock。修复后 fresh eager 在同一期限内完成严格验收；闭合 eager 窗口见四个
+binary/四个 IR，ROWS 1/2/4/8 各一，均含四个动态 i64 参数。窗口内 cache 统计证明
+特化变化，不构成延迟 benchmark 或整网加速比。
+
+### 19.2 十四组实际 reference/KVIO 通过
+
+| 模型 | TP | MTP | BS | D 模式 | KVIO 预取 | KV-ready 屏障 | 每 pair 精确输出 token | 自然接受 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| reduced target | 2 | 0 | 2 | eager/FULL | off | 关闭 | 256/256 | 不适用 |
+| reduced target | 2 | 0 | 4 | eager/FULL | dual | 关闭 | 512/512 | 不适用 |
+| reduced + 真实 draft | 2 | 3 | 1 | eager/FULL | off | 关闭 | 128/128 | 1/1 |
+| 原始 78 层 | 8 | 0 | 1 | eager/FULL | off | 关闭 | 512/512 | 不适用 |
+| 原始 78 层 + 真实 draft78 | 8 | 3 | 2 | eager | off | 关闭 | 256 | 182 |
+| reduced target | 4 | 0 | 4 | eager | dual | 关闭 | 512 | 不适用 |
+| 原始 78 层 + 真实 draft78 | 8 | 3 | 2 | eager/FULL | off | 仅验收启用 | 256/256 | 182/182 |
+| 原始 78 层 + 真实 draft78 | 8 | 3 | 4 | eager/FULL | dual | 仅验收启用 | 512/512 | 365/365 |
+
+十四组独立 raw review 通过，共 40 请求、5120 输出 ID 与各自 fresh 参考一致，统计范围
+为本轮 MTP/batch/完整模型工作，不与前节 BS1 预取阶段混计。原始 78 层为 P8+D8、
+EP8/DP1；MTP0 FULL mode 0 每 D rank 有 512 次正式 native replay。四请求 owner
+共 460 对组件 hash、每 peer 148 对；MTP3 BS2 eager 的 owner 234 对、每 peer 76 对，
+包含真实 draft 层。权重 payload 仍为 stat 身份记录，未全量 hash。旧/新源码冻结分别
+保留，不把旧通过改写为最新源码已通过。
+
+完整 78 层加真实 draft78 的 BS2/off 验收屏障 eager/FULL 是另两组 fresh pair，各有
+256 个精确输出 token、182 个自然接受 draft。全部八个 D rank 均有真实 batch 与
+真实 KV-ready 整组放行，FULL 另有同一成功 batch forward 内的 native replay。
+此前未启用屏障的 eager pair 单独保留，不能把受控屏障结果解释成默认在线自然
+batching 或性能通过。
+
+完整 78 层加真实 draft78 的 BS4/dual 也通过屏障 eager/FULL 两组 fresh pair，各有
+四请求、512 个精确输出 token、365 个自然接受 draft。全部八个 rank 均有真实整组
+batch、KV-ready 放行及 demand/hidden/IndexShare 正 GET，FULL 有成功 batch
+forward 内的 native replay。child 共享的描述符增量和物理 replay 按 rank/step 只计
+一次；受控 BS4 仍不构成默认自然调度或性能验收。
+
+postfix CPU 为 1751 项集成加两项 scalar binder 通过；原有 27 项 NPU 及新增六项
+scalar/cache/Graph 用例通过，首轮六个 int16-arange fixture 失败保留。最终源码
+transport 矩阵 24 case/112 rank 通过、零跳过；独立复核核对 tuple/JUnit 身份、source
+前后冻结、原始 rank SHA、共享 backing、逐 rank GET 与 owner-only PUT。
+
+后续屏障 benchmark 接入后的 `admission-1` 源码快照包含 662 个选定源文件，1813 项
+CPU 测试全部通过，失败、错误、跳过均为零。该结果属于新源码 epoch；十四组模型
+pair 和 24 case/112 rank 设备结果保留各自先前源码/runtime 归属，未在新快照下重跑，
+不能改记为新源码的模型或 NPU 通过。
+
+另有六项临时 plan-diagnostic 观察器 NPU 用例通过 eager/native capture 验证，采集
+device valid/hit/miss/invalid、IO/error 和 ready/slot 证据，未修改生产算子或接口。
+它们不属于生产测试矩阵，也不替尚未观测的模型组合取得验收。首轮 PATH 环境错误
+保留，纠正后的六项全部通过；其耗时不代表生产算子或传输性能。
+
+另一次固定窗口 TP4 FULL 模型诊断实际最大 batch 为三，rows4 plan snapshot 为零，
+没有生成完整 device-batch evidence 文件。该尝试失败且保持
+`model_acceptance=false`，不增加正式 pair 数。后续诊断重跑须单独绑定源码/runtime，
+始终与正式模型验收区分。
+
+在集成后的 `admission-1` 新源码快照上，fresh TP4 FULL BS4/dual 受控诊断另完成
+512 个精确输出 token，四个 D rank 各有 128 次物理成功 forward 和原生整组 replay；
+原有正 GET 门槛经独立重算也通过。plan 证明仅覆盖预声明的 96–127 步，窗口外虽有
+纯 decode 执行观测，也不能扩展 plan 证明域。报告保持 `model_acceptance=false`，
+单独记录，不增加十四组正式 pair 数。逐 rank GET 计数为 demand 48463–48549、
+hidden 1001–1119、IndexShare 47988；固定 32 步窗口在四 rank 共导出 128 份真实
+设备 plan 记录，不宣称窗口之外完整 plan 证明。
+
+### 19.3 自然排队、验收屏障与覆盖边界
+
+HTTP prompt 数组和 `max_num_seqs` 不保证 Decode 同步执行。默认在线自然排队时，
+一个 child 的 KV 可能先到并先开始执行；完整 HTTP 输出不能证明真实 device batch。
+仍须在全部 rank 上找到同一组全部 child 的成功 forward，每个 prompt KV 已就绪，
+并联合核对执行模式、真实 replay 和传输证据。
+
+显式启用的验收 bootstrap 可暂存**真实已完成的 KV receive 通知**，等一个 HTTP
+parent 的全部 child 均已就绪再整组放行。fresh resident 参考与 KVIO 目标同样启用。
+它不伪造完成、不改 token、不强制接受 draft；部分完成、取消、身份冲突及超时均
+失败。逐 rank received/released 原始日志须匹配实际响应 child 和独立真实 batch
+审计。此屏障仅用于控制功能覆盖，不证明自然服务 batching、吞吐、延迟或预取收益。
+
+benchmark 选项 `--batch-admission-barrier` 默认关闭，受控验收时在 resident 参考
+`run_online_pd_resident.py` 和目标 `run_online_pd.py` 同时启用；仅支持完整满容量
+BS2/BS4 分组、单 HTTP client、每侧 DP1，拒绝与 `--cancel-probe` 同用。参考加载
+严格匹配屏障模式并重验每个
+rank 的 received/released 历史；旧参考缺失该字段时视为默认自然调度，不能用于
+启用屏障的目标。
+
+先前 TP4 FULL BS4 dual 和 TP8 eager BS4 dual 尝试未通过 hidden-state 纯 decode
+搬运覆盖门槛，原未取得覆盖的结果仍与后续受控诊断分别保留。TP8 已返回 512 个输出 token，但合格纯 decode hidden GET 为零，不能记为
+完整通过。admission 步 GET 和整轮总量不能替代纯 decode miss。零 GET 可能来自全
+命中，不能单独认定计算或传输故障；全命中结论须有对应 device valid/hit/miss/invalid、
+IO/error、ready/slot 证据，证据缺失仍未取得覆盖。全命中也不能替代独立的正 miss、
+GET/Wait 用例。
+
+默认调度下完整 78+draft78 BS2 FULL 或 BS4 dual、其余 reduced TP4/TP8 batch/预取
+组合及 TP2 MTP3 BS4 不在正式通过表中；后续 TP4 诊断单独记录，受控 BS2/off、
+BS4/dual 通过不覆盖其他组合。
+先前完整模型 FULL-only 尝试未收齐参考侧逐 rank batch 审计，保留失败，不标为模型
+通过。reduced MTP3 BS2/BS4 fresh 参考自然零接受，以及 screen 正接受后 fresh 零接受
+均如实保留，不以筛选输出或构造接受宽度代替正式模型验收。
+
+数据面仍为 socket/device-copy mock；KVIO worker 不依赖 MemFabric，独立 resident
+参考使用 MemFabric。原生 RDMA、普遍预取收益、profiler 证明的 overlap、draft 入图
+及 compiled mode 3 仍不在本次验收范围内。

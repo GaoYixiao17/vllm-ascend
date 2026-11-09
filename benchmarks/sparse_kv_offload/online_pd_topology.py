@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 
-from online_pd_audit import install_runner_observer
+from online_pd_audit import formal_request_ids, install_runner_observer
 
 NATIVE_REPLAY_OBSERVER = "vllm_ascend.compilation.updatable_graph.UpdatableGraph.replay"
 
@@ -97,11 +97,14 @@ def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=Non
         # model execution/capture; the performance controller never enables it.
         before = prefetch_stats(self) if prefetch_stats is not None else None
         events = []
+        step = getattr(self, "_benchmark_tp_forward_step", 0)
+        self._benchmark_active_forward_step = step
         token = active_forward.set(events)
         try:
             result = original(self, scheduler_output, *args, **kwargs)
         finally:
             active_forward.reset(token)
+            del self._benchmark_active_forward_step
         if self.execute_model_state is None or scheduler_output.total_num_scheduled_tokens <= 0:
             return result
         parallel = self.vllm_config.parallel_config
@@ -109,8 +112,11 @@ def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=Non
         identifiers = [key for key, value in scheduler_output.num_scheduled_tokens.items() if value > 0]
         if not set(identifiers).issubset(actual):
             raise RuntimeError("TP forward audit cannot map scheduled requests to actual runner input")
+        self._benchmark_tp_forward_step = step + 1
+        self._benchmark_last_forward_step = step
         dp, tp = parallel.data_parallel_rank, self.tp_rank
         record = {
+            "step": step,
             "data_parallel_rank": dp,
             "tensor_parallel_rank": tp,
             "tensor_parallel_size": parallel.tensor_parallel_size,
@@ -164,12 +170,7 @@ def install_tp_execution_audit(directory, *, native_replay=False, prefetch=False
 
 
 def collect_tp_execution_evidence(run, topology, rounds):
-    identities = []
-    for record in rounds:
-        parent = record.get("response_id")
-        if not isinstance(parent, str) or not parent.startswith("cmpl-") or record.get("choice_index") != 0:
-            raise ValueError("TP reference requires actual response IDs for every formal request")
-        identities.append(parent + "-0")
+    identities = formal_request_ids(rounds)
     evidence = {"formal_request_ids": identities, "roles": {}}
     for role in ("prefill", "decode"):
         grouped = {}
@@ -204,7 +205,7 @@ def collect_tp_execution_evidence(run, topology, rounds):
 
 def validate_tp_execution_evidence(evidence, topology, rounds):
     """Require both P and D TP ranks to execute every exact formal request."""
-    expected = [record.get("response_id", "") + "-0" for record in rounds]
+    expected = formal_request_ids(rounds)
     if not isinstance(evidence, dict) or evidence.get("formal_request_ids") != expected:
         raise ValueError("TP baseline requires actual formal request execution evidence")
     for role in ("prefill", "decode"):
@@ -266,7 +267,7 @@ def collect_tp_native_replay_evidence(run, topology, rounds):
 
 def validate_tp_native_replay_evidence(evidence, topology, rounds):
     """Reject global log labels, capture-only runs and missing per-rank requests."""
-    expected = [record.get("response_id", "") + "-0" for record in rounds]
+    expected = formal_request_ids(rounds)
     if (
         not isinstance(evidence, dict)
         or evidence.get("observer") != NATIVE_REPLAY_OBSERVER
@@ -283,7 +284,7 @@ def validate_tp_native_replay_evidence(evidence, topology, rounds):
         calls = record.get("native_replay_calls")
         if (
             type(calls) is not int
-            or calls < len(expected)
+            or calls <= 0
             or not isinstance(graph_ids, list)
             or not graph_ids
             or any(type(value) is not int or value <= 0 for value in graph_ids)

@@ -32,8 +32,10 @@ Actual peak memory depends on the runtime and must be checked during startup.
 A reduced-model pass does not establish full-model acceptance.
 
 The complete 78-layer C8 checkpoint has approximately 377 GiB of weight files.
-The established TP1/DP16/EP16 configuration needs sixteen cards per server;
-a simultaneous full-model P/D pair therefore needs two sixteen-card groups.
+The TP1/DP16/EP16 configuration needs sixteen cards per server. A separate
+TP8/DP1/EP8 P8+D8 configuration has passed eager/native FULL MTP0/BS1 and
+eager MTP3/BS2 functional acceptance on sixteen cards; the separate
+admission-controlled MTP3/BS2 and BS4 eager/FULL scope is recorded below.
 
 ## Component and process tests
 
@@ -220,8 +222,10 @@ cancelled payloads are never counted as completed transfers.
 `--tensor-parallel-size` is independent of the device lists. With
 `--prefill-devices 0,1 --decode-devices 2,3 --tensor-parallel-size 2`, each
 role has TP2, DP1 and EP2. The device lists do not become two DP replicas.
-For TP2/TP4/TP8, each role requires exactly one complete TP group, eager or
-native FULL Decode, MTP0 and capacity 1. Either prefetch option can be enabled
+For TP2/TP4/TP8, each role requires one complete TP group and eager or native
+FULL Decode. The initial prefetch stage used MTP0 and capacity 1; MTP3 and
+capacity-2/4 model acceptance is limited to the completed scope below.
+Either prefetch option can be enabled
 independently or together; both default off. Prefill remains eager. The existing
 TP1 capacity-2/4, FULL and MTP paths keep their existing settings.
 
@@ -299,7 +303,8 @@ for P4→D4, or TP8 with devices 0–7 and 8–15. Both roles remain DP1, with
 EP equal to TP. The same shared cold pool, per-rank indexer/scales and local
 hot cache, owner-only PUT and all-rank completion protocol apply. The indexer
 cache layout remains the model's existing layout; it is not manually divided
-by TP. PP/CP remain 1, MTP remains disabled, and capacity stays 1. Select
+by TP. PP/CP remain 1. This initial expansion used MTP0 and capacity 1; later
+MTP/batch acceptance is scoped separately below. Select
 `--hidden-state-prefetch`, `--indexshare-prefetch` or both for prefetch validation.
 Asymmetric TP and multi-node sharing are outside this expansion.
 
@@ -345,8 +350,9 @@ Groups complete in their declared order. For example:
 }
 ```
 
-This stage requires one local P card and one separate local D card. Increasing
-DP and summing activity across workers does not prove a local device batch.
+TP1 uses one local P card and one separate local D card; symmetric multi-TP
+uses one complete TP group per role and requires local batch evidence on every
+rank. Increasing DP and summing worker activity does not prove a device batch.
 The D token budget covers `max_num_seqs * (MTP width + 1)`, block allocation
 covers all requests, and FULL capture sizes cover each active request count.
 P remains eager and chunked; D supports eager or native FULL/MTP3 validation.
@@ -992,3 +998,165 @@ matching bindings were loaded before all formal device acceptance runs.
 This closes multi-TP prefetch functionality for the eight-layer W4A8C8,
 BS1/MTP0, symmetric DP1/EP=TP mock configuration. It does not measure prefetch
 speedup or validate native RDMA, compiled mode 3, MTP/batching or all 78 layers.
+
+## Multi-TP MTP/batch and full-model validation
+
+The published multi-TP prefetch implementation is
+`72ec661ade13100274da29b3aa4445412ebcad44`. MTP/batch integration supports
+symmetric TP2/4/8, MTP3 and capacity 2/4; model acceptance is limited to the
+completed configurations below. Fresh resident and KVIO runs must match model,
+topology, mode, MTP, HTTP child grouping and complete request history.
+
+Each formal child joins its raw response, round, completed batch forward and
+sample. Device work and physical native replays count once per rank/step, not
+once per child. Natural acceptance counts only the draft prefix, excludes
+bonus/padding, and matches canonical TP0 metrics once. Every formal MTP group
+must show positive natural acceptance. TP0 owns main PUT; all-rank generation
+checks precede publication. Prompt hashes do not replace accepted-tail readback.
+
+### Planner specialization fix
+
+The mock `_plan` kernel passes `HOST_K`, `HOST_V`, `KEY_MR`, `VALUE_MR` as
+explicit int64 runtime scalars with `do_not_specialize`. Shape and geometry
+remain constexpr. Public interfaces, GET/PUT/Wait and dynamic device `io_nums`
+are unchanged; Graph nodes retain their own layer's stable scalar arguments.
+The focused fix and its two tests were published in `b81ddd4f1`.
+
+Before the fix, a full-model BS2 attempt generated 150 complete planner binaries
+and 151 IR artifacts over about 562 seconds, embedding per-layer offsets/MRs,
+before the unchanged HTTP 600-second deadline. This proves continued per-layer
+compilation, not a deadlock. After the fix, fresh eager acceptance completed
+within the same deadline. Its closed eager window contained four binaries and
+four IR artifacts, one per ROWS 1/2/4/8, with four dynamic i64 arguments each.
+These window-specific cache counts establish specialization behavior; they are
+not a latency benchmark or measured speedup.
+
+### Completed model scope
+
+Fourteen fresh reference/KVIO pairs passed independent raw review:
+
+| Model | TP | MTP | Capacity | Decode | KVIO prefetch | KV-ready barrier | Exact output tokens per pair | Natural accepted drafts per pair |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| reduced target | 2 | 0 | 2 | eager / FULL | off | off | 256 / 256 | not applicable |
+| reduced target | 2 | 0 | 4 | eager / FULL | dual | off | 512 / 512 | not applicable |
+| reduced target + real draft | 2 | 3 | 1 | eager / FULL | off | off | 128 / 128 | 1 / 1 |
+| original78 | 8 | 0 | 1 | eager / FULL | off | off | 512 / 512 | not applicable |
+| original78 + real draft78 | 8 | 3 | 2 | eager | off | off | 256 | 182 |
+| reduced target | 4 | 0 | 4 | eager | dual | off | 512 | not applicable |
+| original78 + real draft78 | 8 | 3 | 2 | eager / FULL | off | acceptance only | 256 / 256 | 182 / 182 |
+| original78 + real draft78 | 8 | 3 | 4 | eager / FULL | dual | acceptance only | 512 / 512 | 365 / 365 |
+
+All 40 requests and 5120 output IDs matched their own fresh references. This
+table covers the MTP/batch/full-model follow-up, separately from the preceding
+BS1 prefetch stage. Original78 uses P8+D8, EP8/DP1; its MTP0 FULL mode 0 recorded
+512 formal native replays per D rank. Four requests matched 460 owner component
+hash pairs and 148 per peer. The original78 MTP3 BS2 eager pair matched 234 owner
+pairs and 76 per peer, including the real draft layer. Weight payload identity
+uses stat metadata rather than full hashing. Historical and fixed source epochs
+remain separate; old passes are not relabeled as newest-source passes.
+
+The original78+real-draft78 BS2/off admission-controlled eager and FULL variants
+are two additional fresh pairs, each with 256 exact output tokens and 182
+naturally accepted drafts. Every D rank recorded actual batch execution and
+true-ready group release; FULL additionally recorded successful native replay
+inside the completed batch forwards. The earlier eager pair without the barrier
+remains a separate result. These controlled pairs do not establish natural
+online batching or performance.
+
+Original78+real-draft78 BS4/dual also passed two fresh admission-controlled
+pairs, eager and FULL: four requests and 512 exact output tokens per pair,
+365 naturally accepted drafts per pair. All eight ranks had actual whole-batch
+execution, completed KV-ready group release and positive demand, hidden-state
+and IndexShare GET work; FULL recorded native replay in completed batch
+forwards. Descriptor and replay work shared by children is counted once per
+rank/step. These controlled BS4 results have the same scheduling/performance
+limits as the controlled BS2 results.
+
+Postfix CPU checks passed 1751 integrated tests plus two scalar-binding tests.
+Existing 27 NPU cases and six added scalar/cache/Graph cases passed; the first
+run's six int16-arange fixture failures remain recorded. The final-source
+transport matrix passed 24 cases with 112 unique rank reports and zero skips.
+Independent review matched every tuple/JUnit identity, before/after source
+freeze, original rank hashes, shared backing, rank-local GET and owner-only PUT.
+
+The later integrated admission benchmark snapshot (`admission-1`, 662 selected
+source files) passed 1813 CPU tests, with zero failures, errors or skips. This
+is a new source epoch. The fourteen model pairs and the 24-case/112-rank device
+result keep their actual earlier source/runtime bindings; they were not rerun
+on this newer snapshot.
+
+A separate six-case temporary plan-diagnostic observer passed eager/native
+capture checks. It observes device valid/hit/miss/invalid, IO/error and ready/slot
+evidence without changing production operators or their interfaces. These
+temporary observer checks are separate from the production test matrix and do
+not qualify an unobserved model case. Their first PATH setup failure is retained;
+the corrected setup passed all six cases.
+
+A separate fixed-window TP4 FULL model diagnostic reached a maximum observed
+batch of three, captured zero rows4 plan snapshots and produced no complete
+device-batch evidence file. That attempt failed and retains
+`model_acceptance=false`; it does not increment the primary model-pair count.
+Any later diagnostic rerun needs its own source/runtime binding and remains
+separate from primary acceptance.
+
+On the integrated `admission-1` snapshot, a fresh acceptance-controlled TP4 FULL
+BS4/dual diagnostic completed 512 exact output tokens. Its four D ranks each
+recorded 128 physical completed forwards with native whole-batch replay. The
+original positive-GET gate also passed independent recomputation. Plan proof
+qualified only the predeclared steps 96–127; observed pure-decode execution
+outside that window does not extend the plan-proof domain. The report remains
+`model_acceptance=false` and is separate from the fourteen primary pairs.
+The reported rank-local GET counts were 48463–48549 demand, 1001–1119 hidden
+and 47988 IndexShare. The fixed 32-step window exported 128 actual device-plan
+records across four ranks; no complete plan proof is claimed outside it.
+
+### Queueing, controlled admission and coverage limits
+
+An HTTP prompt array and `max_num_seqs` do not guarantee simultaneous Decode
+execution. Natural online queueing may finish one child's KV receive before
+another, so complete HTTP outputs alone do not prove an actual device batch.
+The normal service keeps its natural scheduling. Acceptance still needs a
+completed forward containing every group child on every rank after prompt KV
+is ready, plus the matching mode, replay and transfer evidence.
+
+An opt-in, acceptance-only bootstrap can hold **actual completed KV receive
+notifications** until all children of one HTTP parent are ready, then release
+the group together. It runs on both the fresh resident reference and KVIO
+target. It never invents completion, changes tokens or forces draft acceptance.
+Partial groups, cancellation, identity conflicts and timeout fail the run.
+Per-rank received/released logs must match the exact response children and the
+independent actual-batch audit. This controls functional coverage; it does not
+establish natural service batching, throughput, latency or prefetch speedup.
+
+The benchmark option `--batch-admission-barrier` defaults off. Enable it on
+both `run_online_pd_resident.py` and `run_online_pd.py` for controlled tests;
+it requires complete capacity-sized BS2/BS4 groups, one HTTP client and DP1
+per role. It cannot be combined with `--cancel-probe`. Baseline loading requires
+the same explicit admission mode and
+revalidates each rank's received/released history. A historical baseline without
+that mode field is treated as ordinary scheduling and cannot qualify a
+barrier-enabled target.
+
+The earlier TP4 FULL BS4 dual and TP8 eager BS4 dual runs did not pass their
+required hidden-state pure-decode transfer coverage gate. Their original
+unqualified outcomes remain separate from the later controlled diagnostic. TP8 returned 512 output tokens, but zero
+qualified hidden GET work is insufficient evidence for that gate. Admission
+GETs and whole-run totals do not replace pure-decode miss evidence. Zero GET
+can reflect all hits; it does not alone prove a calculation or transport fault.
+An all-hit claim needs the matching device valid/hit/miss/invalid, IO/error and
+ready/slot evidence; missing evidence remains unqualified. All-hit coverage also
+does not replace a separate positive-miss/GET/Wait case.
+
+Default-scheduling original78+draft78 BS2 FULL or BS4 dual, remaining reduced
+TP4/TP8 batch/prefetch combinations and TP2 MTP3 BS4 remain outside the primary
+acceptance table; the later TP4 diagnostic is recorded separately above. The
+admission-controlled BS2/off and BS4/dual pairs do not qualify other combinations. The earlier full-model FULL-only attempt failed reference
+batch-audit collection and is retained without a model-pass claim. Fresh reduced
+MTP3 BS2/BS4 references with zero natural acceptance and screen-positive followed
+by fresh-zero attempts remain recorded. Screening and constructed acceptance
+widths never count as natural model acceptance.
+
+All transport remains socket/device-copy mock. KVIO workers do not load
+MemFabric; the independent resident reference uses it. Native RDMA, general
+prefetch performance, profiler-proven overlap, draft Graph and compiled mode 3
+remain outside this acceptance scope.

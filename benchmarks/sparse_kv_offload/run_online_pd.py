@@ -23,14 +23,22 @@ import time
 import urllib.request
 from pathlib import Path
 
+from online_pd_admission import (
+    admission_enabled,
+    collect_batch_admission,
+    validate_admission_evidence,
+    validate_admission_scope,
+)
 from online_pd_batch import (
     attach_batch_steps,
     batch_choices,
     batch_submission,
     read_batch_steps,
     request_groups,
+    validate_batch_round_mapping,
     validate_device_batch_evidence,
 )
+from online_pd_batch_prefetch import collect_batch_prefetch_execution
 from online_pd_cancel_probe import run_cancel_probe
 from online_pd_mtp import fetch_mtp_metrics, finish_mtp_acceptance, validate_mtp_acceptance
 from online_pd_prefetch import collect_prefetch_execution, snapshot_prefetch
@@ -438,6 +446,9 @@ def load_baseline(options):
         return None
     baseline = json.loads(path.read_text())
     config = baseline.get("config", {})
+    admission = config.get("acceptance_batch_admission", False)
+    if type(admission) is not bool or admission is not admission_enabled(options):
+        raise ValueError("Baseline acceptance_batch_admission mode does not match the target")
     reference_mode = config.get("compilation_mode", 3)
     if type(reference_mode) is not int or reference_mode != decoder_compilation_mode(options):
         raise ValueError("Standalone baseline compilation_mode does not match the decoder compilation mode")
@@ -518,13 +529,23 @@ def load_baseline(options):
     if plan["max_num_seqs"] > 1:
         if reference != "memfabric_gather_resident":
             raise ValueError("Device batch acceptance requires a measured same-batch resident reference")
-        validate_device_batch_evidence(plan, baseline.get("device_batch_evidence", []))
+        validate_device_batch_evidence(
+            plan, baseline.get("device_batch_evidence", []), topology=topology, decode_eager=options.decode_eager
+        )
+
+    if plan["max_num_seqs"] > 1 and (
+        topology["tensor_parallel_size"] > 1 or getattr(options, "require_mtp_acceptance", False)
+    ):
+        validate_batch_round_mapping(plan, baseline.get("device_batch_evidence", []), rounds)
     if getattr(options, "require_mtp_acceptance", False):
-        validate_mtp_acceptance(baseline.get("mtp_acceptance_evidence"), rounds)
+        validate_mtp_acceptance(baseline.get("mtp_acceptance_evidence"), rounds, topology=topology)
     if topology["tensor_parallel_size"] > 1:
         validate_tp_execution_evidence(baseline.get("tp_execution_evidence"), topology, rounds)
         if not options.decode_eager:
             validate_tp_native_replay_evidence(baseline.get("tp_native_replay_evidence"), topology, rounds)
+    if admission_enabled(options):
+        validate_admission_scope(options, plan, topology)
+        validate_admission_evidence(baseline.get("batch_admission_evidence"), rounds, topology, plan["max_num_seqs"])
     return baseline
 
 
@@ -536,12 +557,9 @@ def prepare(options):
         raise ValueError("P and D must use disjoint device groups")
     topology = parallel_topology(options)
     if topology["tensor_parallel_size"] > 1 and (
-        len(prefill_cards) != topology["tensor_parallel_size"]
-        or len(decode_cards) != topology["tensor_parallel_size"]
-        or options.mtp_tokens
-        or getattr(options, "max_num_seqs", 1) != 1
+        len(prefill_cards) != topology["tensor_parallel_size"] or len(decode_cards) != topology["tensor_parallel_size"]
     ):
-        raise ValueError("TP acceptance requires exactly one TP group per role, MTP0 and capacity 1")
+        raise ValueError("TP acceptance requires exactly one TP group per role")
     ports = [
         getattr(options, name)
         for name in (
@@ -570,12 +588,19 @@ def prepare(options):
     if "GlmMoeDsaForCausalLM" not in model.get("architectures", []):
         raise ValueError("This model runner requires a real GLM DSA checkpoint")
     plan = validate_request_lengths(options, model)
+    validate_admission_scope(options, plan, topology)
     if plan["client_concurrency"] == 2 and (len(prefill_cards) != 1 or len(decode_cards) != 1):
         raise ValueError("Ordered client queue scenarios currently require one device per role")
-    if plan["max_num_seqs"] > 1 and (len(prefill_cards) != 1 or len(decode_cards) != 1):
-        raise ValueError("Device batch acceptance requires one local P device and one local D device")
+    if plan["max_num_seqs"] > 1 and any(topology[f"{role}_data_parallel_size"] != 1 for role in ("prefill", "decode")):
+        raise ValueError("Device batch acceptance requires exactly one local TP group per role")
     if options.mtp_tokens not in (0, 3):
         raise ValueError("Supported validation stages are no MTP or MTP3")
+    if (
+        topology["tensor_parallel_size"] > 1
+        and options.mtp_tokens
+        and not getattr(options, "require_mtp_acceptance", False)
+    ):
+        raise ValueError("Multi-TP MTP3 acceptance requires --require-mtp-acceptance")
     if getattr(options, "require_mtp_acceptance", False) and not options.mtp_tokens:
         raise ValueError("require-mtp-acceptance requires actual MTP tokens")
     if options.mtp_tokens and not model.get("num_nextn_predict_layers"):
@@ -595,6 +620,7 @@ def prepare(options):
         "full_78_layer_model": model["num_hidden_layers"] == 78,
         "transport": "socket_mock_not_rdma",
         "snapshot_restore": False,
+        "acceptance_batch_admission": admission_enabled(options),
         "mtp_tokens": options.mtp_tokens,
         "decode_eager": options.decode_eager,
         "compilation_mode": decoder_compilation_mode(options),
@@ -632,6 +658,12 @@ def prepare(options):
             "from run_online_pd import install_online_audit\n"
             f"install_online_audit({role!r}, {str(run / role)!r})\n"
         )
+        if role == "decode" and admission_enabled(options):
+            with (boot / "sitecustomize.py").open("a") as stream:
+                stream.write(
+                    "from online_pd_admission import install_batch_admission\n"
+                    f"install_batch_admission({str(run / role)!r}, {plan['max_num_seqs']})\n"
+                )
         if role == "decode" and plan["max_num_seqs"] > 1:
             with (boot / "sitecustomize.py").open("a") as stream:
                 stream.write(
@@ -831,10 +863,17 @@ def run_batch_requests(options, run, baseline, plan):
                 "tokens_match": True,
                 "first_difference": None,
             }
-            if getattr(options, "require_mtp_acceptance", False):
+            if getattr(options, "require_mtp_acceptance", False) or getattr(options, "tensor_parallel_size", 1) > 1:
                 records[number].update(response_id=response.get("id"), choice_index=choice["index"])
         submissions.append(batch_submission(group, response))
-    evidence = attach_batch_steps(plan, submissions, read_batch_steps(run / "decode"))
+    evidence = attach_batch_steps(
+        plan,
+        submissions,
+        read_batch_steps(run / "decode"),
+        topology=parallel_topology(options),
+        run=run,
+        decode_eager=options.decode_eager,
+    )
     (run / "device-batch-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
     (run / "queue-evidence.json").write_text("[]\n")
     return records
@@ -1047,7 +1086,12 @@ def validate_prefetch_evidence(options, audits, *, run=None, rounds=None):
     if getattr(options, "tensor_parallel_size", 1) > 1 and any(enabled.values()):
         if run is None or rounds is None:
             raise RuntimeError("TP prefetch acceptance requires exact formal request and replay evidence")
-        rank_evidence = collect_prefetch_execution(options, audits, parallel_topology(options), run, rounds)
+        if getattr(options, "max_num_seqs", 1) > 1:
+            rank_evidence = collect_batch_prefetch_execution(
+                options, audits, parallel_topology(options), run, rounds, request_plan(options)
+            )
+        else:
+            rank_evidence = collect_prefetch_execution(options, audits, parallel_topology(options), run, rounds)
     return {
         "enabled": enabled,
         "prefetch_top_k": getattr(options, "prefetch_top_k", 2048),
@@ -1103,6 +1147,11 @@ def main():
     parser.add_argument("--prefetch-top-k", type=int, default=2048)
     parser.add_argument(
         "--request-scenarios", type=Path, help="Ordered explicit request lengths/tokens and client queue groups"
+    )
+    parser.add_argument(
+        "--batch-admission-barrier",
+        action="store_true",
+        help="Acceptance only: hold true KV-ready children until each complete local HTTP batch is ready",
     )
     parser.add_argument("--max-num-seqs", type=int, choices=(1, 2, 4), default=1, help="Local device sequence capacity")
     parser.add_argument(
@@ -1168,7 +1217,9 @@ def main():
             else None
         )
         mtp_acceptance = (
-            finish_mtp_acceptance(options, run, rounds, mtp_before) if options.require_mtp_acceptance else None
+            finish_mtp_acceptance(options, run, rounds, mtp_before, topology=config["parallel_topology"])
+            if options.require_mtp_acceptance
+            else None
         )
         cancel_probe = run_cancel_probe(options, run, send=post) if options.cancel_probe else None
         wait_for_clean_audits(run, topology=config["parallel_topology"])
@@ -1178,6 +1229,10 @@ def main():
         result = {
             "status": "passed",
             "scope": "real model with socket mock transport; not RDMA",
+            "acceptance_batch_admission": config["acceptance_batch_admission"],
+            "batch_admission_evidence": collect_batch_admission(
+                options, run, rounds, topology=config["parallel_topology"], plan=request_plan(options)
+            ),
             "full_78_layer_model": config["full_78_layer_model"],
             "rounds": rounds,
             "worker_audits": audits,
