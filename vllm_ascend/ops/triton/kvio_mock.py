@@ -9,7 +9,7 @@ descriptors must not overlap, except identical GETs of the same token/slot.
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["HOST_K", "HOST_V", "KEY_MR", "VALUE_MR"])
 def _plan(
     query,
     membership,
@@ -29,12 +29,12 @@ def _plan(
     PAGE_SIZE: tl.constexpr,
     HOT_TOKENS: tl.constexpr,
     HOST_PAGES: tl.constexpr,
-    HOST_K: tl.constexpr,
-    HOST_V: tl.constexpr,
+    HOST_K: tl.int64,
+    HOST_V: tl.int64,
     K_BYTES: tl.constexpr,
     V_BYTES: tl.constexpr,
-    KEY_MR: tl.constexpr,
-    VALUE_MR: tl.constexpr,
+    KEY_MR: tl.int64,
+    VALUE_MR: tl.int64,
     MAX_IO: tl.constexpr,
 ):
     # One planner owns the complete descriptor prefix. This deliberately avoids
