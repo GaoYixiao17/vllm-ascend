@@ -22,6 +22,8 @@ BUNDLE = Path(__file__).resolve().parent
 REPO = BUNDLE.parents[1]
 REPLAY_MAX_MODEL_LEN = 67584
 REPLAY_BLOCK_SIZE = 128
+# A5 host has eight cards; the historical A3 acceptance used sixteen.
+DP_SIZE = 8  # overridden by --dp-size
 REPLAY_TOPK = 2048
 REPLAY_STABLE_WINDOW = (80, 464)
 COUNTERS = (
@@ -98,9 +100,9 @@ def build_arguments(options):
         "--tensor-parallel-size",
         "1",
         "--data-parallel-size",
-        "16",
+        str(DP_SIZE),
         "--data-parallel-size-local",
-        "16",
+        str(DP_SIZE),
         "--api-server-count",
         "1",
         "--enable-expert-parallel",
@@ -119,9 +121,9 @@ def build_arguments(options):
         "--gpu-memory-utilization",
         str(options.memory_utilization),
         "--kv-cache-dtype",
-        "int8",
+        options.cache_dtype,
         "--attention-config",
-        json.dumps({"indexer_kv_dtype": "int8"}),
+        json.dumps({"indexer_kv_dtype": options.cache_dtype}),
         "--speculative-config",
         json.dumps({"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": True}),
         "--additional-config",
@@ -144,25 +146,27 @@ def build_arguments(options):
     return args, blocks
 
 
-def check_inputs(input_path, snapshot):
+def check_inputs(input_path, snapshot, main_layers):
     summary = json.loads((input_path / "capture_summary.json").read_text())
     manifest = json.loads((snapshot / "manifest.json").read_text())
     tokens = json.loads((input_path / "tokenize.json").read_text())["tokens"]
     assert len(tokens) == manifest["prompt_tokens"] == 65536
     assert summary["status"] == "captured_rank_consistency_passed"
     assert hashlib.sha256((input_path / "request.json").read_bytes()).hexdigest() == summary["request_sha256"]
-    assert len(manifest["layers"]) == 79
+    expected_layers = main_layers + 1
+    assert len(manifest["layers"]) == expected_layers, (len(manifest["layers"]), expected_layers)
     for layer in manifest["layers"]:
         assert (snapshot / layer["file"]).is_file(), layer["file"]
-    print("64K snapshot/input check passed: 79 layers, 65536 tokens", flush=True)
+    print(f"64K snapshot/input check passed: {expected_layers} layers, 65536 tokens", flush=True)
 
 
 def prepare(options):
     """Generate isolated worker hooks and record the exact launch and source."""
     run = options.output.resolve()
     model_config = json.loads((options.model / "config.json").read_text())
-    if model_config["num_hidden_layers"] != 78:
-        raise ValueError("This replay supports the full 78-layer GLM-5.2 checkpoint")
+    main_layers = int(model_config["num_hidden_layers"])
+    if main_layers <= 0:
+        raise ValueError(f"Invalid num_hidden_layers in model config: {main_layers}")
     args, blocks = build_arguments(options)
     run.mkdir(parents=True, exist_ok=False)
     config = {
@@ -172,7 +176,7 @@ def prepare(options):
         "capacity": options.local_bs,
         "num_gpu_blocks": blocks,
         "model": str(options.model.resolve()),
-        "main_layers": 78,
+        "main_layers": main_layers,
         "profile_ranks": getattr(options, "profile_ranks", [0]),
         "input": str(options.input.resolve()),
         "snapshot": str(options.snapshot.resolve()),
@@ -215,6 +219,8 @@ def prepare(options):
         launch.append(
             "export LD_LIBRARY_PATH=" + shlex.quote(str(options.binding_dir.resolve())) + ":${LD_LIBRARY_PATH:-}"
         )
+    if options.visible_devices:
+        launch.append("export ASCEND_RT_VISIBLE_DEVICES=" + shlex.quote(options.visible_devices))
     launch += [
         "export HCCL_BUFFSIZE=512 VLLM_PORT=55710 VLLM_DP_MASTER_PORT=55810 VLLM_NO_USAGE_STATS=1",
         "cd " + shlex.quote(str(REPO)),
@@ -262,6 +268,8 @@ def measure(run, config, label, profiling=False):
                 str(config["capacity"]),
                 "--run",
                 label,
+                "--dp-size",
+                str(DP_SIZE),
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -271,7 +279,7 @@ def measure(run, config, label, profiling=False):
     after = fetch(config["port"], "/metrics")
     (run / (label + "-metrics-after.txt")).write_bytes(after)
     result = json.loads((run / label / "summary.json").read_text())
-    assert result["completed"] == 16 * config["capacity"] and result["every_dp_reached_local_bs"]
+    assert result["completed"] == DP_SIZE * config["capacity"] and result["every_dp_reached_local_bs"]
     result["counters"] = {name: counter(after.decode(), name) - counter(before.decode(), name) for name in COUNTERS}
     print(label, result["mean_stable_tpot_ms"], flush=True)
     return result
@@ -306,6 +314,7 @@ def parse_profiles(folder, ranks):
 
 
 def main():
+    global DP_SIZE
     # Warmup and profiling are separate from the three measured decode rounds.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -326,6 +335,8 @@ def main():
     parser.add_argument("--memory-utilization", type=float, default=0.95)
     parser.add_argument("--num-gpu-blocks", type=int)
     parser.add_argument("--local-bs", type=int, default=10)
+    parser.add_argument("--dp-size", type=int, default=DP_SIZE, help="Data-parallel size (cards used)")
+    parser.add_argument("--visible-devices", help="ASCEND_RT_VISIBLE_DEVICES value, e.g. 6,7")
     parser.add_argument("--prefetch-indexshare-kv", action="store_true", help="Prefetch exact IndexShare follower KV")
     parser.add_argument(
         "--prefetch-hidden-states", action="store_true", help="Predict and prefetch the next group leader KV"
@@ -334,11 +345,20 @@ def main():
     parser.add_argument("--transfer-backend", choices=["memfabric", "kvio"], default="memfabric")
     parser.add_argument("--kvio-mock", action="store_true", help="Use descriptor-driven device copies; no network I/O")
     parser.add_argument("--enforce-eager", action="store_true", help="Disable target Graph capture")
+    parser.add_argument(
+        "--cache-dtype",
+        choices=["int8", "fp8"],
+        default="int8",
+        help="Packed C8 main/indexer KV dtype; both must match",
+    )
     options = parser.parse_args()
+    if options.dp_size <= 0:
+        parser.error("dp-size must be positive")
+    DP_SIZE = options.dp_size
     if len(set(options.profile_ranks)) != len(options.profile_ranks) or any(
-        rank not in range(16) for rank in options.profile_ranks
+        rank not in range(DP_SIZE) for rank in options.profile_ranks
     ):
-        parser.error("profile-ranks must be distinct DP ranks in [0, 15]")
+        parser.error(f"profile-ranks must be distinct DP ranks in [0, {DP_SIZE - 1}]")
     if options.local_bs <= 0 or not 0 < options.memory_utilization <= 1:
         parser.error("local-bs must be positive and memory-utilization must be in (0, 1]")
     if options.prefetch_hidden_states and not options.prefetch_indexshare_kv:
@@ -355,7 +375,7 @@ def main():
         assert options.binding_dir.is_dir(), options.binding_dir
     if options.snapshot is None:
         options.snapshot = Path(json.loads((options.input / "capture_summary.json").read_text())["snapshot"])
-    check_inputs(options.input, options.snapshot)
+    check_inputs(options.input, options.snapshot, int(json.loads((options.model / "config.json").read_text())["num_hidden_layers"]))
     run, config = prepare(options)
     print("Output:", run, flush=True)
     if options.prepare_only:
@@ -380,7 +400,7 @@ def main():
                     raise TimeoutError("Model startup timed out")
                 time.sleep(3)
         checks = list(run.glob("runtime-c8-dp*.json"))
-        assert len(checks) == 16
+        assert len(checks) == DP_SIZE
         assert all(json.loads(path.read_text())["enable_sparse_li_c8"] for path in checks)
         prefix = f"bs{options.local_bs}"
         measure(run, config, prefix + "-r0")
@@ -401,7 +421,7 @@ def main():
             "model": config["model"],
             "main_layers": config["main_layers"],
             "local_bs": options.local_bs,
-            "global_bs": 16 * options.local_bs,
+            "global_bs": DP_SIZE * options.local_bs,
             "prompt_tokens": 65536,
             "output_tokens": 512,
             "stable_token_window": list(REPLAY_STABLE_WINDOW),
@@ -413,13 +433,22 @@ def main():
             "graph_audit": audit,
             "prefetch": options.prefetch_hidden_states,
             "indexshare_prefetch": options.prefetch_indexshare_kv,
-            "tps_definition": "sum of per-request steady output token rates across 16 ranks",
+            "tps_definition": f"sum of per-request steady output token rates across {DP_SIZE} ranks",
             "transfer_backend": config["transfer_backend"],
             "kvio_mock": config["kvio_mock"],
             "execution_mode": "eager" if options.enforce_eager else "FULL_DECODE_ONLY",
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2))
-        subprocess.run([sys.executable, str(BUNDLE / "check_repeatability.py"), str(run)], check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(BUNDLE / "check_repeatability.py"),
+                str(run),
+                "--dp-size",
+                str(DP_SIZE),
+            ],
+            check=True,
+        )
         if not options.no_profile:
             measure(run, config, prefix + "-profile", profiling=True)
     finally:
@@ -462,7 +491,7 @@ def main():
             check=True,
         )
     if options.kvio_mock:
-        audits = [json.loads((run / f"kvio-mock-dp{rank}.json").read_text()) for rank in range(16)]
+        audits = [json.loads((run / f"kvio-mock-dp{rank}.json").read_text()) for rank in range(DP_SIZE)]
         assert all(
             row["mock"] is True and row["online_pd"] is False and row["stats"]["gather_calls"] > 0 for row in audits
         )

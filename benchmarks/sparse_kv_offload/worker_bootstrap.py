@@ -34,7 +34,8 @@ def patch(module):
             indexer = self._indexer_tensors[i]
             if indexer is not None:
                 enabled = c.is_sparse_li_c8_layer(name)
-                assert str(indexer.dtype) == ("torch.int8" if enabled else "torch.bfloat16"), (
+                expected = ("torch.int8", "torch.float8_e4m3fn") if enabled else ("torch.bfloat16",)
+                assert str(indexer.dtype) in expected, (
                     name,
                     indexer.dtype,
                     enabled,

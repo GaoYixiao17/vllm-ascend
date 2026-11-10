@@ -460,7 +460,7 @@ def _prepare_tail_pages(
                 host_block = tl.load(host_table + req * TABLE_STRIDE + logical)
                 hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
                 col = tl.arange(0, BLOCK)
-                host = tl.cast(host_address, tl.pointer_type(cache.dtype.element_ty))
+                host = tl.load(host_address).to(tl.pointer_type(cache.dtype.element_ty))
                 for chunk in range(tl.cdiv(PAGE * DIM, BLOCK)):
                     offset = chunk * BLOCK + col
                     mask = (offset < PAGE * DIM) & (logical * PAGE + offset // DIM < initial)
@@ -502,10 +502,19 @@ def prepare_tail_pages(
     *,
     host_address=None,
 ):
-    """Admit/rotate clean pages and reserve this step's ordered KV writes."""
+    """Admit/rotate clean pages and reserve this step's ordered KV writes.
+
+    ``host_address`` must be a one-element int64 device tensor holding the Host
+    pool address. A5's bishengir cannot lower ``hivm.hir.pointer_cast`` of a
+    runtime i64 scalar, so the address has to arrive as device memory.
+    """
+    if host_address is None:
+        host_address = torch.tensor([host.data_ptr()], dtype=torch.int64, device=cache.device)
+    elif isinstance(host_address, int):
+        host_address = torch.tensor([host_address], dtype=torch.int64, device=cache.device)
     _prepare_tail_pages[(getattr(metadata, "num_decodes", metadata.cum_query_lens.numel()), 2)](
         cache,
-        host.data_ptr() if host_address is None else host_address,
+        host_address,
         metadata.req_ids_tensor,
         metadata.seq_lens,
         metadata.cum_query_lens,
@@ -526,7 +535,11 @@ def prepare_tail_pages(
         metadata.block_table,
         publish,
         2048,
-        debug=True,
+        # A5 bishengir crashes in ConvertLinalgRToBinary when lowering
+        # tt.assert, and the frontend emits one for every int32 add/sub/mul
+        # overflow check. The same condition is already recorded in ``errors``.
+        debug=False,
+        sanitize_overflow=False,
     )
 
 
@@ -671,8 +684,9 @@ def _resident_plan_inputs(
 def resident_plan_inputs(topk, membership, pool_table, control_offset):
     """Convert a completed compact Gather plan to ordinary paged SFA inputs.
 
-    The device assertions intentionally run in debug mode without CPU reads or
-    stream synchronization, including during ACLGraph capture/replay.
+    The device assertions are disabled because A5 bishengir crashes in
+    ConvertLinalgRToBinary when lowering ``tt.assert``; an unresolved miss then
+    surfaces as an out-of-range route instead of a device trap.
     """
     if topk.ndim != 2 or membership.shape != (topk.shape[0], 1, control_offset + 16):
         raise ValueError("Resident SFA requires matching TopK and complete ready plan rows")
@@ -692,6 +706,7 @@ def resident_plan_inputs(topk, membership, pool_table, control_offset):
         pool_table.shape[1],
         pool_table.shape[0],
         triton.next_power_of_2(topk.shape[1]),
-        debug=True,
+        debug=False,
+        sanitize_overflow=False,
     )
     return indices, table

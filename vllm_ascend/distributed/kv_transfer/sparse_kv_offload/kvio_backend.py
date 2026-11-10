@@ -282,9 +282,15 @@ class KVIOBackend:
             else:
                 if block_ids.ndim != 1 or block_ids.numel() != source.shape[0]:
                     raise ValueError("KVIO snapshot block IDs must match the payload block count")
-                destination.index_copy_(
-                    0, block_ids.to(device=destination.device, dtype=torch.int64), source.to(destination.device)
-                )
+                index = block_ids.to(device=destination.device, dtype=torch.int64)
+                if destination.dtype == torch.float8_e4m3fn:
+                    # NPU index_copy has no fp8 kernel; copy the raw bytes.
+                    # ``.to(torch.int8)`` would convert values, so reinterpret.
+                    destination.view(torch.int8).index_copy_(
+                        0, index, source.to(destination.device).view(torch.int8)
+                    )
+                else:
+                    destination.index_copy_(0, index, source.to(destination.device))
 
     def gather(
         self,

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from stream_response import read_stream
 
-DP_SIZE = 16
+DP_SIZE = 8
 PROMPT_TOKENS = 65536
 STABLE_WINDOW = (80, 464)
 MIN_STABLE_TOKENS = (STABLE_WINDOW[1] - STABLE_WINDOW[0]) // 2
@@ -54,6 +54,7 @@ def measure_full_batch(completed):
 
 
 def main():
+    global DP_SIZE
     # Keep restoration/queueing outside the stable streamed-token interval.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -61,7 +62,9 @@ def main():
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--local-bs", type=int, required=True)
     parser.add_argument("--run", required=True)
+    parser.add_argument("--dp-size", type=int, default=DP_SIZE)
     options = parser.parse_args()
+    DP_SIZE = options.dp_size
     output = options.output_root / options.run
     output.mkdir(exist_ok=False)
 
@@ -84,6 +87,7 @@ def main():
         max_tokens=512,
         ignore_eos=True,
         stream=True,
+        stream_options={"include_usage": True},
         return_token_ids=True,
         kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": False},
     )

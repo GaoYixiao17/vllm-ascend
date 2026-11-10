@@ -61,7 +61,10 @@ class KVIOMockSnapshotWorker:
             self._indexer_tensors.append(indexer)
             self._indexer_scale_tensors.append(scale)
             enabled = config.is_sparse_li_c8_layer(name)
-            assert str(indexer.dtype) == ("torch.int8" if enabled else "torch.bfloat16")
+            expected = (
+                ("torch.int8", "torch.float8_e4m3fn") if enabled else ("torch.bfloat16",)
+            )
+            assert str(indexer.dtype) in expected, (str(indexer.dtype), expected)
             assert not enabled or scale is not None
             rows.append({"layer": name, "c8": enabled, "dtype": str(indexer.dtype), "shape": list(indexer.shape)})
         rank = self.vllm_config.parallel_config.data_parallel_rank
@@ -90,7 +93,12 @@ class KVIOMockSnapshotWorker:
             if not self._staged_restored:
                 for source, destination in zip((payload["k"], payload.get("v")), backend.remote_caches(layer["layer"])):
                     if source is not None:
-                        restored = destination.index_select(0, rows.to(destination.device)).cpu()
+                        if destination.dtype == torch.float8_e4m3fn:
+                            # NPU index_select has no fp8 kernel; compare raw bytes.
+                            restored = destination.view(torch.int8).index_select(0, rows.to(destination.device)).cpu()
+                            source = source.view(torch.int8)
+                        else:
+                            restored = destination.index_select(0, rows.to(destination.device)).cpu()
                         assert torch.equal(restored, source), (layer["layer"], "KVIO remote readback mismatch")
         self.write_audit()
 

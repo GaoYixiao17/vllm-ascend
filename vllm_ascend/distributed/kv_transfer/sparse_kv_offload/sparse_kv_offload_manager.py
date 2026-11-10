@@ -149,10 +149,10 @@ def allocate_kv_offload_topk_buffer_pair(
         )
         max_num_topk_rows = vllm_config.scheduler_config.max_num_seqs
     cache_dtype = torch.bfloat16
-    if vllm_config.cache_config.cache_dtype == "int8":
+    if vllm_config.cache_config.cache_dtype in ("int8", "fp8"):
         k_dim = get_sfa_qsfa_packed_head_dim(k_dim, v_dim)
         v_dim = 0
-        cache_dtype = torch.int8
+        cache_dtype = torch.int8 if vllm_config.cache_config.cache_dtype == "int8" else torch.float8_e4m3fn
     topk_buffer_k_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * k_dim * cache_dtype.itemsize
     topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * cache_dtype.itemsize
     # NOTE make sure to allocate k+v together and split them after allocate.
@@ -790,10 +790,10 @@ class SparseKVOffloadManager:
     def _restore_offload_tensor(self, ptr, shape, dtype):
         if shape[-1] == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
-        if dtype == torch.int8:
+        if dtype in (torch.int8, torch.float8_e4m3fn):
             if shape[-1] % 2:
                 raise ValueError("Packed C8 row must have an even byte size")
-            return self._restore_bfloat16_tensor(ptr, [*shape[:-1], shape[-1] // 2]).view(torch.int8)
+            return self._restore_bfloat16_tensor(ptr, [*shape[:-1], shape[-1] // 2]).view(dtype)
         return self._restore_bfloat16_tensor(ptr, shape)
 
     def _restore_bfloat16_tensor(self, ptr: int, shape: list[int]) -> torch.Tensor:
@@ -1062,9 +1062,9 @@ class SparseKVOffloadManager:
         head_dim_v = self.topk_buffers_v[0].size(-1)
         dtype = self.topk_buffers_k[0].dtype
         assert kv_head_num == 1, "Sparse KV offload only support sfa(mla)"
-        if dtype not in (torch.bfloat16, torch.int8):
-            raise ValueError("Sparse offload requires BF16 or packed INT8 main KV")
-        if dtype == torch.int8 and (
+        if dtype not in (torch.bfloat16, torch.int8, torch.float8_e4m3fn):
+            raise ValueError("Sparse offload requires BF16 or packed INT8/FP8 main KV")
+        if dtype in (torch.int8, torch.float8_e4m3fn) and (
             self.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or head_dim_v != 0
         ):
             raise ValueError("Packed C8 offload requires NPU Lookup and one packed main tensor")
@@ -1484,6 +1484,9 @@ class SparseKVOffloadManager:
                 address_options = {}
                 if getattr(self, "kvio_backend", None) is not None and self.tp_size > 1:
                     address_options["host_address"] = self.kvio_backend.remote_address(layer_name, plane)
+                # Packed FP8 is payload here: preserve every byte in tail copies.
+                if cache.dtype == torch.float8_e4m3fn:
+                    cache, host = cache.view(torch.int8), host.view(torch.int8)
                 # Track both C16 planes independently: neither may reuse a
                 # dirty page before its complete payload has reached Host.
                 prepare_tail_pages(
@@ -1530,7 +1533,11 @@ class SparseKVOffloadManager:
                 self.tail_confirmed,
                 sampled_token_ids,
                 common.num_decodes,
-                self.topk_buffers_k[0],
+                (
+                    self.topk_buffers_k[0].view(torch.int8)
+                    if self.topk_buffers_k[0].dtype == torch.float8_e4m3fn
+                    else self.topk_buffers_k[0]
+                ),
                 self.topk_buffers_v[0].shape[-1],
                 self.block_size,
                 self.tp_rank == 0,
@@ -2326,10 +2333,8 @@ def init_sparse_kv_offload_manager(
     global _SPARSE_KV_OFFLOAD_MANAGER
     if _SPARSE_KV_OFFLOAD_MANAGER is None:
         device_type = get_ascend_device_type()
-        if device_type != AscendDeviceType.A3 and not (
-            device_type == AscendDeviceType.A5 and sparse_kv_offload_config.lookup_backend == "fused_lookup_update"
-        ):
-            raise RuntimeError("Sparse KV offload requires A3, or A5 with fused_lookup_update")
+        if device_type not in (AscendDeviceType.A3, AscendDeviceType.A5):
+            raise RuntimeError("Sparse KV offload requires A3 or A5")
         _SPARSE_KV_OFFLOAD_MANAGER = SparseKVOffloadManager(
             vllm_config,
             kv_cache_config,

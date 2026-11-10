@@ -21,6 +21,21 @@ static ge::graphStatus Tiling(gert::TilingContext *context) {
         kBytes <= 0 || kBytes > 4096 || vBytes < 0 || vBytes > 4096 || attr(7) <= 0) {
         return ge::GRAPH_FAILED;
     }
+    // ---- UB 数据通路：描述符上限与 hash 表容量 ----
+    // hash 表用偶数 key（key = 2*(i+1)）直接寻址，容量必须是 2 的幂且能容纳
+    // 全部 key 且不碰元数据槽 capacity-1，故取 4*maxIo 行（= 8*maxIo 个 int64）。
+    const int64_t maxIo = attr(8), keyMrId = attr(9), valueMrId = attr(10);
+    const auto *ioNums = context->GetInputShape(6);
+    const auto *hashTable = context->GetInputShape(11);
+    if (maxIo <= 0 || (maxIo & (maxIo - 1)) || keyMrId < 0 || valueMrId < 0 ||
+        keyMrId == valueMrId || !ioNums || ioNums->GetStorageShape().GetShapeSize() != 2 ||
+        !hashTable || hashTable->GetStorageShape().GetShapeSize() != 8 * maxIo) {
+        return ge::GRAPH_FAILED;
+    }
+    for (uint32_t index = 7; index <= 10; ++index) {
+        const auto *shape = context->GetInputShape(index);
+        if (!shape || shape->GetStorageShape().GetShapeSize() != maxIo) { return ge::GRAPH_FAILED; }
+    }
     DsaKvGatherTilingData data;
     data.set_rows(rows); data.set_control(control);
     data.set_columns(table->GetStorageShape().GetDim(1));
@@ -28,6 +43,9 @@ static ge::graphStatus Tiling(gert::TilingContext *context) {
     data.set_kBytes(kBytes); data.set_vBytes(vBytes);
     data.set_hotTokens(context->GetInputShape(4)->GetStorageShape().GetShapeSize() / kBytes);
     data.set_hostK(attr(0)); data.set_hostV(attr(1));
+    data.set_maxIo(static_cast<uint32_t>(maxIo));
+    data.set_keyMrId(static_cast<uint32_t>(keyMrId));
+    data.set_valueMrId(static_cast<uint32_t>(valueMrId));
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     context->SetBlockDim(std::min({static_cast<uint32_t>(rows * 8), platform.GetCoreNumAiv(), static_cast<uint32_t>(attr(7))}));
     context->SetTilingKey(0);

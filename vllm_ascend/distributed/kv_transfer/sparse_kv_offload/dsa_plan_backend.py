@@ -486,7 +486,7 @@ class DsaPlanBackend:
         membership = membership.unsqueeze(1)
         block_status = self.npu_fused_block_status[:tokens]
         resident_layout = None
-        if self.topk_buffers_k[0].dtype == torch.int8:
+        if self.topk_buffers_k[0].dtype in (torch.int8, torch.float8_e4m3fn):
             # C8 derives slots and direct pool addressing from membership.
             resident_layout = (None, self.npu_block_table[:tokens], self.npu_qsfa_cache_lengths[:tokens])
         plan = DsaPlan(
@@ -615,7 +615,7 @@ class DsaPlanBackend:
             query_info[6],
         )
         plan.query_count = query_count
-        if self.topk_buffers_k[0].dtype == torch.int8:
+        if self.topk_buffers_k[0].dtype in (torch.int8, torch.float8_e4m3fn):
             plan.resident_layout = (mapped.unsqueeze(1), query_table, self.npu_qsfa_cache_lengths[:tokens])
         plans[group[0]] = plan
         return plan

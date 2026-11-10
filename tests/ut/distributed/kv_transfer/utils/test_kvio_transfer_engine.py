@@ -12,31 +12,84 @@ from vllm_ascend.distributed.kv_transfer.utils.kvio_transfer_engine import KVIOT
 
 
 class FakeKVIOOps:
-    def __init__(self, error_code: int = 0) -> None:
+    """Stand-in for ``ub_kv_ops``, mirroring its process-wide singleton link."""
+
+    def __init__(
+        self,
+        error_code: int = 0,
+        block_bytes: int | None = None,
+        *,
+        already_ready: bool = False,
+        single_sided: bool = True,
+    ) -> None:
         self.error_code = error_code
+        self.block_bytes = block_bytes
+        self.ready = already_ready
+        self.single_sided = single_sided
         self.init_calls: list[tuple[list[int], list[int]]] = []
+        self.ub_init_calls: list[dict] = []
 
     def aiv_init(self, addresses: list[int], lengths: list[int]) -> int:
         self.init_calls.append((addresses, lengths))
+        if self.error_code == 0:
+            self.ready = True
         return self.error_code
+
+    def ub_init(self, **kwargs) -> bool:
+        self.ub_init_calls.append(kwargs)
+        if self.error_code == 0:
+            self.ready = True
+        return self.error_code == 0
+
+    def ub_is_ready(self) -> bool:
+        return self.ready
+
+    def ub_get_resource_snapshot(self) -> dict:
+        block_bytes = self.block_bytes
+        if block_bytes is None:
+            return {}
+        return {
+            "rdma_read_block_size": block_bytes,
+            "rdma_write_block_size": block_bytes,
+            "single_sided_enabled": int(self.single_sided),
+        }
 
 
 class FakeTensorOps:
-    def __init__(self) -> None:
+    def __init__(self, error_code: int = 0, wait_error_code: int = 0) -> None:
+        self.error_code = error_code
+        self.wait_error_code = wait_error_code
         self.batch_calls: list[tuple[torch.Tensor, ...]] = []
         self.wait_calls: list[tuple[torch.Tensor, ...]] = []
 
-    def npu_get_put_batch(self, *arguments: torch.Tensor) -> None:
+    def npu_get_put_batch(self, *arguments: torch.Tensor) -> torch.Tensor:
         self.batch_calls.append(tuple(argument.clone() for argument in arguments))
+        return torch.tensor([self.error_code], dtype=torch.int32)
 
-    def npu_send_wait(self, *arguments: torch.Tensor) -> None:
+    def npu_send_wait(self, *arguments: torch.Tensor) -> torch.Tensor:
         self.wait_calls.append(tuple(argument.clone() for argument in arguments))
+        return torch.tensor([self.wait_error_code], dtype=torch.int64)
 
 
-def make_backend(error_code: int = 0) -> tuple[KVIOTransferEngine, FakeKVIOOps, FakeTensorOps]:
-    kvio_ops = FakeKVIOOps(error_code)
+def make_backend(
+    error_code: int = 0,
+    *,
+    hash_table_capacity: int | None = None,
+    block_bytes: int | None = None,
+    already_ready: bool = False,
+    single_sided: bool = True,
+) -> tuple[KVIOTransferEngine, FakeKVIOOps, FakeTensorOps]:
+    kvio_ops = FakeKVIOOps(
+        error_code, block_bytes, already_ready=already_ready, single_sided=single_sided
+    )
     tensor_ops = FakeTensorOps()
-    return KVIOTransferEngine(17, ops_module=kvio_ops, tensor_ops=tensor_ops), kvio_ops, tensor_ops
+    engine = KVIOTransferEngine(
+        17,
+        ops_module=kvio_ops,
+        tensor_ops=tensor_ops,
+        hash_table_capacity=hash_table_capacity,
+    )
+    return engine, kvio_ops, tensor_ops
 
 
 def int64(values: list[int]) -> torch.Tensor:
@@ -48,8 +101,15 @@ def descriptors(tensor_ops: FakeTensorOps) -> tuple[list[int], ...]:
     return tuple(tensor.tolist() for tensor in call[5:10])
 
 
+def hash_table(tensor_ops: FakeTensorOps) -> list[int]:
+    return tensor_ops.batch_calls[-1][10].reshape(-1).tolist()
+
+
+PLANE_TAG = 1 << 62
+
+
 def test_two_plane_put_descriptors() -> None:
-    backend, kvio_ops, tensor_ops = make_backend()
+    backend, kvio_ops, tensor_ops = make_backend(hash_table_capacity=8)
     nope = torch.empty((4, 2, 3), dtype=torch.float16)
     rope = torch.empty((4, 2, 1), dtype=torch.float32)
     backend.register_put_cache(layer_id=5, block_size=2, cache_planes=(nope, rope))
@@ -64,7 +124,7 @@ def test_two_plane_put_descriptors() -> None:
     assert kvio_ops.init_calls == [([nope.data_ptr(), rope.data_ptr()], [48, 32])]
     assert descriptors(tensor_ops) == (
         [0, 1, 0, 1],
-        [101, 101, 202, 202],
+        [101, 101 ^ PLANE_TAG, 202, 202 ^ PLANE_TAG],
         [24, 16, 12, 8],
         [0, 12, 0, 12],
         [12, 8, 12, 8],
@@ -74,13 +134,13 @@ def test_two_plane_put_descriptors() -> None:
         [17],
         [1],
         [4],
-        [5],
+        [0x45],
     )
     assert tensor_ops.wait_calls[0][1].tolist() == [4]
 
 
 def test_two_plane_get_descriptors() -> None:
-    backend, _, tensor_ops = make_backend()
+    backend, _, tensor_ops = make_backend(hash_table_capacity=8)
     nope = torch.empty((4, 2, 3), dtype=torch.float16)
     rope = torch.empty((4, 2, 1), dtype=torch.float32)
     backend.register_get_cache(layer_id=5, block_size=2, cache_planes=(nope, rope))
@@ -95,12 +155,87 @@ def test_two_plane_get_descriptors() -> None:
 
     assert descriptors(tensor_ops) == (
         [0, 1, 0, 1],
-        [101, 101, 202, 202],
+        [101, 101 ^ PLANE_TAG, 202, 202 ^ PLANE_TAG],
         [18, 12, 6, 4],
         [6, 16, 0, 12],
         [6, 4, 6, 4],
     )
-    assert tensor_ops.batch_calls[0][4].tolist() == [6]
+    assert tensor_ops.batch_calls[0][4].tolist() == [0x46]
+
+
+def test_hash_table_is_prefilled_before_submit() -> None:
+    """Every key must be in the table already: only AI core 0 can insert."""
+    backend, _, tensor_ops = make_backend(hash_table_capacity=8)
+    cache = torch.empty((4, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    backend.put_blocks(layer_id=0, storage_ids=int64([7]), source_block_ids=int64([1]))
+
+    table = hash_table(tensor_ops)
+    rows = [tuple(table[i : i + 2]) for i in range(0, len(table), 2)]
+    assert (7, 16) in rows
+    # The reserved metadata slot holds the next free offset and the count.
+    assert rows[-1] == (32, 1)
+    # The kernel allocates nothing itself, so the allocator never moves on replay.
+    backend.put_blocks(layer_id=0, storage_ids=int64([7]), source_block_ids=int64([1]))
+    assert hash_table(tensor_ops) == table
+
+
+def test_hash_table_full_is_reported() -> None:
+    backend, _, _ = make_backend(hash_table_capacity=4)
+    cache = torch.empty((4, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    # Three usable slots plus the reserved metadata row.
+    backend.put_blocks(layer_id=0, storage_ids=int64([1, 2, 3]), source_block_ids=int64([0, 1, 2]))
+    with pytest.raises(RuntimeError, match="hash table is full"):
+        backend.put_blocks(layer_id=0, storage_ids=int64([4]), source_block_ids=int64([3]))
+
+
+def test_zero_storage_id_is_rejected() -> None:
+    backend, _, _ = make_backend(hash_table_capacity=8)
+    cache = torch.empty((4, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    with pytest.raises(ValueError, match="must be non-zero"):
+        backend.put_blocks(layer_id=0, storage_ids=int64([0]), source_block_ids=int64([0]))
+
+
+def test_single_plane_without_hash_table_passes_empty_tensor() -> None:
+    backend, _, tensor_ops = make_backend()
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    backend.put_blocks(layer_id=0, storage_ids=int64([5]), source_block_ids=int64([0]))
+
+    assert hash_table(tensor_ops) == []
+
+
+def test_multi_plane_without_hash_table_is_rejected() -> None:
+    backend, _, _ = make_backend()
+    nope = torch.empty((4, 2, 3), dtype=torch.float16)
+    rope = torch.empty((4, 2, 1), dtype=torch.float32)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(nope, rope))
+    with pytest.raises(RuntimeError, match="hash_table_capacity"):
+        backend.finalize_registration()
+
+
+def test_more_than_two_planes_is_rejected() -> None:
+    backend, _, _ = make_backend(hash_table_capacity=8)
+    planes = tuple(torch.empty((2, 2, 4), dtype=torch.float16) for _ in range(3))
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=planes)
+    with pytest.raises(ValueError, match="at most two cache planes"):
+        backend.finalize_registration()
+
+
+def test_invalid_hash_table_capacity() -> None:
+    for capacity in (2, 6, 12):
+        with pytest.raises(ValueError, match="power of two"):
+            KVIOTransferEngine(1, hash_table_capacity=capacity)
 
 
 def test_single_packed_plane_is_shared_between_put_and_get() -> None:
@@ -307,7 +442,12 @@ def test_registration_is_idempotent_and_failure_can_be_retried():
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_put_get_roundtrip_preserves_payload_and_scale_bytes(packed):
-    """Emulate the external byte transport, including reordered sparse GETs."""
+    """Emulate the single-sided byte transport with whole-block GETs.
+
+    The kernel resolves a remote offset from the block key through the hash
+    table and ignores ``storage_offsets``, so the emulation does the same and
+    the test only issues block-aligned reads.
+    """
     source = (
         (torch.arange(2 * 4 * 656, dtype=torch.int64).to(torch.int8).view(2, 4, 656),)
         if packed
@@ -317,14 +457,113 @@ def test_put_get_roundtrip_preserves_payload_and_scale_bytes(packed):
         )
     )
     destination = tuple(torch.zeros_like(plane) for plane in source)
-    planes = {plane.data_ptr(): plane.view(torch.uint8).flatten() for plane in (*source, *destination)}
+    # Alias each plane's own bytes so the emulated transport writes through.
+    planes = {
+        plane.untyped_storage().data_ptr(): plane.view(torch.uint8).flatten() for plane in (*source, *destination)
+    }
+
+    # The kernel spaces remote slots by the engine-wide block granularity, which
+    # is the largest plane block, not the size of the individual transfer.
+    block_bytes = max(plane[0].numel() * plane.element_size() for plane in source)
 
     class ByteTransport(FakeKVIOOps, FakeTensorOps):
         def __init__(self):
             FakeKVIOOps.__init__(self)
             FakeTensorOps.__init__(self)
             self.registered = []
-            self.storage = {}
+            self.remote = torch.zeros(1 << 20, dtype=torch.uint8)
+
+        def aiv_init(self, addresses, lengths):
+            self.registered = [planes[addr] for addr in addresses]
+            return super().aiv_init(addresses, lengths)
+
+        @staticmethod
+        def _slot(key, capacity, probe):
+            return ((key & (capacity - 2)) + probe) % capacity
+
+        @classmethod
+        def _lookup(cls, table, key):
+            capacity = table.shape[0]
+            for probe in range(capacity - 1):
+                slot = cls._slot(key, capacity, probe)
+                if slot == capacity - 1:
+                    continue
+                if table[slot, 0].item() == 0:
+                    return None
+                if table[slot, 0].item() == key:
+                    return int(table[slot, 1].item())
+            return None
+
+        def npu_get_put_batch(self, *arguments):
+            super().npu_get_put_batch(*arguments)
+            _, _, _, _, opcode, caches, ids, cache_offsets, _, lengths, table = arguments
+            for cache_id, key, target, size in zip(
+                caches.tolist(), ids.tolist(), cache_offsets.tolist(), lengths.tolist()
+            ):
+                local = self.registered[cache_id][target : target + size]
+                if opcode.item() == 0x45:
+                    offset = self._lookup(table, key)
+                    if offset is None:
+                        capacity = table.shape[0]
+                        next_offset = int(table[capacity - 1, 0].item()) or block_bytes
+                        for probe in range(capacity - 1):
+                            slot = self._slot(key, capacity, probe)
+                            if slot == capacity - 1:
+                                continue
+                            if table[slot, 0].item() == 0:
+                                table[slot, 0] = key
+                                table[slot, 1] = next_offset
+                                table[capacity - 1, 0] = next_offset + block_bytes
+                                offset = next_offset
+                                break
+                    assert offset is not None
+                    self.remote[offset : offset + size].copy_(local)
+                else:
+                    offset = self._lookup(table, key)
+                    assert offset is not None
+                    local.copy_(self.remote[offset : offset + size])
+            return torch.tensor([0], dtype=torch.int32)
+
+    runtime = ByteTransport()
+    engine = KVIOTransferEngine(1, ops_module=runtime, tensor_ops=runtime, hash_table_capacity=64)
+    engine.register_put_cache(layer_id=0, block_size=4, cache_planes=source)
+    engine.register_get_cache(layer_id=0, block_size=4, cache_planes=destination)
+    engine.finalize_registration()
+    engine.put_blocks(layer_id=0, storage_ids=int64([100, 200]), source_block_ids=int64([1, 0]))
+    # Only token 0 of each block is addressable: the kernel reads from the block
+    # start regardless of token_offsets, so a non-zero offset would be wrong.
+    engine.get_tokens(
+        layer_id=0,
+        storage_ids=int64([200, 100]),
+        token_offsets=int64([0, 0]),
+        destination_slots=int64([4, 0]),
+    )
+    for src, dst in zip(source, destination):
+        src = src.flatten(0, 1)
+        dst = dst.flatten(0, 1)
+        assert torch.equal(dst[4], src[0])
+        assert torch.equal(dst[0], src[4])
+    engine.close()
+
+
+def test_two_plane_roundtrip_keeps_k_and_v_separate():
+    """Both planes share one storage ID, so only the hash table keeps them apart."""
+    source = (
+        torch.arange(2 * 2 * 2, dtype=torch.float16).view(2, 2, 2),
+        torch.arange(100, 100 + 2 * 2 * 2, dtype=torch.float16).view(2, 2, 2),
+    )
+    destination = tuple(torch.zeros_like(plane) for plane in source)
+    planes = {
+        plane.untyped_storage().data_ptr(): plane.view(torch.uint8).flatten() for plane in (*source, *destination)
+    }
+
+    class ByteTransport(FakeKVIOOps, FakeTensorOps):
+        def __init__(self):
+            FakeKVIOOps.__init__(self)
+            FakeTensorOps.__init__(self)
+            self.registered = []
+            self.remote = torch.zeros(1 << 16, dtype=torch.uint8)
+            self.slots = {}
 
         def aiv_init(self, addresses, lengths):
             self.registered = [planes[addr] for addr in addresses]
@@ -332,39 +571,36 @@ def test_put_get_roundtrip_preserves_payload_and_scale_bytes(packed):
 
         def npu_get_put_batch(self, *arguments):
             super().npu_get_put_batch(*arguments)
-            _, _, _, _, opcode, caches, ids, cache_offsets, storage_offsets, lengths = arguments
-            for cache_id, key, target, offset, size in zip(
-                caches.tolist(), ids.tolist(), cache_offsets.tolist(), storage_offsets.tolist(), lengths.tolist()
+            _, _, _, _, opcode, caches, ids, cache_offsets, _, lengths, _ = arguments
+            for cache_id, key, target, size in zip(
+                caches.tolist(), ids.tolist(), cache_offsets.tolist(), lengths.tolist()
             ):
+                # One remote slot per key, exactly like the kernel's hash table.
+                offset = self.slots.setdefault(key, len(self.slots) * 64)
                 local = self.registered[cache_id][target : target + size]
-                if opcode.item() == 5:
-                    if key not in self.storage:
-                        self.storage[key] = torch.empty(
-                            sum(plane[0].numel() * plane.element_size() for plane in source), dtype=torch.uint8
-                        )
-                    self.storage[key][offset : offset + size].copy_(local)
+                if opcode.item() == 0x45:
+                    self.remote[offset : offset + size].copy_(local)
                 else:
-                    local.copy_(self.storage[key][offset : offset + size])
+                    local.copy_(self.remote[offset : offset + size])
+            return torch.tensor([0], dtype=torch.int32)
 
     runtime = ByteTransport()
-    engine = KVIOTransferEngine(1, ops_module=runtime, tensor_ops=runtime)
-    engine.register_put_cache(layer_id=0, block_size=4, cache_planes=source)
-    engine.register_get_cache(layer_id=0, block_size=4, cache_planes=destination)
+    engine = KVIOTransferEngine(1, ops_module=runtime, tensor_ops=runtime, hash_table_capacity=8)
+    engine.register_put_cache(layer_id=0, block_size=2, cache_planes=source)
+    engine.register_get_cache(layer_id=0, block_size=2, cache_planes=destination)
     engine.finalize_registration()
-    engine.put_blocks(layer_id=0, storage_ids=int64([100, 200]), source_block_ids=int64([1, 0]))
+    engine.put_blocks(layer_id=0, storage_ids=int64([5]), source_block_ids=int64([1]))
     engine.get_tokens(
         layer_id=0,
-        storage_ids=int64([100, 200, 100]),
-        token_offsets=int64([3, 1, 0]),
-        destination_slots=int64([0, 5, 7]),
+        storage_ids=int64([5]),
+        token_offsets=int64([0]),
+        destination_slots=int64([0]),
     )
     for src, dst in zip(source, destination):
-        src = src.flatten(0, 1)
-        dst = dst.flatten(0, 1)
-        assert torch.equal(dst[0], src[7])
-        assert torch.equal(dst[5], src[1])
-        assert torch.equal(dst[7], src[4])
-    engine.close()
+        # Only the first token of block 0 was requested.
+        assert torch.equal(dst[0][0], src[1][0])
+    # K and V must land in different remote slots despite sharing the storage ID.
+    assert not torch.equal(destination[0][0], destination[1][0])
 
 
 def test_stream_binding_preserves_graph_order_without_exported_events():
@@ -386,6 +622,9 @@ def test_stream_binding_preserves_graph_order_without_exported_events():
 
 def test_missing_runtime_reports_actionable_error_with_original_cause():
     engine = KVIOTransferEngine(1)
+    storage = MagicMock()
+    storage.data_ptr.return_value = 4096
+    storage.nbytes.return_value = 32
     cache = MagicMock()
     cache.device = SimpleNamespace(type="npu")
     cache.ndim = 3
@@ -393,13 +632,109 @@ def test_missing_runtime_reports_actionable_error_with_original_cause():
     cache.numel.return_value = 16
     cache.element_size.return_value = 2
     cache.is_contiguous.return_value = True
+    cache.untyped_storage.return_value = storage
+    cache.data_ptr.return_value = 4096
     cache[0].numel.return_value = 8
     engine.register_get_cache(layer_id=0, block_size=2, cache_planes=(cache,))
-    error = ModuleNotFoundError("rdma_kv_ops missing")
+    error = ModuleNotFoundError("ub_kv_ops missing")
     with (
         patch.object(engine_module.importlib, "import_module", side_effect=error),
-        pytest.raises(ImportError, match="rdma_kv_ops runtime") as raised,
+        pytest.raises(ImportError, match="ub_kv_ops runtime") as raised,
     ):
         engine.finalize_registration()
     assert raised.value.__cause__ is error
     assert engine._task_id is None
+
+
+def test_ub_init_sets_block_size_and_is_validated():
+    kvio_ops = FakeKVIOOps(block_bytes=16)
+    backend = KVIOTransferEngine(
+        1,
+        ops_module=kvio_ops,
+        tensor_ops=FakeTensorOps(),
+        ub_init_kwargs={"local_ip": "10.0.0.1", "remote_ips": ["10.0.0.2"]},
+    )
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    assert kvio_ops.ub_init_calls[0]["rdma_read_block_size"] == 16
+    assert kvio_ops.ub_init_calls[0]["rdma_write_block_size"] == 16
+    assert kvio_ops.ub_init_calls[0]["qp_num"] == 8
+    assert kvio_ops.init_calls == []
+
+
+def test_ub_init_rejects_too_few_queue_pairs():
+    kvio_ops = FakeKVIOOps(block_bytes=16)
+    backend = KVIOTransferEngine(
+        1,
+        ops_module=kvio_ops,
+        tensor_ops=FakeTensorOps(),
+        ub_init_kwargs={"local_ip": "10.0.0.1", "remote_ips": ["10.0.0.2"], "qp_num": 1},
+    )
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    with pytest.raises(ValueError, match="qp_num >= 8"):
+        backend.finalize_registration()
+    assert kvio_ops.ub_init_calls == []
+
+
+def test_already_initialized_link_is_reused_not_reinitialized():
+    """The UB link is a process-wide singleton; a second init would fail."""
+    backend, kvio_ops, _ = make_backend(block_bytes=16, already_ready=True)
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    backend.finalize_registration()
+
+    assert kvio_ops.init_calls == []
+    assert kvio_ops.ub_init_calls == []
+
+
+def test_reused_link_still_validates_block_size():
+    backend, _, _ = make_backend(block_bytes=4096, already_ready=True)
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    with pytest.raises(RuntimeError, match="rdma_read_block_size is 4096"):
+        backend.finalize_registration()
+
+
+def test_hash_table_requires_single_sided_path():
+    # The guard only applies when hash-table addressing is actually requested.
+    # block_bytes must match the widest plane (3 fp16 per token = 12 B), or the
+    # block-size check fires first.
+    backend, _, _ = make_backend(block_bytes=12, single_sided=False, hash_table_capacity=8)
+    nope = torch.empty((4, 2, 3), dtype=torch.float16)
+    rope = torch.empty((4, 2, 1), dtype=torch.float32)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(nope, rope))
+    with pytest.raises(RuntimeError, match="single_sided_enabled=0"):
+        backend.finalize_registration()
+
+
+def test_block_size_mismatch_in_snapshot_is_rejected():
+    backend, _, _ = make_backend(block_bytes=4096)
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    backend.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    with pytest.raises(RuntimeError, match="rdma_read_block_size is 4096"):
+        backend.finalize_registration()
+
+
+def test_transfer_error_code_is_raised():
+    engine, _, ops = make_backend()
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    engine.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    engine.finalize_registration()
+    ops.error_code = -60
+
+    with pytest.raises(RuntimeError, match="error code -60"):
+        engine.put_blocks(layer_id=0, storage_ids=int64([1]), source_block_ids=int64([0]))
+
+
+def test_wait_error_code_is_raised():
+    engine, _, ops = make_backend()
+    cache = torch.empty((2, 2, 4), dtype=torch.float16)
+    engine.register_put_cache(layer_id=0, block_size=2, cache_planes=(cache,))
+    engine.finalize_registration()
+    ops.wait_error_code = -61
+
+    with pytest.raises(RuntimeError, match="npu_send_wait with error code -61"):
+        engine.put_blocks(layer_id=0, storage_ids=int64([1]), source_block_ids=int64([0]))

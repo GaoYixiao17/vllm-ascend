@@ -218,9 +218,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if enable_dsa_cp():
             raise NotImplementedError("Sparse KV offload currently requires TP without context parallelism")
         if self.enable_sparse_sfa_c8 and (
-            self.vllm_config.cache_config.cache_dtype != "int8" or self.c8_k_cache_dtype != torch.int8
+            self.vllm_config.cache_config.cache_dtype not in ("int8", "fp8")
+            or self.c8_k_cache_dtype
+            != (torch.int8 if self.vllm_config.cache_config.cache_dtype == "int8" else torch.float8_e4m3fn)
         ):
-            raise NotImplementedError("Sparse C8 offload requires cache_dtype='int8' and indexer_kv_dtype='int8'")
+            raise NotImplementedError("Sparse C8 offload requires matching INT8 or FP8 main and indexer caches")
         self._current_layer_name: str | None = None
         self._current_attn_metadata: M | None = None
         self._current_num_input_tokens = 0
@@ -443,7 +445,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 self.kv_lora_rank,
                 self.qk_rope_head_dim,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
-                dst_type=torch.int8,
+                dst_type=self.c8_k_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
             )
             packed = torch.cat([x.reshape(tokens, -1) for x in (k_nope, k_pe, scales)], dim=-1)

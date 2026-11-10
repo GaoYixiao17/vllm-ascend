@@ -178,10 +178,22 @@ def patch_worker(cls):
                     assert len(ids) >= count
                     rows = [b * scale + offset for b in ids[:count] for offset in range(scale)]
                     index = torch.tensor(rows, dtype=torch.int64, device=target.device)
-                    target.index_copy_(0, index, source.to(target.device))
+                    # FP8 has no CPU index_copy kernel; copy the raw bytes via int8 views.
+                    if target.dtype == torch.float8_e4m3fn:
+                        target.view(torch.int8).index_copy_(
+                            0, index, source.to(target.device).view(torch.int8)
+                        )
+                    else:
+                        target.index_copy_(0, index, source.to(target.device))
                     if not self._staged_restored:
-                        actual = target.index_select(0, index).cpu()
-                        assert torch.equal(actual, source), (layer["layer"], key, "restore readback mismatch")
+                        if target.dtype == torch.float8_e4m3fn:
+                            # NPU index_select has no fp8 kernel; read back raw bytes.
+                            actual = target.view(torch.int8).index_select(0, index).cpu()
+                            expected = source.view(torch.int8)
+                        else:
+                            actual = target.index_select(0, index).cpu()
+                            expected = source
+                        assert torch.equal(actual, expected), (layer["layer"], key, "restore readback mismatch")
             restore_remote = getattr(self, "restore_remote_snapshot", None)
             if restore_remote is not None:
                 restore_remote(req)
