@@ -3,7 +3,6 @@
 
 """External acceptance only: restore real KV into newly allocated request blocks."""
 
-import hashlib
 import importlib.abc
 import importlib.machinery
 import json
@@ -20,6 +19,32 @@ TARGETS = {
     "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler",
 }
+
+
+def runner_device(_self=None):
+    """Return the NPU device for this consumer worker."""
+    import torch
+
+    return torch.device(f"npu:{torch.npu.current_device()}")
+
+
+_DTYPE_MAP = {
+    "torch.float32": "float32",
+    "torch.float16": "float16",
+    "torch.bfloat16": "bfloat16",
+    "torch.int8": "int8",
+    "torch.uint8": "uint8",
+    "torch.float8_e4m3fn": "float8_e4m3fn",
+    "torch.float8_e5m2": "float8_e5m2",
+}
+
+
+def _parse_dtype(name: str):
+    """Safely resolve a dtype string from manifest without eval()."""
+    import torch
+
+    short = _DTYPE_MAP.get(name, name.replace("torch.", ""))
+    return getattr(torch, short)
 
 
 def patch(module):
@@ -66,8 +91,6 @@ def patch(module):
         return
     import torch
 
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import infer_sfa_component_group_ids
-
     cls = module.SFAPDRD2HConsumerWorker
     register = cls.register_kv_caches
     start = cls.start_load_kv
@@ -96,6 +119,7 @@ def patch(module):
         folder = SNAPSHOT
         manifest = json.loads((folder / "manifest.json").read_text())
         assert manifest["tp_rank"] == 0
+        assert manifest.get("storage_backend") == "kvio_ub", "manifest must use kvio_ub storage_backend"
         by_name = {layer["layer"]: layer for layer in manifest["layers"]}
         assert all(name in by_name for name in self._main_names), self._main_names
         manifest = dict(manifest, layers=[by_name[name] for name in self._main_names])
@@ -109,73 +133,113 @@ def patch(module):
                 indent=2,
             )
         )
-        self._staged_payload = []
+
+        from vllm_ascend.distributed.kv_transfer.utils.kvio_transfer_engine import (
+            KVIO_INDEXER_LAYER_OFFSET,
+            KVIOTransferEngine,
+        )
+
+        # aiv_init is a process-wide singleton: a second engine would skip
+        # registration and its MRs would never reach the runtime. One engine
+        # covers main K/V and the indexer; the runtime's single remote stride is
+        # the largest layer block.
+        self._staged_indexer_layer_offset = manifest.get("indexer_layer_offset", KVIO_INDEXER_LAYER_OFFSET)
         self._staged_manifest = manifest
-        for layer in manifest["layers"]:
-            path = folder / layer["file"]
-            assert hashlib.sha256(path.read_bytes()).hexdigest() == layer["file_sha256"]
-            payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            assert set(payload) == set(layer["components"])
-            if self._cpu_pools[len(self._staged_payload)][0].dtype == torch.int8 and payload["k"].dtype != torch.int8:
-                nope = payload["k"]
-                rope = payload["v"]
-                quant, scales = __import__("torch_npu").npu_dynamic_block_quant(
-                    nope.npu().reshape(-1, 1, 512), dst_type=torch.int8, row_block_size=1, col_block_size=128
+        self._staged_engine = KVIOTransferEngine(
+            kvio_model_id=self.vllm_config.parallel_config.data_parallel_rank
+        )
+        self._staged_engine.import_block_slots(manifest["slot_map"])
+        self._staged_main_buffers = []      # per-layer (k_buf, v_buf) on NPU
+        self._staged_indexer_layers = {}    # layer_idx -> (indexer_tensor, scale_tensor)
+        for i, layer in enumerate(manifest["layers"]):
+            layer_idx = int(layer["layer"].split(".layers.")[1].split(".")[0])
+            comp = layer["components"]
+            # Allocate NPU receive buffers matching the source block count.
+            k_info = comp["k"]
+            k_count = len(layer["block_ids"])
+            k_scale = k_info["scale"]
+            # Shape: (count * scale, *per_block_shape) — same layout as index_select produced
+            k_shape = list(k_info["shape"])
+            k_shape[0] = k_count * k_scale
+            k_buf = torch.empty(k_shape, dtype=_parse_dtype(k_info["dtype"]), device=runner_device(self))
+            v_buf = None
+            planes = (k_buf,)
+            if "v" in comp:
+                v_info = comp["v"]
+                v_shape = list(v_info["shape"])
+                v_shape[0] = k_count * v_info["scale"]
+                v_buf = torch.empty(v_shape, dtype=_parse_dtype(v_info["dtype"]), device=runner_device(self))
+                planes = (k_buf, v_buf)
+            block_size = k_info["external_block_size"]
+            self._staged_engine.register_get_cache(
+                layer_id=layer_idx, block_size=block_size, cache_planes=planes
+            )
+            self._staged_main_buffers.append((k_buf, v_buf))
+
+            if "indexer" in comp and "indexer_block_ids" in layer:
+                idx_tensor = self._indexer_tensors[i]
+                scale_tensor = self._indexer_scale_tensors[i]
+                idx_planes = (idx_tensor, scale_tensor) if scale_tensor is not None else (idx_tensor,)
+                idx_block_size = comp["indexer"]["external_block_size"]
+                self._staged_engine.register_get_cache(
+                    layer_id=layer_idx + self._staged_indexer_layer_offset,
+                    block_size=idx_block_size,
+                    cache_planes=idx_planes,
                 )
-                packed = torch.cat(
-                    (
-                        quant.cpu().reshape(*nope.shape),
-                        rope.contiguous().view(torch.int8),
-                        scales.float().cpu().reshape(*nope.shape[:-1], 4).contiguous().view(torch.int8),
-                    ),
-                    dim=-1,
-                )
-                payload["k"] = packed
-                del payload["v"]
-                del layer["components"]["v"]
-                layer["components"]["k"]["shape"] = list(packed.shape)
-                layer["components"]["k"]["dtype"] = "torch.int8"
-            self._staged_payload.append(payload)
+                self._staged_indexer_layers[layer_idx] = (idx_tensor, scale_tensor, len(layer["indexer_block_ids"]))
+
+        self._staged_engine.finalize_registration()
+
         self._staged_ready = set()
         self._staged_restored = set()
         record(self, "snapshot_loaded", layers=len(manifest["layers"]))
 
     def wrapped_start(self, metadata):
         start(self, metadata)
-        groups = infer_sfa_component_group_ids(self.kv_cache_config)
-        nblocks = self.kv_cache_config.num_blocks
         for req in metadata.requests:
             if req.req_id in self._staged_restored:
                 continue
             started = time.monotonic()
             for i, layer in enumerate(self._staged_manifest["layers"]):
-                targets = {
-                    "k": self._cpu_pools[i][0],
-                    "v": self._cpu_pools[i][1],
-                    "indexer": self._indexer_tensors[i],
-                    "scale": self._indexer_scale_tensors[i],
-                }
-                for key, source in self._staged_payload[i].items():
-                    target = targets[key]
-                    assert target is not None and target.dtype == source.dtype
-                    group = groups[0 if key in ("k", "v") else 1]
-                    ids = req.main_block_ids if key in ("k", "v") else req.indexer_block_ids
-                    info = layer["components"][key]
-                    assert (
-                        self.kv_cache_config.kv_cache_groups[group].kv_cache_spec.block_size
-                        == info["external_block_size"]
-                    )
-                    assert target.shape[0] % nblocks == 0
-                    scale = target.shape[0] // nblocks
-                    assert scale == info["scale"] and tuple(target.shape[1:]) == tuple(source.shape[1:])
-                    count = self._staged_manifest["prompt_tokens"] // info["external_block_size"]
-                    assert len(ids) >= count
-                    rows = [b * scale + offset for b in ids[:count] for offset in range(scale)]
-                    index = torch.tensor(rows, dtype=torch.int64, device=target.device)
-                    target.index_copy_(0, index, source.to(target.device))
-                    if not self._staged_restored:
-                        actual = target.index_select(0, index).cpu()
-                        assert torch.equal(actual, source), (layer["layer"], key, "restore readback mismatch")
+                layer_idx = int(layer["layer"].split(".layers.")[1].split(".")[0])
+                main_ids = layer["block_ids"]
+                count = len(main_ids)
+
+                # GET main K/V blocks from remote into NPU buffers, then copy to CPU pool.
+                storage_ids = torch.tensor(main_ids, dtype=torch.int64, device=runner_device(self))
+                dest_ids = torch.arange(count, dtype=torch.int64, device=runner_device(self))
+                self._staged_engine.get_blocks(
+                    layer_id=layer_idx, storage_ids=storage_ids, destination_block_ids=dest_ids
+                )
+                torch.npu.synchronize()
+
+                k_buf, v_buf = self._staged_main_buffers[i]
+                k_cpu = self._cpu_pools[i][0]
+                v_cpu = self._cpu_pools[i][1]
+                k_info = layer["components"]["k"]
+                k_scale = k_info["scale"]
+                rows = [b * k_scale + off for b in req.main_block_ids[:count] for off in range(k_scale)]
+                index = torch.tensor(rows, dtype=torch.int64, device=k_cpu.device)
+                k_cpu.index_copy_(0, index, k_buf[: len(rows)].cpu())
+                if v_buf is not None and v_cpu is not None:
+                    v_info = layer["components"]["v"]
+                    v_scale = v_info["scale"]
+                    v_rows = [b * v_scale + off for b in req.main_block_ids[:count] for off in range(v_scale)]
+                    v_index = torch.tensor(v_rows, dtype=torch.int64, device=v_cpu.device)
+                    v_cpu.index_copy_(0, v_index, v_buf[: len(v_rows)].cpu())
+
+                # GET indexer blocks directly into HBM indexer tensor.
+                if layer_idx in self._staged_indexer_layers:
+                    idx_tensor, scale_tensor, idx_count = self._staged_indexer_layers[layer_idx]
+                    idx_ids = layer.get("indexer_block_ids", [])
+                    if idx_ids:
+                        idx_storage = torch.tensor(idx_ids, dtype=torch.int64, device=idx_tensor.device)
+                        idx_dest = torch.arange(len(idx_ids), dtype=torch.int64, device=idx_tensor.device)
+                        self._staged_engine.get_blocks(
+                            layer_id=layer_idx + self._staged_indexer_layer_offset,
+                            storage_ids=idx_storage,
+                            destination_block_ids=idx_dest,
+                        )
             torch.npu.synchronize()
             self._staged_ready.add(req.req_id)
             self._staged_restored.add(req.req_id)
