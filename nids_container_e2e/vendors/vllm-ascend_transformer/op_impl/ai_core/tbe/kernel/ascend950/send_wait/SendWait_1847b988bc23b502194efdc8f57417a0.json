@@ -1,0 +1,91 @@
+{
+ "binFileName": "SendWait_1847b988bc23b502194efdc8f57417a0",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "SendWait_1847b988bc23b502194efdc8f57417a0",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 48,
+ "parameters": [
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "9b282df24c6b4dc40722d484ae40855a968420824c141f0a6488606bc8079ec9",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "SendWait_1847b988bc23b502194efdc8f57417a0_0"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "SendWait/d=0,p=1/9,2/9,2/9,2",
+   "SendWait/d=0,p=0/9,2/9,2/9,2",
+   "SendWait/d=1,p=1/9,2/9,2/9,2",
+   "SendWait/d=1,p=0/9,2/9,2/9,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "97b84bbd17d95b59bfe092e19032c4ad146194773b10b3da61ec319748b71d78,404d0b7a58ef287687a3d011e31ac4a11b1dabab81260be2655418ec1f2a7430",
+  "inputs": [
+   {
+    "name": "task_id",
+    "index": 0,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "io_nums",
+    "index": 1,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "output_ptr",
+    "index": 0,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/send_wait/SendWait_1847b988bc23b502194efdc8f57417a0.json"
+}

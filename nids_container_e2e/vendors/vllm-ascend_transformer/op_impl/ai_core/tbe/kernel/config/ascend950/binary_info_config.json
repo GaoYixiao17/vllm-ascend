@@ -1,0 +1,247 @@
+{
+  "DsaKvGatherLocal": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "prefix",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "table",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "membership",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "key_out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value_out",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ready",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "host_k"
+        },
+        {
+          "name": "host_v"
+        },
+        {
+          "name": "host_pages"
+        },
+        {
+          "name": "page_size"
+        },
+        {
+          "name": "k_bytes"
+        },
+        {
+          "name": "v_bytes"
+        },
+        {
+          "name": "control"
+        },
+        {
+          "name": "cores"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "DsaKvGatherLocal/d=0,p=1/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+          "DsaKvGatherLocal/d=0,p=0/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+          "DsaKvGatherLocal/d=1,p=1/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+          "DsaKvGatherLocal/d=1,p=0/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2"
+        ],
+        "binPath": "ascend950/dsa_kv_gather_local/DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4.o",
+        "jsonPath": "ascend950/dsa_kv_gather_local/DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4.json"
+      }
+    ]
+  },
+  "GetPutBatch": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "task_id",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "model_id",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "pd_flag",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "io_nums",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "opcode",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "mr_ids",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_ids",
+          "index": 6,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "mr_offsets",
+          "index": 7,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "storage_offsets",
+          "index": 8,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_lengths",
+          "index": 9,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hash_table",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "error_code",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "GetPutBatch/d=0,p=1/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/3,2",
+          "GetPutBatch/d=0,p=0/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/3,2",
+          "GetPutBatch/d=1,p=1/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/3,2",
+          "GetPutBatch/d=1,p=0/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/9,2/3,2"
+        ],
+        "binPath": "ascend950/get_put_batch/GetPutBatch_236873b4dcb23698e0a021362f18e695.o",
+        "jsonPath": "ascend950/get_put_batch/GetPutBatch_236873b4dcb23698e0a021362f18e695.json"
+      }
+    ]
+  },
+  "SendWait": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "task_id",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "io_nums",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output_ptr",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SendWait/d=0,p=1/9,2/9,2/9,2",
+          "SendWait/d=0,p=0/9,2/9,2/9,2",
+          "SendWait/d=1,p=1/9,2/9,2/9,2",
+          "SendWait/d=1,p=0/9,2/9,2/9,2"
+        ],
+        "binPath": "ascend950/send_wait/SendWait_1847b988bc23b502194efdc8f57417a0.o",
+        "jsonPath": "ascend950/send_wait/SendWait_1847b988bc23b502194efdc8f57417a0.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,205 @@
+{
+ "binFileName": "DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 64,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "b8b11d21052292b6a524ac772aa9efe04173c13e10de7f9368b9d8a458a1088b",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4_0"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "DsaKvGatherLocal/d=0,p=1/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+   "DsaKvGatherLocal/d=0,p=0/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+   "DsaKvGatherLocal/d=1,p=1/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2",
+   "DsaKvGatherLocal/d=1,p=0/3,2/3,2/3,2/6,2/4,2/4,2/4,2/4,2/6,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "21237c520ea0c8ee122b6577d676c91ee67fbc114ae2d70c894ed9488ecf4639,0b04661dd1d6fde9d3a7f64b53f0dca947f0a4192ff0ea13c49cb1b81b484486",
+  "inputs": [
+   {
+    "name": "query",
+    "index": 0,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "prefix",
+    "index": 1,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "table",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "membership",
+    "index": 3,
+    "dtype": "int16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "key",
+    "index": 4,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "value",
+    "index": 5,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "key_out",
+    "index": 0,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "value_out",
+    "index": 1,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "ready",
+    "index": 2,
+    "dtype": "int16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "host_k",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "host_v",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "host_pages",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "page_size",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "k_bytes",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "v_bytes",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "control",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "cores",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/dsa_kv_gather_local/DsaKvGatherLocal_370f3a1265f3a08c5242f90324ce86d4.json"
+}
