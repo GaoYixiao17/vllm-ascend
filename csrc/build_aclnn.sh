@@ -215,6 +215,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "add_rms_norm_bias"
+        "sparse_flash_attention"
+        "kv_quant_sparse_flash_attention"
         "moe_gating_top_k_hash"
         "inplace_partial_rotary_mul"
         "kv_compress_epilog"

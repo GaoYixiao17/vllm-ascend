@@ -97,9 +97,7 @@ class TestRlConfig(TestBase):
         self.assertTrue(enabled.enable_batch_invariant)
 
     def test_lax_bool_and_unknown_key(self):
-        config = RlConfig(  # type: ignore[arg-type]
-            enabled="true", sleep_mode_extra_cleanup="false"
-        )
+        config = RlConfig(enabled="true", sleep_mode_extra_cleanup="false")  # type: ignore[arg-type]
 
         self.assertTrue(config.enabled)
         self.assertFalse(config.sleep_mode_extra_cleanup)
@@ -775,70 +773,6 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
-    def test_kvio_is_explicit_and_preserves_memfabric_default(self):
-        default = SparseKVOffloadConfig()
-        self.assertEqual(default.transfer_backend, "memfabric")
-        self.assertFalse(default.kvio_mock)
-        self.assertFalse(default.use_gather_sfa)
-        kvio = SparseKVOffloadConfig(transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup")
-        self.assertTrue(kvio.use_gather_sfa)
-        for options in (
-            {"transfer_backend": "other"},
-            {"kvio_mock": True},
-            {"transfer_backend": "kvio", "lookup_backend": "turbo_lookup"},
-            {"transfer_backend": "kvio", "kvio_mock": True},
-            {"transfer_backend": "kvio", "kvio_mock": True, "lookup_backend": "fused_lookup_update"},
-        ):
-            with self.subTest(options=options), self.assertRaises(ValueError):
-                SparseKVOffloadConfig(**options)
-        with self.assertRaises(ValueError):
-            SparseKVOffloadConfig(
-                transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup", keep_device_kv_cache=True
-            )
-
-    def test_kvio_accepts_independent_and_combined_prefetch(self):
-        for hidden, followers in ((False, False), (True, False), (False, True), (True, True)):
-            with self.subTest(hidden=hidden, followers=followers):
-                config = SparseKVOffloadConfig(
-                    transfer_backend="kvio",
-                    kvio_mock=True,
-                    lookup_backend="turbo_lookup",
-                    enable_prefetch_with_hidden_states=hidden,
-                    prefetch_indexshare_kv=followers,
-                    prefetch_top_k=256,
-                )
-                self.assertTrue(config.use_gather_sfa)
-                self.assertEqual(config.enable_prefetch_with_hidden_states, hidden)
-                self.assertEqual(config.prefetch_indexshare_kv, followers)
-
-    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
-    def test_kvio_requires_tp1_and_accepts_graph_decode(self, _device):
-        vc = SimpleNamespace(
-            cache_config=SimpleNamespace(cache_dtype="int8"),
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536, enforce_eager=True
-            ),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                pipeline_parallel_size=1,
-            ),
-            kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
-            speculative_config=None,
-            use_v2_model_runner=False,
-        )
-        config = SparseKVOffloadConfig(
-            enabled=True, transfer_backend="kvio", kvio_mock=True, lookup_backend="turbo_lookup"
-        )
-        config._validate_preconditions(vc)
-        self.assertEqual(config.topk, 2048)
-        vc.parallel_config.tensor_parallel_size = 2
-        with self.assertRaisesRegex(ValueError, "tensor_parallel_size=1"):
-            config._validate_preconditions(vc)
-        vc.parallel_config.tensor_parallel_size = 1
-        vc.model_config.enforce_eager = False
-        config._validate_preconditions(vc)
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
     def test_fused_lookup_accepts_one_million_context_and_rejects_larger(self, _device):
@@ -872,7 +806,7 @@ class TestSparseKVOffloadConfig(TestBase):
         vc = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16"))
         for lookup in ("cpu", "turbo_lookup", "fused_lookup_update"):
             config = SparseKVOffloadConfig(enabled=True, attention_backend="sfa_offload_opt", lookup_backend=lookup)
-            with self.assertRaisesRegex(ValueError, "requires fused_lookup_update"):
+            with self.assertRaisesRegex(ValueError, "requires NPU Lookup"):
                 config._validate_preconditions(vc)
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A5)
@@ -1086,9 +1020,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             ShortRequestFirstConfig(foo=1)
 
     def test_dyntra_lb_config_lax_types_and_forbid(self):
-        cfg = DyntraLBConfig(  # type: ignore[call-arg]
-            enabled="true", start_step="10", bubble_threshold="2.5"
-        )
+        cfg = DyntraLBConfig(enabled="true", start_step="10", bubble_threshold="2.5")  # type: ignore[call-arg]
         self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.start_step, 10)
         self.assertEqual(cfg.bubble_threshold, 2.5)

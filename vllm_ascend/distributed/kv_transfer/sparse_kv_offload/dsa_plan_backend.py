@@ -159,7 +159,7 @@ class DsaPlanBackend:
         *,
         use_gather_sfa: bool = False,
         cache_dtype: str = "int8",
-        kvio_mock: bool = False,
+        kvio_transport: bool = False,
     ) -> None:
         names = (
             ("dsa_lookup_update",)
@@ -172,7 +172,7 @@ class DsaPlanBackend:
                 if cache_dtype in ("int8", "fp8", "fp8_e4m3", "fp8_e5m2")
                 else "npu_sparse_flash_attention"
             )
-            consumers = (attention,) if kvio_mock else ("dsa_kv_gather", attention)
+            consumers = (attention,) if kvio_transport else ("dsa_kv_gather", attention)
         else:
             consumers = (attention_backend,)
         for name in (*names, *consumers):

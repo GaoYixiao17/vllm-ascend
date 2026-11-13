@@ -1,3 +1,5 @@
+> Historical design note: the local-copy KVIO mock and its configuration were removed. Current native URMA requires eager TP1 with prefetch disabled; see `csrc/kvio_urma/README.md`.
+
 # KVIO 预取 Decode 多流分析报告
 
 ## 1. 分析范围

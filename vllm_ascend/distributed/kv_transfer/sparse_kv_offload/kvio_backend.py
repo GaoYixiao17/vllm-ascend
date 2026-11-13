@@ -1,29 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Worker-owned KVIO mock storage, registrations and Gather context.
-
-The default remote segment is an NPU allocation for functional validation.
-TP workers can instead register one shared CPU mmap and use each device's
-mapped address. Neither path emulates network performance.
-"""
+"""Worker-owned remote URMA KV storage, registrations and Gather context."""
 
 from dataclasses import dataclass
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import torch
-
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_mock_ops import (
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_descriptors import (
     DEFAULT_MAX_IO,
-    ERROR_INVALID,
-    ERROR_OVERFLOW,
-    MOCK_PUT_OPCODE,
+    PUT_OPCODE,
     TOPK,
-    KVIOPrimitiveMock,
 )
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlan
-    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_shared_store import KVIOSharedStore
 
 _COMPACT_PLAN_CONTROL = 2080
 _PLAN_HEADER_WORDS = 16
@@ -60,6 +51,21 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state
 
 
+def _serialize_native(function):
+    @wraps(function)
+    def wrapped(self, *args, **kwargs):
+        scope = self.primitive.transaction()
+        with scope:
+            try:
+                return function(self, *args, **kwargs)
+            except Exception:
+                self.error_latch.fill_(-55)
+                self.primitive.workspace.error_code.fill_(-55)
+                raise
+
+    return wrapped
+
+
 @dataclass(frozen=True)
 class _LayerStorage:
     key: torch.Tensor
@@ -82,7 +88,7 @@ class KVIOBackend:
         host_values: list[torch.Tensor],
         max_rows: int,
         *,
-        shared_store: "KVIOSharedStore | None" = None,
+        native_config=None,
     ) -> None:
         cache_lists = (local_keys, local_values, host_keys, host_values)
         if not layer_names or any(len(caches) != len(layer_names) for caches in cache_lists):
@@ -94,16 +100,16 @@ class KVIOBackend:
         plane_count = 2 if any(value.numel() for value in local_values) else 1
         if max_rows * TOPK * plane_count > DEFAULT_MAX_IO:
             raise ValueError("KVIO maximum query rows exceed the descriptor capacity")
+        if native_config is None:
+            raise ValueError("KVIO requires native URMA configuration")
         device = local_keys[0].device
-        self.device, self.shared_store = device, shared_store
+        if device.type != "npu":
+            raise ValueError("KVIO requires NPU cache tensors")
+        self.native = True
+        self.device = device
         self._closed = False
         self.remote_pool_bytes = sum(t.numel() * t.element_size() for t in (*host_keys, *host_values))
-        if shared_store is not None:
-            if shared_store.nbytes != self.remote_pool_bytes or shared_store.device != device:
-                raise ValueError("KVIO shared store size/device must match registered caches")
-            self.remote_pool = shared_store.tensor
-        else:
-            self.remote_pool = torch.zeros(self.remote_pool_bytes, dtype=torch.uint8, device=device)
+        self.remote_pool = torch.empty(self.remote_pool_bytes, dtype=torch.uint8, device="meta")
         self._layers: dict[str, _LayerStorage] = {}
         local_regions: list[torch.Tensor] = []
         offset = 0
@@ -134,12 +140,16 @@ class KVIOBackend:
                 key_mr_id=mr_ids[0],
                 value_mr_id=mr_ids[1],
             )
-        self.primitive = KVIOPrimitiveMock(
-            tuple(local_regions),
-            self.remote_pool,
-            max_io=DEFAULT_MAX_IO,
-            remote_address=shared_store.device_address if shared_store is not None else None,
-        )
+        self._staging = []
+        from .kvio_urma import KVIOPrimitiveURMA
+
+        # Bounded device ingress buffers for prefill snapshots/current KV.
+        # Large uploads are chunked; native logical-region bindings remain stable.
+        self._stage_bytes = 4096 * max(t.shape[-1] * t.element_size() for t in local_keys)
+        self._staging = [torch.empty(self._stage_bytes, dtype=torch.uint8, device=device)]
+        self._stage_mr = len(local_regions)
+        local_regions.extend(self._staging)
+        self.primitive = KVIOPrimitiveURMA(tuple(local_regions), self.remote_pool_bytes, native_config)
         self.consumer_plan = torch.empty(
             (max_rows, 1, _COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS), dtype=torch.int16, device=device
         )
@@ -164,16 +174,16 @@ class KVIOBackend:
         """
         if self._closed:
             return
-        if self.shared_store is not None:
-            self.shared_store.close(unlink=unlink)
-        elif self.device.type == "npu":
-            torch.npu.synchronize(self.device)
+        torch.npu.synchronize(self.device)
         self.primitive.close(synchronize=False)
         self._layers.clear()
         self.remote_pool = None
+        self._staging.clear()
         self._closed = True
 
     def _require_open(self) -> None:
+        if self.native and torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Native URMA currently requires eager execution")
         if self._closed:
             raise RuntimeError("KVIO backend is closed")
 
@@ -200,8 +210,8 @@ class KVIOBackend:
             "put_calls": int(put_calls),
             "put_descriptors": int(put_descriptors),
             "put_bytes": int(put_bytes),
-            "mock_writeback_planes": int(put_descriptors),
-            "mock_writeback_bytes": int(put_bytes),
+            "urma_writeback_planes": int(put_descriptors),
+            "urma_writeback_bytes": int(put_bytes),
         }
 
     def check_step(self) -> None:
@@ -212,7 +222,7 @@ class KVIOBackend:
         """
         code = self.error_code()
         if code:
-            raise RuntimeError(f"KVIO mock context is poisoned by error code {code}; rebuild the engine")
+            raise RuntimeError(f"KVIO context is poisoned by error code {code}; rebuild the engine")
 
     def error_code(self) -> int:
         """Read the sticky status without raising, so all TP peers can agree."""
@@ -243,21 +253,19 @@ class KVIOBackend:
         return layer.key_metadata, layer.value_metadata
 
     def remote_caches(self, layer_name: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return mock remote views for tail-page initialization and writeback."""
+        """Return metadata-only remote KV views; their addresses cannot be dereferenced."""
         self._require_open()
         layer = self._layers[layer_name]
         return layer.key, layer.value
 
     def remote_address(self, layer_name: str, plane: int) -> int:
-        """Return this rank's device mapping, which can differ from the CPU VA."""
+        """Return a non-dereferenceable address sentinel for remote storage."""
         self._require_open()
         if plane not in (0, 1):
             raise ValueError("KVIO remote plane must be K=0 or V=1")
-        layer = self._layers[layer_name]
-        metadata = layer.key_metadata if plane == 0 else layer.value_metadata
-        base = self.remote_pool.data_ptr() if self.shared_store is None else self.shared_store.device_address
-        return base + int(metadata[0])
+        return 0  # Remote storage is accessed only through URMA descriptors.
 
+    @_serialize_native
     def upload_snapshot(
         self,
         layer_name: str,
@@ -268,6 +276,8 @@ class KVIOBackend:
     ) -> None:
         """Load actual payload into the same remote segment used by GET."""
         self._require_open()
+        self._upload_native_snapshot(layer_name, key, value, block_ids=block_ids)
+        return
         for source, destination in zip((key, value), self.remote_caches(layer_name)):
             if not destination.numel():
                 if source is not None and source.numel():
@@ -286,12 +296,11 @@ class KVIOBackend:
                 if destination.dtype == torch.float8_e4m3fn:
                     # NPU index_copy has no fp8 kernel; copy the raw bytes.
                     # ``.to(torch.int8)`` would convert values, so reinterpret.
-                    destination.view(torch.int8).index_copy_(
-                        0, index, source.to(destination.device).view(torch.int8)
-                    )
+                    destination.view(torch.int8).index_copy_(0, index, source.to(destination.device).view(torch.int8))
                 else:
                     destination.index_copy_(0, index, source.to(destination.device))
 
+    @_serialize_native
     def gather(
         self,
         layer_name: str,
@@ -354,40 +363,25 @@ class KVIOBackend:
 
     def _latch_submission_error(self) -> None:
         error = self.primitive.workspace.error_code
-        if self.device.type == "cpu":
-            if int(self.error_latch[0]) == 0:
-                self.error_latch.copy_(error)
-            error.copy_(self.error_latch)
-        else:
-            from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
+        from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
 
-            latch_submission_error(error, self.error_latch)
+        latch_submission_error(error, self.error_latch)
 
     def _finalize_gather(self, ready: torch.Tensor, physical_table: torch.Tensor, counters: torch.Tensor) -> None:
         workspace = self.primitive.workspace
-        if self.device.type == "cpu":
-            self._latch_submission_error()
-            counters[0] += 1
-            if int(self.error_latch[0]):
-                ready[..., _COMPACT_PLAN_CONTROL - TOPK : _COMPACT_PLAN_CONTROL].zero_()
-                ready[..., _COMPACT_PLAN_CONTROL + 4] = -1
-                physical_table.zero_()
-            else:
-                counters[1] += workspace.io_nums[0]
-        else:
-            from vllm_ascend.ops.triton.kvio_graph import finalize_gather
+        from vllm_ascend.ops.triton.kvio_graph import finalize_gather
 
-            finalize_gather(
-                workspace.error_code,
-                self.error_latch,
-                workspace.io_nums,
-                counters,
-                ready,
-                physical_table,
-                _COMPACT_PLAN_CONTROL,
-                TOPK,
-                _PLAN_HEADER_WORDS,
-            )
+        finalize_gather(
+            workspace.error_code,
+            self.error_latch,
+            workspace.io_nums,
+            counters,
+            ready,
+            physical_table,
+            _COMPACT_PLAN_CONTROL,
+            TOPK,
+            _PLAN_HEADER_WORDS,
+        )
 
     def configure_writeback(self, pools: int, page_size: int) -> None:
         """Allocate tail PUT state before capture; registrations remain stable.
@@ -446,6 +440,7 @@ class KVIOBackend:
         self.validate_writeback(tags, valid, dirty, host_blocks)
         self.finalize_writeback(dirty)
 
+    @_serialize_native
     def submit_writeback(
         self,
         tags: torch.Tensor,
@@ -498,53 +493,45 @@ class KVIOBackend:
             ws.error_code.zero_()
             self._latch_submission_error()
             return
-        if self.device.type == "cpu":
-            self._plan_writeback_cpu(
-                tags, valid, dirty, request_pools, host_blocks, confirmed, sampled_token_ids, num_requests
-            )
-        else:
-            from vllm_ascend.ops.triton.kvio_writeback import plan_writeback
+        from vllm_ascend.ops.triton.kvio_writeback import plan_writeback
 
-            plan_writeback(
-                self._writeback_geometry,
-                self._writeback_snapshot,
-                tags,
-                valid,
-                dirty,
-                request_pools,
-                host_blocks,
-                confirmed,
-                sampled_token_ids,
-                ws,
-                pools,
-                layers,
-                page_size,
-                num_requests,
-            )
+        plan_writeback(
+            self._writeback_geometry,
+            self._writeback_snapshot,
+            tags,
+            valid,
+            dirty,
+            request_pools,
+            host_blocks,
+            confirmed,
+            sampled_token_ids,
+            ws,
+            pools,
+            layers,
+            page_size,
+            num_requests,
+        )
         self._latch_submission_error()
         if write:
-            self.primitive.transfer(MOCK_PUT_OPCODE)
+            self.primitive.transfer(PUT_OPCODE)
         self._latch_submission_error()
 
     def validate_writeback(self, tags, valid, dirty, host_blocks) -> None:
         """Validate all completed generations before the TP group commit decision."""
         self._require_open()
-        if self.device.type == "cpu":
-            self._validate_writeback_cpu(tags, valid, dirty, host_blocks)
-        else:
-            from vllm_ascend.ops.triton.kvio_writeback import validate_writeback
+        from vllm_ascend.ops.triton.kvio_writeback import validate_writeback
 
-            validate_writeback(
-                self._writeback_snapshot,
-                tags,
-                valid,
-                dirty,
-                host_blocks,
-                self.primitive.workspace,
-                self.error_latch,
-                self._writeback_pools,
-                self._writeback_page_size,
-            )
+        validate_writeback(
+            self._writeback_snapshot,
+            tags,
+            valid,
+            dirty,
+            host_blocks,
+            self.primitive.workspace,
+            self.error_latch,
+            self._writeback_pools,
+            self._writeback_page_size,
+        )
 
     def finalize_writeback(self, dirty, *, record_io: bool = True) -> None:
         """Clear eligible local dirty bits only after every TP peer agreed success.
@@ -553,91 +540,161 @@ class KVIOBackend:
         the owner records physical PUT I/O; followers publish their local state.
         """
         self._require_open()
-        if self.device.type == "cpu":
-            ws = self.primitive.workspace
-            count = int(ws.io_nums[0])
-            if record_io:
-                self.put_counters[0] += 1
-            if int(self.error_latch[0]):
-                return
-            for state in self._writeback_snapshot[:count, 0].tolist():
-                dirty.view(-1)[state] = 0
-            if record_io:
-                self.put_counters[1] += count
-                self.put_counters[2] += ws.block_lengths[:count].sum()
-        else:
-            from vllm_ascend.ops.triton.kvio_writeback import commit_writeback
+        from vllm_ascend.ops.triton.kvio_writeback import commit_writeback
 
-            commit_writeback(
-                self._writeback_snapshot,
-                dirty,
-                self.primitive.workspace,
-                self.error_latch,
-                self.put_counters,
-                record_io=record_io,
-            )
+        commit_writeback(
+            self._writeback_snapshot,
+            dirty,
+            self.primitive.workspace,
+            self.error_latch,
+            self.put_counters,
+            record_io=record_io,
+        )
 
-    def _plan_writeback_cpu(self, tags, valid, dirty, request_pools, host_blocks, confirmed, sampled, num_requests):
-        ws = self.primitive.workspace
-        ws.io_nums.zero_()
-        ws.error_code.zero_()
-        pools, page = self._writeback_pools, self._writeback_page_size
-        count, dropped, invalid = 0, 0, False
-        seen = set()
-        for req in range(num_requests):
-            pool = int(request_pools[req])
-            if not 0 <= pool < pools or pool in seen:
-                invalid = True
+    @_serialize_native
+    def write_tokens(self, layer_name, slots, key, value=None):
+        """PUT actual token payloads to remote physical slots; PAD slots are no-op.
+
+        Used by native prefill/current-KV ingress. Tail acceptance remains owned
+        by submit_writeback, so speculative tail bytes are not published here.
+        """
+        from vllm_ascend.ops.triton.kvio_urma import plan_tokens
+
+        layer = self._layers[layer_name]
+        slots = slots.reshape(-1).to(device=self.device, dtype=torch.int64).contiguous()
+        for source, metadata, shape in (
+            (key, layer.key_metadata, layer.key),
+            (value, layer.value_metadata, layer.value),
+        ):
+            if not shape.numel():
+                if source is not None and source.numel():
+                    raise ValueError("Nonempty payload for empty native KV plane")
                 continue
-            seen.add(pool)
-            prefix = int(confirmed[pool]) + int((sampled[req] >= 0).sum())
-            for plane_layer, geometry in enumerate(self._writeback_geometry.tolist()):
-                mr, remote, pages, width, stride, _ = geometry
-                for parity in range(_TAIL_SLOTS):
-                    state = (plane_layer * pools + pool) * _TAIL_SLOTS + parity
-                    logical = int(tags.view(-1)[state])
-                    if (
-                        not width
-                        or logical < 0
-                        or (logical + 1) * page > prefix
-                        or not int(dirty.view(-1)[state])
-                        or not bool(valid.view(-1, page)[state].all())
-                    ):
-                        continue
-                    host = int(host_blocks[pool, parity])
-                    if not 0 <= host < pages:
-                        invalid = True
-                        continue
-                    if count >= self.primitive.max_io or count >= self._writeback_snapshot.shape[0]:
-                        dropped += 1
-                        continue
-                    local_token = pool * stride + stride - 3 * page + parity * 2 * page
-                    block = 2 * (count + 1)
-                    ws.mr_ids[count], ws.block_ids[count] = mr, block
-                    ws.mr_offsets[count], ws.block_lengths[count] = local_token * width, page * width
-                    ws.storage_offsets[count] = 0
-                    offset = 2 * (block & (4 * self.primitive.max_io - 2))
-                    ws.hash_table.view(-1)[offset : offset + 4] = torch.tensor(
-                        [block, remote + host * page * width, 0, 0]
-                    )
-                    self._writeback_snapshot[count] = torch.tensor([state, logical, host])
-                    count += 1
-        ws.io_nums[0], ws.io_nums[1] = count, dropped
-        ws.error_code.fill_(ERROR_OVERFLOW if dropped else ERROR_INVALID if invalid else 0)
-
-    def _validate_writeback_cpu(self, tags, valid, dirty, host_blocks):
-        ws = self.primitive.workspace
-        count, page = int(ws.io_nums[0]), self._writeback_page_size
-        if int(self.error_latch[0]):
-            return
-        for state, logical, host in self._writeback_snapshot[:count].tolist():
-            pool, parity = (state // _TAIL_SLOTS) % self._writeback_pools, state % _TAIL_SLOTS
-            if (
-                int(tags.view(-1)[state]) != logical
-                or int(host_blocks[pool, parity]) != host
-                or not int(dirty.view(-1)[state])
-                or not bool(valid.view(-1, page)[state].all())
-            ):
-                ws.error_code.fill_(ERROR_INVALID)
+            if source is None or source.dtype != shape.dtype or source.shape[-1] != shape.shape[-1]:
+                raise ValueError("Native KV PUT dtype/width mismatch")
+            source = source.reshape(-1, shape.shape[-1])
+            if source.shape[0] != slots.numel():
+                raise ValueError("Native KV PUT slots must match token rows")
+            width = shape.shape[-1] * shape.element_size()
+            chunk = min(self._stage_bytes // width, self.primitive.max_io)
+            for start in range(0, slots.numel(), chunk):
+                end = min(start + chunk, slots.numel())
+                payload = source[start:end].contiguous().view(torch.uint8).reshape(-1)
+                self._staging[0][: payload.numel()].copy_(payload)
+                plan_tokens(
+                    self.primitive.workspace,
+                    slots[start:end],
+                    width,
+                    self._stage_mr,
+                    int(metadata[0]),
+                    shape.numel() * shape.element_size() // width,
+                )
                 self._latch_submission_error()
-                return
+                self.primitive.transfer(PUT_OPCODE)
+                self._latch_submission_error()
+
+    def _upload_native_snapshot(self, layer_name, key, value, *, block_ids=None):
+        layer = self._layers[layer_name]
+        if key is None or key.ndim != layer.key.ndim or key.shape[1:] != layer.key.shape[1:]:
+            raise ValueError("Native snapshot page layout mismatch")
+        pages, page_size = key.shape[:2]
+        if block_ids is None:
+            if pages > layer.key.shape[0]:
+                raise ValueError("Native snapshot exceeds remote pages")
+            blocks = torch.arange(pages, dtype=torch.int64, device=self.device)
+        else:
+            if block_ids.ndim != 1 or block_ids.numel() != pages:
+                raise ValueError("Native snapshot block IDs must match source pages")
+            blocks = block_ids.to(device=self.device, dtype=torch.int64)
+        offsets = torch.arange(page_size, device=self.device, dtype=torch.int64)
+        slots = (blocks[:, None] * page_size + offsets).reshape(-1)
+        self.write_tokens(layer_name, slots, key, value)
+
+    @_serialize_native
+    def upload_remote_bytes(self, layer_name, plane, offset, payload, *, verify=True):
+        """Bounded P/D ingress: stage bytes on NPU, PUT, then optionally GET/hash.
+
+        The P/D wire protocol still delivers its existing frame bytes to CPU;
+        movement from NPU to remote Host DRAM always uses the real AIV path.
+        """
+        if not self.native or plane not in (0, 1):
+            raise ValueError("Remote byte ingress requires native plane 0 or 1")
+        layer = self._layers[layer_name]
+        cache = layer.key if plane == 0 else layer.value
+        metadata = layer.key_metadata if plane == 0 else layer.value_metadata
+        if offset < 0 or offset + len(payload) > cache.numel() * cache.element_size():
+            raise ValueError("Remote byte ingress exceeds KV plane")
+        ws = self.primitive.workspace
+        result = bytearray()
+        for start in range(0, len(payload), self._stage_bytes):
+            part = payload[start : start + self._stage_bytes]
+            source = torch.frombuffer(bytearray(part), dtype=torch.uint8)
+            stage = self._staging[0][: len(part)]
+            stage.copy_(source)
+            ws.io_nums.zero_()
+            ws.io_nums[0] = 1
+            ws.error_code.zero_()
+            ws.mr_ids[0] = self._stage_mr
+            ws.block_ids[0] = 2
+            ws.mr_offsets[0] = 0
+            ws.block_lengths[0] = len(part)
+            ws.hash_table.view(-1)[4] = 2
+            ws.hash_table.view(-1)[5] = int(metadata[0]) + offset + start
+            self._latch_submission_error()
+            self.primitive.transfer(PUT_OPCODE)
+            self._latch_submission_error()
+            if verify:
+                stage.zero_()
+                self.primitive.transfer()
+                self._latch_submission_error()
+                result.extend(stage.cpu().numpy().tobytes())
+            self.check_step()
+        return bytes(result)
+
+    @_serialize_native
+    def prepare_native_tail_pages(self, layer_name, metadata, manager):
+        """Initialize historical tail prefixes through descriptors, never a VA load."""
+        from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
+
+        layer_index = manager._get_offload_layer_id(layer_name)
+        storage = self._layers[layer_name]
+        for plane, (cache, host, mr, remote) in enumerate(
+            (
+                (manager.topk_buffers_k[layer_index], storage.key, storage.key_mr_id, int(storage.key_metadata[0])),
+                (
+                    manager.topk_buffers_v[layer_index],
+                    storage.value,
+                    storage.value_mr_id,
+                    int(storage.value_metadata[0]),
+                ),
+            )
+        ):
+            if not cache.numel():
+                continue
+            ws = self.primitive.workspace
+            ws.io_nums.zero_()
+            ws.error_code.zero_()
+            if cache.dtype == torch.float8_e4m3fn:
+                cache = cache.view(torch.int8)
+            prepare_tail_pages(
+                cache,
+                host,
+                metadata,
+                manager.tail_tags[plane, layer_index],
+                manager.tail_valid[plane, layer_index],
+                manager.tail_dirty[plane, layer_index],
+                manager.tail_errors[layer_index],
+                manager.tail_confirmed,
+                manager.tail_origin,
+                manager.tail_request_pools,
+                manager.tail_host_blocks,
+                manager.block_size,
+                layer_name == manager.offload_layer_names[0],
+                host_address=manager.tail_addresses[2 + plane, layer_index : layer_index + 1],
+                native_workspace=ws,
+                native_mr=mr,
+                native_remote=remote,
+            )
+            self._latch_submission_error()
+            self.primitive.transfer()
+            self._latch_submission_error()

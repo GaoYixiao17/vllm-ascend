@@ -99,6 +99,7 @@ private:
     __gm__ int32_t *actualSeqQlenAddr = nullptr;
 
     GlobalTensor<int32_t> actualSeqLengthsQGm;
+    GlobalTensor<int32_t> sparseIndicesGm;
     uint32_t usedCoreNum = 0U;
 
     /* workspace 空间 */
@@ -324,6 +325,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
         actualSeqKvlenAddr = (__gm__ int32_t *)actualSeqLengths;
     }
 
+    sparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
     vecBlock.InitGlobalBuffer(key, value, sparseIndices, blockTable);
     cubeBlock.InitCubeInput(actualSeqLengthsQ, constInfo);
 }
@@ -413,7 +415,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     constInfo.sparseBlockCount = sharedParams.sparseBlockCount;
     constInfo.sparseBlockSize = 1;
 
-    constInfo.sparseMode = sharedParams.maskMode;
+    constInfo.sparseMode = sharedParams.oriMaskMode;
     constInfo.n2G = constInfo.n2Size * constInfo.gSize;
 
     constInfo.s1Dv = constInfo.s1Size * constInfo.dSizeV;
@@ -449,9 +451,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     }
 
     if ASCEND_IS_AIV {
-        constInfo.blockSize = sharedParams.blockSize;
+        constInfo.oriBlockSize = sharedParams.oriBlockSize;
         constInfo.softmaxScale = sharedParams.softmaxScale;
-        constInfo.maxBlockNumPerBatch = sharedParams.maxBlockNumPerBatch;
+        constInfo.oriMaxBlockNumPerBatch = sharedParams.oriMaxBlockNumPerBatch;
     }
 
     InitUniqueConstInfo();
@@ -555,6 +557,29 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                     runParam, this->constInfo, gS1Index, this->actualSeqQlenAddr);
                 bool s2NoNeedCalc =
                     ComputeS2LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo);
+                if (!s1NoNeedCalc && !s2NoNeedCalc) {
+                    // Like the BF16 kernel, count the valid prefix at runtime.
+                    // -1 padding must not read stale dequantization workspace.
+                    int64_t queryOffset = runParam.boIdx * constInfo.s1Size;
+                    if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+                        queryOffset = runParam.boIdx == 0 ? 0 : actualSeqQlenAddr[runParam.boIdx - 1];
+                    }
+                    int64_t indexOffset = (queryOffset + runParam.s1oIdx) * constInfo.sparseBlockCount;
+                    int64_t first = 0;
+                    int64_t last = runParam.s2LineEndIdx;
+                    while (first < last) {
+                        int64_t middle = first + (last - first) / 2;
+                        if (sparseIndicesGm.GetValue(indexOffset + middle) >= 0) {
+                            first = middle + 1;
+                        } else {
+                            last = middle;
+                        }
+                    }
+                    runParam.s2LineEndIdx = first;
+                    runParam.kvLoopEndIdx = (first + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize;
+                    runParam.s2LoopEndIdx = runParam.kvLoopEndIdx;
+                    s2NoNeedCalc = first == 0;
+                }
                 // s1和s2有任意一个不需要算, 则continue, 如果是当前核最后一次循环，则补充计算taskIdx+2的部分
                 if (s1NoNeedCalc || s2NoNeedCalc) {
                     continue;

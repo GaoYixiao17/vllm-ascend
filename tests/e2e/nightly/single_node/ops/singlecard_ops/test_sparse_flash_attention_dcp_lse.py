@@ -4,7 +4,10 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
+
+# Even get_device_name in a skip marker can initialize CANN's tiling registry.
+bootstrap_custom_op_env()
 
 
 @pytest.mark.skipif(
@@ -12,7 +15,8 @@ from vllm_ascend.utils import enable_custom_op
     reason="Regression for the A5 SFA kernel",
 )
 @pytest.mark.parametrize("selected_count", [0, 1, 127, 128, 129, 257])
-def test_sparse_flash_attention_padded_indices_lse(selected_count):
+@pytest.mark.parametrize("graph_mode", [False, True], ids=["eager", "graph"])
+def test_sparse_flash_attention_padded_indices_lse(selected_count, graph_mode):
     enable_custom_op()
     torch.manual_seed(928)
     heads, kv_length, capacity = 64, 512, 2048
@@ -25,7 +29,7 @@ def test_sparse_flash_attention_padded_indices_lse(selected_count):
     indices[0, 0, :selected_count] = selected.int()
     pages = key.reshape(4, 128, 1, 512).npu()
     rope_pages = key_rope.reshape(4, 128, 1, 64).npu()
-    output, maximum, total = torch.ops._C_ascend.npu_sparse_flash_attention(
+    inputs = dict(
         query=query.npu(),
         key=pages,
         value=pages,
@@ -43,13 +47,28 @@ def test_sparse_flash_attention_padded_indices_lse(selected_count):
         attention_mode=2,
         return_softmax_lse=True,
     )
-    output = output.cpu().float().reshape(heads, 512)
-    lse = (maximum.cpu().float() + total.cpu().float().log()).reshape(heads)
-    if selected_count == 0:
-        assert torch.count_nonzero(output) == 0
-        assert torch.isneginf(lse).all()
-        return
-    logits = (query[0].float() @ key[selected].float().T + query_rope[0].float() @ key_rope[selected].float().T) / 24
-    expected = logits.softmax(-1) @ key[selected].float()
-    torch.testing.assert_close(output, expected, atol=0.03, rtol=0.01)
-    torch.testing.assert_close(lse, logits.logsumexp(-1), atol=0.005, rtol=0.001)
+    graph = None
+    try:
+        output, maximum, total = torch.ops._C_ascend.npu_sparse_flash_attention(**inputs)
+        if graph_mode:
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                output, maximum, total = torch.ops._C_ascend.npu_sparse_flash_attention(**inputs)
+            for _ in range(3):
+                graph.replay()
+        output = output.cpu().float().reshape(heads, 512)
+        lse = (maximum.cpu().float() + total.cpu().float().log()).reshape(heads)
+        if selected_count == 0:
+            assert torch.count_nonzero(output) == 0
+            assert torch.isneginf(lse).all()
+            return
+        logits = (
+            query[0].float() @ key[selected].float().T + query_rope[0].float() @ key_rope[selected].float().T
+        ) / 24
+        expected = logits.softmax(-1) @ key[selected].float()
+        torch.testing.assert_close(output, expected, atol=0.03, rtol=0.01)
+        torch.testing.assert_close(lse, logits.logsumexp(-1), atol=0.005, rtol=0.001)
+    finally:
+        if graph is not None:
+            graph.reset()

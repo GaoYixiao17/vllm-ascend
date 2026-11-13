@@ -106,6 +106,9 @@ include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc/batch_matmul_transpose/op_host
 )
 
+# Match the headers used by the CANN feature checks below.
+include_directories(BEFORE ${ASCEND_HOME_PATH}/include)
+
 set(
   INCLUDES
   ${TORCH_INCLUDE_DIRS}

@@ -16,6 +16,9 @@ TILING_DATA_FIELD_DEF(uint32_t, vBytes);
 TILING_DATA_FIELD_DEF(uint64_t, hotTokens);
 TILING_DATA_FIELD_DEF(uint64_t, hostK);
 TILING_DATA_FIELD_DEF(uint64_t, hostV);
+TILING_DATA_FIELD_DEF(uint32_t, maxIo);
+TILING_DATA_FIELD_DEF(uint32_t, keyMrId);
+TILING_DATA_FIELD_DEF(uint32_t, valueMrId);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(DsaKvGather, DsaKvGatherTilingData)
 }

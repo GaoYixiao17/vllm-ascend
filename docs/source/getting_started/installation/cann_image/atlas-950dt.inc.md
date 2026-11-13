@@ -24,6 +24,8 @@
         export MODEL_CACHE="${HOME}/.cache"
 
         mkdir -p "$MODEL_CACHE"
+        # Triton uses npu-smi to select the 950DT compilation and launch path.
+        NPU_SMI="$(command -v npu-smi)"
 
         docker run --rm \
             --name vllm-ascend-cann \
@@ -35,7 +37,7 @@
             --device /dev/hisi_hdc \
             -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+            --mount "type=bind,src=$NPU_SMI,dst=/usr/local/bin/npu-smi,readonly" \
             -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
             -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
             -v /etc/ascend_install.info:/etc/ascend_install.info \
@@ -49,6 +51,8 @@
         export MODEL_CACHE="${HOME}/.cache"
 
         mkdir -p "$MODEL_CACHE"
+        # Triton uses npu-smi to select the 950DT compilation and launch path.
+        NPU_SMI="$(command -v npu-smi)"
 
         docker run --rm \
             --name vllm-ascend-cann \
@@ -60,7 +64,7 @@
             --device /dev/hisi_hdc \
             -v /usr/local/dcmi:/usr/local/dcmi \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+            --mount "type=bind,src=$NPU_SMI,dst=/usr/local/bin/npu-smi,readonly" \
             -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
             -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
             -v /etc/ascend_install.info:/etc/ascend_install.info \

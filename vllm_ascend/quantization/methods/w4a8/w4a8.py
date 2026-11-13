@@ -26,16 +26,12 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
-from vllm_ascend.utils import (
-    ASCEND_QUANTIZATION_METHOD,
-    COMPRESSED_TENSORS_METHOD,
-    dispose_tensor,
-    maybe_trans_nz,
-)
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import AscendMoEScheme, QuantType
 from ..registry import register_scheme
@@ -116,6 +112,16 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8
     act_quant_type: torch.dtype = torch.int8
     fused_activations = frozenset({"silu", "situ"})
+
+    def supports_fused_activation(self, activation) -> bool:
+        if (
+            getattr(activation, "value", activation) == "silu"
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            # A5's fused GMM rejects the A3 MSD assist matrix. Use exact signed
+            # weight unpacking and a separate INT8 GMM + activation instead.
+            return False
+        return super().supports_fused_activation(activation)
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
@@ -273,9 +279,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def _pack_to_int32(self, weight: torch.Tensor):
         # pack 4 int8(int4*2) to int32, because in pytorch, we need to use int32 to represent int4
-        assert weight.shape[-1] % 4 == 0, (
-            f"the last dim of weight needs to be divided by 4 but got shape {weight.shape}"
-        )
+        assert (
+            weight.shape[-1] % 4 == 0
+        ), f"the last dim of weight needs to be divided by 4 but got shape {weight.shape}"
         return weight.view(torch.int32).contiguous()
 
     def _process_scale(self, scale):
@@ -301,6 +307,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
+        if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED:
+            if self.use_expert_weight_list:
+                raise ValueError("A5 W4A8 unpacked GMM does not yet support expert weight lists")
+            if use_cann_megamoe(get_current_vllm_config()):
+                raise ValueError("A5 W4A8 INT requires the separate GMM path, not MXFP-only MegaMoE")
+            # Keep packed signed nibbles in ND. The A5 INT8 GMM path materializes
+            # one projection at a time, rather than permanently doubling all weights.
+            return
         layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
         layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
         tensor_names = (
@@ -510,6 +524,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         w1, w1_scale, _, w2_scale = self._get_mlp_weights(layer)
         bias1, _ = self._get_mlp_scale_bias(layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED:
+            result = self._a5_int8_gmm(hidden_states, w1, w1_scale, pertoken_scale, group_list, group_list_type)
+            dispose_tensor(mlp_compute_input.hidden_states)
+            return result
         scale = [w1_scale[0].to(w2_scale[0].dtype)]
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
@@ -533,6 +551,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED:
+            return self._a5_int8_gmm(hidden_states, w2, w2_scale, act_out_scale, group_list, group_list_type)
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,
@@ -543,6 +563,49 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_list_type=group_list_type,
             group_type=0,
             group_list=group_list,
+            output_dtype=torch.bfloat16,
+        )[0]
+
+    @staticmethod
+    def _unpack_signed_int4(packed):
+        if packed.dtype != torch.int8:
+            raise ValueError("A5 W4A8 requires ND int8 storage containing pairs of signed int4 weights")
+        if packed.device.type == "npu":
+            from vllm_ascend.ops.triton.unpack_int4 import unpack_signed_int4
+
+            return unpack_signed_int4(packed)
+        output = torch.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=torch.int8, device=packed.device)
+        low = packed.bitwise_and(15)
+        low.bitwise_xor_(8).sub_(8)
+        output[..., 0::2].copy_(low)
+        del low
+        high = packed.bitwise_right_shift(4).bitwise_and_(15)
+        high.bitwise_xor_(8).sub_(8)
+        output[..., 1::2].copy_(high)
+        return output
+
+    def _a5_int8_gmm(self, hidden_states, weights, scales, token_scale, group_list, group_list_type):
+        unpacked = [self._unpack_signed_int4(weight) for weight in weights]
+        float_scales = []
+        for scale in scales:
+            if scale.dtype == torch.int64:
+                # ModelSlim stores FP32 multiplier bits in the low half of int64.
+                scale = scale.to(torch.int32).view(torch.float32)
+            if scale.ndim == 3 and scale.shape[-2] == 1:
+                scale = scale.squeeze(-2)
+            float_scales.append(scale.float())
+        # The checkpoint's scale_bias is 8*sum(W4)*scale, solely the A3 MSD
+        # nibble-decomposition correction. Signed INT8 multiplication needs no
+        # such correction; applying it again would change the represented model.
+        return torch_npu.npu_grouped_matmul(
+            x=[hidden_states],
+            weight=unpacked,
+            scale=float_scales,
+            per_token_scale=[token_scale],
+            group_list=group_list,
+            group_list_type=group_list_type,
+            group_type=0,
+            split_item=2,
             output_dtype=torch.bfloat16,
         )[0]
 

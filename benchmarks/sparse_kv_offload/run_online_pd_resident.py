@@ -109,7 +109,6 @@ def prepare(options):
         index = command.index("--additional-config") + 1
         additional = json.loads(command[index])
         sparse = additional["sparse_kv_offload_config"]
-        sparse.pop("kvio_mock", None)
         if role == "decode":
             sparse.update(
                 transfer_backend="memfabric",

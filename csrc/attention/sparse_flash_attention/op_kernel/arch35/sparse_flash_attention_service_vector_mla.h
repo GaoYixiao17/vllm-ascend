@@ -805,7 +805,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
     sharedParams.returnSoftmaxLse = sparseAttnSharedkvBaseParams.returnSoftmaxLse;
     // A query can have no selected local keys even when its KV cache is nonempty.
     // Leave zero output and max/sum = 0 (LSE = -inf) for skipped queries.
-    sharedParams.needInit = sharedParams.returnSoftmaxLse && sharedParams.oriMaskMode == 0;
+    // A -1-only sparse row is skipped in every attention mode. Initialize its
+    // output even when LSE is not requested; allocator contents are not zeros.
+    sharedParams.needInit = true;
     for (uint32_t bIdx = 0; bIdx < sharedParams.bSize; bIdx++) {
         int64_t s2Size;
         if constexpr (KV_LAYOUT_T == SFA_LAYOUT::TND) {

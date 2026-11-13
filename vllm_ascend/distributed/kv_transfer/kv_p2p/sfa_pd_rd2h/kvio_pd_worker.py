@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Online layer-wise P/D workers using the bounded TCP KVIO mock transport.
+"""Online layer-wise P/D workers using the bounded TCP ingress and native remote KV storage.
 
 P sends live cache bytes synchronously from eager execution. D copies them into
 its KVIO segment/indexer caches on a receiver-owned stream, before acknowledging
@@ -23,7 +23,6 @@ import regex as re
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.utils.network_utils import get_ip
-
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol import VERSION
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import (
     Receiver,
@@ -66,14 +65,14 @@ def _layer_number(name: str) -> str:
 def _options(config: Any) -> tuple[dict[str, Any], float, int]:
     parallel = config.parallel_config
     if getattr(parallel, "tensor_parallel_size", 1) not in (1, 2, 4, 8):
-        raise ValueError("KVIO online P/D mock supports only symmetric TP1, TP2, TP4 or TP8 with PP/CP1")
+        raise ValueError("KVIO online P/D supports only symmetric TP1, TP2, TP4 or TP8 with PP/CP1")
     for name in (
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
         if getattr(parallel, name, 1) != 1:
-            raise ValueError("KVIO online P/D mock requires PP=PCP=DCP=1")
+            raise ValueError("KVIO online P/D requires PP=PCP=DCP=1")
     extra = config.kv_transfer_config.kv_connector_extra_config or {}
     timeout = extra.get("pd_read_timeout_s", _DEFAULT_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or timeout <= 0:
@@ -112,6 +111,7 @@ def _components(
     cache_config: Any,
     *,
     include_main: bool = True,
+    native_remote: bool = False,
 ) -> dict[tuple[str, str], _Component]:
     main_group, indexer_group = infer_sfa_component_group_ids(cache_config)
     groups = cache_config.kv_cache_groups
@@ -144,8 +144,8 @@ def _components(
         raise ValueError("KVIO P/D did not find required cache components")
     devices = {entry.tensor.device for entry in result.values()}
     if (
-        any(device.type not in ("cpu", "npu") for device in devices)
-        or len({device for device in devices if device.type != "cpu"}) > 1
+        any(device.type not in (("cpu", "npu", "meta") if native_remote else ("cpu", "npu")) for device in devices)
+        or len({device for device in devices if device.type == "npu"}) > 1
     ):
         raise ValueError("KVIO P/D worker components require CPU and at most one local NPU")
     return result
@@ -289,11 +289,19 @@ class KVIOPDConsumerWorker(_ParallelWorker):
             if backend is None:
                 raise RuntimeError("KVIO P/D consumer requires a registered KVIO backend")
             main = {name: backend.remote_caches(name) for name in self.offload_manager.offload_layer_names}
-            self._components = _components(main, kv_caches, self.kv_cache_config, include_main=self.tp_rank == 0)
+            self._native_backend = backend if getattr(backend, "native", False) else None
+            self._native_layer_names = {_layer_number(name): name for name in main}
+            self._components = _components(
+                main,
+                kv_caches,
+                self.kv_cache_config,
+                include_main=self.tp_rank == 0,
+                native_remote=self._native_backend is not None,
+            )
             self.layout_fingerprint = _fingerprint(self._components)
             self._device = next(
                 (entry.tensor.device for entry in self._components.values() if entry.tensor.device.type == "npu"),
-                torch.device("cpu"),
+                backend.device if self._native_backend is not None else torch.device("cpu"),
             )
         self._receiver = Receiver(
             self.side_channel_host,
@@ -550,10 +558,23 @@ class KVIOPDConsumerWorker(_ParallelWorker):
                     if self._owners.get((component.group, physical)) != external:
                         raise RuntimeError("KVIO P/D destination lease was revoked")
                     offset = (start % component.block_size) * component.token_bytes
-                    target = component.byte_blocks[physical, offset : offset + len(payload)]
-                    readback = self._copy(target, payload, state.allocation_ready)
-                    if target.device.type != "cpu":
+                    if component.tensor.device.type == "meta":
+                        stream = self._receiver_stream()
+                        with torch.npu.stream(stream):
+                            if state.allocation_ready is not None:
+                                stream.wait_event(state.allocation_ready)
+                            readback = self._native_backend.upload_remote_bytes(
+                                self._native_layer_names[key[0]],
+                                0 if key[1] == "k" else 1,
+                                physical * component.byte_blocks.shape[1] + offset,
+                                payload,
+                            )
                         state.allocation_ready = None
+                    else:
+                        target = component.byte_blocks[physical, offset : offset + len(payload)]
+                        readback = self._copy(target, payload, state.allocation_ready)
+                        if target.device.type != "cpu":
+                            state.allocation_ready = None
                     state.hashes.setdefault(key, hashlib.sha256()).update(readback)
                     self._audit["bytes"] += len(payload)
                 elif operation != "finish" or payload or start != end or end != state.num_tokens or not final:
@@ -681,7 +702,8 @@ class KVIOPDConsumerWorker(_ParallelWorker):
             self._cancel({state.internal_id for state in self._requests.values()})
         if self._receiver is not None:
             self._receiver.stop()
-        if self.tp_size > 1:
+        native = getattr(getattr(getattr(self, "offload_manager", None), "kvio_backend", None), "native", False)
+        if self.tp_size > 1 or native:
             with self._lock:
                 if not self._backend_closed:
                     # Drop borrowed mmap views only after the receiver has joined.

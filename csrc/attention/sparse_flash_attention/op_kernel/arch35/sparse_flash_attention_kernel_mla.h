@@ -573,9 +573,10 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
                 // s1和s2有任意一个不需要算, 则continue, 如果是当前核最后一次循环，则补充计算taskIdx+2的部分
                 bool s2NoNeedCalc =
                     ComputeS2LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo);
-                if (!s1NoNeedCalc && !s2NoNeedCalc && sharedParams.returnSoftmaxLse && constInfo.sparseMode == 0) {
-                    // Valid indices form a prefix. DCP can leave fewer selected
-                    // tokens than min(local KV length, sparse index capacity).
+                if (!s1NoNeedCalc && !s2NoNeedCalc) {
+                    // Valid indices form a prefix in both causal and DCP
+                    // attention. Padding must not enter softmax or reuse stale
+                    // workspace when the selected count changes on replay.
                     int64_t queryOffset = runParam.boIdx * constInfo.s1Size;
                     if constexpr (LAYOUT_T == SFA_LAYOUT::TND) {
                         queryOffset = runParam.boIdx == 0 ? 0 : actualSeqQlenAddr[runParam.boIdx - 1];

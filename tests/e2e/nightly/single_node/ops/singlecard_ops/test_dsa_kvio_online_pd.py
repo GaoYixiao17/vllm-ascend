@@ -82,7 +82,6 @@ def _config(producer):
             kv_port=0,
             kv_connector_extra_config={
                 "transfer_backend": "kvio",
-                "kvio_mock": True,
                 "use_layerwise": True,
                 "pd_read_timeout_s": 120,
                 "kvio_pd_max_chunk_bytes": 16384,
@@ -97,7 +96,7 @@ def _connector(producer, manager):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import kvio_pd_worker
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector import SfaRemoteD2HConnector
 
-    offload = SimpleNamespace(enabled=not producer, transfer_backend="kvio", kvio_mock=True)
+    offload = SimpleNamespace(enabled=not producer, transfer_backend="kvio")
     with (
         patch("vllm_ascend.ascend_config.init_ascend_config"),
         patch(

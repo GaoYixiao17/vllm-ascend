@@ -8,37 +8,21 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.distributed import (
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-    get_tp_group,
-)
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-    KVCacheSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, UniformTypeKVCacheSpecs
 from vllm.v1.utils import CpuGpuBuffer
-
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
-    DSA_FREE_HEAD_SEGMENT_STRIDE,
-    DsaPlanBackend,
-)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DSA_FREE_HEAD_SEGMENT_STRIDE
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     DSA_RESIDENT_SLOTS as DSA_RESIDENT_SLOTS,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
-    DSA_TOPK as DSA_TOPK,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
-    DsaPlan as _NpuFusedPlan,
-)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DSA_TOPK as DSA_TOPK
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlan as _NpuFusedPlan
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlanBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     _npu_cache_geometry as _npu_cache_geometry,
 )
@@ -225,10 +209,15 @@ def allocate_kv_offload_topk_profile_buffers(
             # Reserve fixed descriptors/ready/MR metadata during profiling.
             # The remote segment itself is variable-sized and charged once
             # per block by plan_sparse_kv_offload_memory, not allocated here.
+            # Fixed native SQ + two CQ rings, plus bounded ingress staging.
+            native_overhead = sparse_kv_offload_config.kvio_urma_aivs * 3 * (1 << 20)
+            native_overhead += 4096 * max(spec.head_size * spec.dtype.itemsize for spec in kv_cache_spec.values())
             buffers.append(
                 (
                     torch.empty(
-                        estimate_workspace_bytes(rows, num_offload_layers, pools), dtype=torch.int8, device="npu"
+                        estimate_workspace_bytes(rows, num_offload_layers, pools) + native_overhead,
+                        dtype=torch.int8,
+                        device="npu",
                     ),
                     torch.empty(0, device="npu"),
                 )
@@ -371,14 +360,7 @@ def plan_sparse_kv_offload_memory(
     usable_dram_bytes = max(dram_limit_bytes - host_alignment_reserve_bytes, 0)
     dram_limit_blocks = usable_dram_bytes // host_page_size_bytes
 
-    additional = getattr(vllm_config, "additional_config", None) or {}
-    sparse_config = additional.get("sparse_kv_offload_config", {}) if isinstance(additional, dict) else {}
-    tp_size = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1)
-    mock_remote_on_device = sparse_config.get("transfer_backend", "memfabric") == "kvio" and tp_size == 1
-    # The mock remote segment consumes HBM in addition to resident caches.
-    npu_page_size_bytes = (
-        total_page_size_bytes if keep_device_kv_cache or mock_remote_on_device else device_page_size_bytes
-    )
+    npu_page_size_bytes = total_page_size_bytes if keep_device_kv_cache else device_page_size_bytes
     npu_limit_blocks = max(available_device_memory_bytes, 0) // npu_page_size_bytes
 
     max_blocks_per_request = max(
@@ -452,14 +434,17 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
 ):
     if tp_rank == 0:
         sparse_config = get_ascend_config().sparse_kv_offload_config
-        allocator = (
-            {"allocator": torch.empty} if getattr(sparse_config, "transfer_backend", "memfabric") == "kvio" else {}
-        )
-        [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
-            [k_tensor_size, v_tensor_size],
-            alignment,
-            **allocator,
-        )
+        if sparse_config.transfer_backend == "kvio":
+            # Geometry only: real KV storage lives in the exported remote MR.
+            k_tensor_cpu = torch.empty(k_tensor_size, dtype=torch.int8, device="meta")
+            v_tensor_cpu = torch.empty(v_tensor_size, dtype=torch.int8, device="meta")
+        else:
+            allocator = {"allocator": torch.empty} if sparse_config.transfer_backend == "kvio" else {}
+            [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
+                [k_tensor_size, v_tensor_size],
+                alignment,
+                **allocator,
+            )
     else:
         k_tensor_cpu = None
         v_tensor_cpu = None
@@ -686,7 +671,7 @@ class SparseKVOffloadManager:
                     self.lookup_backend,
                     use_gather_sfa=True,
                     cache_dtype=vllm_config.cache_config.cache_dtype,
-                    kvio_mock=self.transfer_backend == "kvio",
+                    kvio_transport=self.transfer_backend == "kvio",
                 )
             else:
                 DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
@@ -969,69 +954,6 @@ class SparseKVOffloadManager:
             self.v_caches_cpu.clear()
             self.kvio_backend.close(unlink=False)
 
-    def _create_kvio_shared_store(self, device: torch.device):
-        """Map one cold segment into each local TP rank, without sharing pointers.
-
-        CPU virtual addresses and NPU mappings are process-local. Broadcast only
-        the file identity and tensor geometry, then attach/register independently.
-        Owner creation and peer attachment failures must reach every rank before
-        anyone proceeds into backend initialization or model collectives.
-        """
-        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_shared_store import KVIOSharedStore
-
-        store = None
-        payload = None
-        if self.tp_rank == 0:
-            path = None
-            try:
-                fd, path = tempfile.mkstemp(prefix="vllm-kvio-tp-")
-                os.close(fd)
-                os.unlink(path)
-                layout = [
-                    ((tuple(key.shape), key.dtype), (tuple(value.shape), value.dtype))
-                    for key, value in zip(self.k_caches_cpu, self.v_caches_cpu)
-                ]
-                size = sum(t.numel() * t.element_size() for t in (*self.k_caches_cpu, *self.v_caches_cpu))
-                store = KVIOSharedStore.create(path, size, device)
-                payload = {"path": path, "size": size, "layout": layout}
-            except Exception as exc:
-                if store is not None:
-                    store.close()
-                elif path is not None and os.path.exists(path):
-                    os.unlink(path)
-                payload = {"error": str(exc)}
-        payload = self.tp_group.broadcast_object(payload, src=0)
-        if "error" in payload:
-            raise RuntimeError(f"KVIO TP{self.tp_size} cold-store creation failed: {payload['error']}")
-        error = None
-        keys, values = [], []
-        try:
-            if self.tp_rank != 0:
-                store = KVIOSharedStore.attach(payload["path"], payload["size"], device)
-            offset = 0
-            for key_spec, value_spec in payload["layout"]:
-                for destination, (shape, dtype) in ((keys, key_spec), (values, value_spec)):
-                    size = int(np.prod(shape)) * dtype.itemsize
-                    destination.append(store.tensor[offset : offset + size].view(dtype).view(shape))
-                    offset += size
-            if len(keys) != len(self.offload_layer_names) or offset != payload["size"]:
-                raise ValueError("Shared KVIO cold-store layer geometry differs between TP ranks")
-        except Exception as exc:
-            error = str(exc)
-        errors = [None] * self.tp_size
-        torch.distributed.all_gather_object(errors, error, group=self.tp_group.cpu_group)
-        if self.tp_rank == 0:
-            # Existing mappings retain the physical pages after unlink. Peers
-            # have either attached or reported failure at the collective above.
-            os.unlink(payload["path"])
-        if any(message is not None for message in errors):
-            keys.clear()
-            values.clear()
-            if store is not None:
-                store.close()
-            raise RuntimeError(f"KVIO TP{self.tp_size} cold-store attachment failed: {errors}")
-        return store, keys, values
-
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -1125,10 +1047,6 @@ class SparseKVOffloadManager:
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
 
-            backend_options = {}
-            if self.tp_size > 1:
-                store, self.k_caches_cpu, self.v_caches_cpu = self._create_kvio_shared_store(device)
-                backend_options["shared_store"] = store
             self.kvio_backend = KVIOBackend(
                 self.offload_layer_names,
                 self.topk_buffers_k,
@@ -1136,27 +1054,23 @@ class SparseKVOffloadManager:
                 self.k_caches_cpu,
                 self.v_caches_cpu,
                 self.max_num_topk_rows,
-                **backend_options,
+                native_config=self.sparse_kv_offload_config,
             )
             self.kvio_stream = torch_npu.npu.Stream()
             for layer_name in self.offload_layer_names:
                 remote_k, remote_v = self.kvio_backend.remote_caches(layer_name)
                 # Tail bookkeeping uses this rank's device address: TP1 HBM
                 # or the independently registered TP-shared Host mapping.
-                addresses = (
-                    (remote_k.data_ptr(), remote_v.data_ptr())
-                    if self.tp_size == 1
-                    else tuple(self.kvio_backend.remote_address(layer_name, plane) for plane in (0, 1))
-                )
+                addresses = tuple(self.kvio_backend.remote_address(layer_name, plane) for plane in (0, 1))
                 self.gvas_k_bases.append(addresses[0])
                 self.gvas_v_bases.append(addresses[1])
                 self.cpu_block_lens.append(
                     tuple(t.numel() * t.element_size() // self.kv_cache_config.num_blocks for t in (remote_k, remote_v))
                 )
             logger.info(
-                "KVIO mock cold segment: %.3f GiB, storage=%s.",
+                "KVIO cold segment: %.3f GiB, storage=%s.",
                 self.kvio_backend.remote_pool_bytes / (1 << 30),
-                "device" if self.tp_size == 1 else "TP-shared mapped Host",
+                "remote URMA Host DRAM",
             )
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
@@ -1469,6 +1383,9 @@ class SparseKVOffloadManager:
             self.kvio_backend.configure_writeback(self.npu_pool_capacity, self.block_size)
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
+        if self.kvio_backend is not None and getattr(self.kvio_backend, "native", False):
+            self.kvio_backend.prepare_native_tail_pages(layer_name, metadata, self)
+            return
         from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
 
         layer = self._get_offload_layer_id(layer_name)
@@ -1481,9 +1398,6 @@ class SparseKVOffloadManager:
             ((self.topk_buffers_k[layer], host_k), (self.topk_buffers_v[layer], host_v))
         ):
             if cache.numel():
-                address_options = {}
-                if getattr(self, "kvio_backend", None) is not None and self.tp_size > 1:
-                    address_options["host_address"] = self.kvio_backend.remote_address(layer_name, plane)
                 # Packed FP8 is payload here: preserve every byte in tail copies.
                 if cache.dtype == torch.float8_e4m3fn:
                     cache, host = cache.view(torch.int8), host.view(torch.int8)
@@ -1503,7 +1417,10 @@ class SparseKVOffloadManager:
                     self.tail_host_blocks,
                     self.block_size,
                     layer_name == self.offload_layer_names[0],
-                    **address_options,
+                    # Reuse the registered address tensor. Constructing it
+                    # from a Python integer here performs a synchronous H2D
+                    # copy, which is forbidden during GLOBAL graph capture.
+                    host_address=self.tail_addresses[2 + plane, layer : layer + 1],
                 )
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
@@ -1938,12 +1855,12 @@ class SparseKVOffloadManager:
             assert layer_id > 0, "No previous layer to reuse."
             gvas_offset = self.gvas_k_bases[layer_id] - self.gvas_k_bases[layer_id - 1]
             addr_offset = self.addr_k_bases[layer_id] - self.addr_k_bases[layer_id - 1]
-            assert self.gvas_v_bases[layer_id] - self.gvas_v_bases[layer_id - 1] == gvas_offset, (
-                "k/v gvas base delta mismatch."
-            )
-            assert self.addr_v_bases[layer_id] - self.addr_v_bases[layer_id - 1] == addr_offset, (
-                "k/v addr base delta mismatch."
-            )
+            assert (
+                self.gvas_v_bases[layer_id] - self.gvas_v_bases[layer_id - 1] == gvas_offset
+            ), "k/v gvas base delta mismatch."
+            assert (
+                self.addr_v_bases[layer_id] - self.addr_v_bases[layer_id - 1] == addr_offset
+            ), "k/v addr base delta mismatch."
             self.gvas_buffer_npu += gvas_offset
             self.addr_buffer_npu += addr_offset
         else:

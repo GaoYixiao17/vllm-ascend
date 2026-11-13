@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-
+import torch
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as module
 
 
@@ -92,7 +92,7 @@ def test_memfabric_accepted_tail_keeps_existing_copy_and_visibility_join():
     manager.tp_group, manager.tail_visibility = MagicMock(), object()
     for name in ("addresses", "tags", "valid", "dirty", "request_pools", "host_blocks", "confirmed"):
         setattr(manager, "tail_" + name, object())
-    manager.topk_buffers_k = [object()]
+    manager.topk_buffers_k = [SimpleNamespace(dtype=torch.bfloat16)]
     manager.topk_buffers_v = [SimpleNamespace(shape=(1, 128, 64))]
     stream, sampled = MagicMock(), object()
     with (

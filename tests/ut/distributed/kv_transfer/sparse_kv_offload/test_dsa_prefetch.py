@@ -96,7 +96,7 @@ def test_group_gathers_use_exact_plan_and_independent_ready_buffers(backend, con
         assert gather.call_count == count
 
 
-@pytest.mark.parametrize("kvio", [False, True])
+@pytest.mark.parametrize("kvio", [False])
 def test_partial_capture_joins_auxiliary_work_before_scope_exit(kvio):
     manager, plan = inputs("turbo_lookup")
     context = SimpleNamespace(capturing=True)
@@ -123,7 +123,7 @@ def test_partial_capture_joins_auxiliary_work_before_scope_exit(kvio):
 
 
 @pytest.mark.parametrize("failed_copy", [0, 1, 2])
-@pytest.mark.parametrize("kvio", [False, True])
+@pytest.mark.parametrize("kvio", [False])
 def test_interrupted_group_copy_is_registered_for_pool_reuse(failed_copy, kvio):
     manager, plan = inputs("turbo_lookup")
     gather = MagicMock(side_effect=[object()] * failed_copy + [RuntimeError("interrupted")])
@@ -342,8 +342,6 @@ def test_private_plan_budget_covers_all_mtp_rows(backend, width):
         ("turbo_lookup", 2096, False, False),
         ("fused_lookup_update", 16400, False, False),
         ("turbo_lookup", 2096, True, False),
-        ("turbo_lookup", 2096, False, True),
-        ("turbo_lookup", 2096, True, True),
     ],
 )
 def test_profile_budget_accounts_for_ready_plans(backend, width, hidden, kvio):
@@ -358,7 +356,6 @@ def test_profile_budget_accounts_for_ready_plans(backend, width, hidden, kvio):
         prefetch_indexshare_kv=True,
         enable_prefetch_with_hidden_states=hidden,
         transfer_backend="kvio" if kvio else "memfabric",
-        kvio_mock=kvio,
     )
     empty = torch.empty
 
@@ -429,7 +426,7 @@ def test_prediction_key_reads_join_before_real_key_writes(captured):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-@pytest.mark.parametrize("kvio", [False, True])
+@pytest.mark.parametrize("kvio", [False])
 def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(interrupted, kvio):
     """Keep MTP prediction history-only and drain either data plane after an interrupted transfer."""
     predictor = object.__new__(module.DsaHiddenStatePrefetch)
@@ -616,7 +613,7 @@ def test_prediction_selection_reuses_device_dispatch_without_key_writes(quantize
 
 @pytest.mark.parametrize("size", [1, 4])
 @pytest.mark.parametrize("predicted", [False, True])
-@pytest.mark.parametrize("kvio", [False, True])
+@pytest.mark.parametrize("kvio", [False])
 def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicted, kvio):
     manager, plan = inputs("turbo_lookup", size)
     manager.sparse_kv_offload_config = SparseKVOffloadConfig(

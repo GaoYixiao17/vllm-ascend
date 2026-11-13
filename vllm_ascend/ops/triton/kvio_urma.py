@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Device-only ingress descriptor planning for persistent URMA PUT."""
+from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _tokens(
+    slots,
+    count,
+    mr_ids,
+    blocks,
+    offsets,
+    lengths,
+    hash_table,
+    error,
+    N: tl.constexpr,
+    WIDTH: tl.constexpr,
+    MR: tl.constexpr,
+    REMOTE: tl.constexpr,
+    TOKENS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+):
+    total = tl.full((), 0, tl.int64)
+    invalid = tl.full((), False, tl.int1)
+    for i in range(N):
+        slot = tl.load(slots + i).to(tl.int64)
+        if slot >= 0:
+            if slot < TOKENS:
+                block = 2 * (total + 1)
+                hashed = 2 * (block & (4 * CAPACITY - 2))
+                tl.store(mr_ids + total, MR)
+                tl.store(blocks + total, block)
+                tl.store(offsets + total, i * WIDTH)
+                tl.store(lengths + total, WIDTH)
+                tl.store(hash_table + hashed, block)
+                tl.store(hash_table + hashed + 1, REMOTE + slot * WIDTH)
+                total += 1
+            else:
+                invalid = True
+    tl.store(count, total)
+    tl.store(count + 1, 0)
+    tl.store(error, tl.where(invalid, -53, 0))
+
+
+def plan_tokens(ws, slots, width, mr, remote, tokens):
+    if slots.numel() > ws.mr_ids.numel():
+        raise ValueError("Native token PUT exceeds descriptor capacity")
+    _tokens[(1,)](
+        slots,
+        ws.io_nums,
+        ws.mr_ids,
+        ws.block_ids,
+        ws.mr_offsets,
+        ws.block_lengths,
+        ws.hash_table.view(-1),
+        ws.error_code,
+        slots.numel(),
+        width,
+        mr,
+        remote,
+        tokens,
+        ws.mr_ids.numel(),
+        debug=False,
+        sanitize_overflow=False,
+    )

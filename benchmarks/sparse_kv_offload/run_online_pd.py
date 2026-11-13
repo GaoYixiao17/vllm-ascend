@@ -3,7 +3,7 @@
 
 """Prepare or run actual KVIO connector P/D servers through the layerwise proxy.
 
-The socket transport is a functional mock, not RDMA. A reduced checkpoint runs
+Initial P/D ingress uses bounded TCP; cold KV reads/writes use native URMA. A reduced checkpoint runs
 the real model but is not acceptance of the full 78-layer GLM checkpoint.
 """
 
@@ -336,7 +336,9 @@ def server_arguments(options, role):
     if not producer:
         offload.update(
             transfer_backend="kvio",
-            kvio_mock=True,
+            kvio_urma_endpoint=str(getattr(options, "kvio_urma_endpoint", "")),
+            kvio_urma_library=str(getattr(options, "kvio_urma_library", "")),
+            kvio_urma_kernel=str(getattr(options, "kvio_urma_kernel", "")),
             lookup_backend="turbo_lookup",
             async_maintain=True,
             keep_device_kv_cache=False,
@@ -403,7 +405,7 @@ def server_arguments(options, role):
                 "kv_role": "kv_producer" if producer else "kv_consumer",
                 "kv_port": options.prefill_kv_port if producer else options.decode_kv_port,
                 "engine_id": f"kvio-online-{role}",
-                "kv_connector_extra_config": {"transfer_backend": "kvio", "kvio_mock": True, "use_layerwise": True},
+                "kv_connector_extra_config": {"transfer_backend": "kvio", "use_layerwise": True},
             }
         ),
     ]
@@ -618,7 +620,7 @@ def prepare(options):
         "model": str(options.model.resolve()),
         "main_layers": model["num_hidden_layers"],
         "full_78_layer_model": model["num_hidden_layers"] == 78,
-        "transport": "socket_mock_not_rdma",
+        "transport": "native_URMA_with_TCP_ingress",
         "snapshot_restore": False,
         "acceptance_batch_admission": admission_enabled(options),
         "mtp_tokens": options.mtp_tokens,
@@ -631,12 +633,12 @@ def prepare(options):
         "prefill_devices": list(prefill_cards),
         "decode_devices": list(decode_cards),
         "parallel_topology": topology,
-        "baseline_source": str(options.baseline_results.resolve())
-        if baseline is not None
-        else "unprovided_prepare_only",
-        "baseline_sha256": hashlib.sha256(options.baseline_results.read_bytes()).hexdigest()
-        if baseline is not None
-        else None,
+        "baseline_source": (
+            str(options.baseline_results.resolve()) if baseline is not None else "unprovided_prepare_only"
+        ),
+        "baseline_sha256": (
+            hashlib.sha256(options.baseline_results.read_bytes()).hexdigest() if baseline is not None else None
+        ),
         "commands": {},
         "cancel_probe": getattr(options, "cancel_probe", False),
         "require_mtp_acceptance": getattr(options, "require_mtp_acceptance", False),
@@ -1035,7 +1037,7 @@ def validate_put_evidence(audits, *, topology=None):
                 raise RuntimeError("Shared main PUT must be positive only on the TP owner")
         for name in totals:
             totals[name] += stats.get(name, 0)
-        for legacy, current in (("mock_writeback_planes", "put_descriptors"), ("mock_writeback_bytes", "put_bytes")):
+        for legacy, current in (("urma_writeback_planes", "put_descriptors"), ("urma_writeback_bytes", "put_bytes")):
             if legacy in stats and stats[legacy] != stats.get(current):
                 raise RuntimeError("Legacy writeback totals disagree with descriptor PUT counters")
     if any(value <= 0 for value in totals.values()):
@@ -1160,7 +1162,13 @@ def main():
         help="After formal requests, cancel an in-flight HTTP load and verify recovery",
     )
     parser.add_argument("--prepare-only", action="store_true")
+    for field in ("endpoint", "library", "kernel"):
+        parser.add_argument("--kvio-urma-" + field, default="")
     options = parser.parse_args()
+    if not options.prepare_only and not all(
+        (options.kvio_urma_endpoint, options.kvio_urma_library, options.kvio_urma_kernel)
+    ):
+        parser.error("Native KVIO requires --kvio-urma-endpoint, --kvio-urma-library and --kvio-urma-kernel")
     if not options.prepare_only and options.baseline_results is None:
         parser.error("Actual model acceptance requires explicit --baseline-results; prepare-only may omit it")
     if not 0 < options.memory_utilization <= 1 or min(options.output_tokens, options.rounds) <= 0:
@@ -1228,7 +1236,7 @@ def main():
         replay_observed = validate_native_replay(run, options.decode_eager)
         result = {
             "status": "passed",
-            "scope": "real model with socket mock transport; not RDMA",
+            "scope": "real model with native URMA cold KV and bounded TCP P/D ingress",
             "acceptance_batch_admission": config["acceptance_batch_admission"],
             "batch_admission_evidence": collect_batch_admission(
                 options, run, rounds, topology=config["parallel_topology"], plan=request_plan(options)
@@ -1243,9 +1251,11 @@ def main():
             "request_scenarios": config["request_scenarios"],
             "request_scenarios_sha256": config["request_scenarios_sha256"],
             "queue_evidence": json.loads((run / "queue-evidence.json").read_text()),
-            "device_batch_evidence": json.loads((run / "device-batch-evidence.json").read_text())
-            if config["request_scenarios"]["max_num_seqs"] > 1
-            else [],
+            "device_batch_evidence": (
+                json.loads((run / "device-batch-evidence.json").read_text())
+                if config["request_scenarios"]["max_num_seqs"] > 1
+                else []
+            ),
             "cancel_probe": cancel_probe,
             "prefetch_flags": config["prefetch_flags"],
             "prefetch_evidence": prefetch,
@@ -1255,9 +1265,11 @@ def main():
             "parallel_topology": config["parallel_topology"],
             "tp_execution_evidence": tp_execution,
             "tp_native_replay_evidence": tp_native_replay,
-            "shared_store_evidence": validate_shared_store_identity(audits["decode"], config["parallel_topology"])
-            if config["parallel_topology"]["tensor_parallel_size"] > 1
-            else None,
+            "shared_store_evidence": (
+                validate_shared_store_identity(audits["decode"], config["parallel_topology"])
+                if config["parallel_topology"]["tensor_parallel_size"] > 1
+                else None
+            ),
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     except Exception as error:

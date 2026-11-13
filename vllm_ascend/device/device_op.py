@@ -851,35 +851,23 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         sparse_mode: int = 3,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # torch.cat allocates a fresh contiguous output, so no extra
-        # .contiguous() pass is needed here.
-        query = torch.cat([ql_nope, q_pe], dim=-1)
-        result = torch_npu.npu_kv_quant_sparse_flash_attention(
-            query=query,
-            key=kv,
-            value=kv,
-            sparse_indices=topk_indices,
-            scale_value=sfa_impl.scale,
-            sparse_block_size=1,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_key,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=sparse_mode,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-            key_quant_mode=2,
-            value_quant_mode=2,
-            rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
-        )
         if return_lse:
-            raise RuntimeError(
-                "C8 sparse flash attention via torch_npu only returns attention_out; "
-                "cannot return softmax max/sum for DCP LSE merge."
-            )
-        return result
+            raise RuntimeError("A5 C8 sparse flash attention does not support DCP LSE merge.")
+        # The bundled op includes runtime TopK clipping. Its ACLNN ABI has
+        # additional LSE outputs, so it must use the matching custom binding
+        # rather than torch_npu's single-output CANN binding.
+        return BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention(
+            sfa_impl,
+            ql_nope,
+            q_pe,
+            kv,
+            block_table,
+            topk_indices,
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            sparse_mode=sparse_mode,
+            return_lse=False,
+        )
 
     @staticmethod
     def npu_moe_init_routing(

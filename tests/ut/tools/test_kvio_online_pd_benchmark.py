@@ -66,29 +66,6 @@ def options(tmp_path):
     )
 
 
-@pytest.mark.parametrize("mtp", [0, 3])
-@pytest.mark.parametrize("eager", [False, True])
-def test_live_connector_arguments_keep_prefill_and_decode_separate(runner, options, mtp, eager):
-    options.mtp_tokens, options.decode_eager = mtp, eager
-    for role in ("prefill", "decode"):
-        args = runner.server_arguments(options, role)
-        transfer = json.loads(args[args.index("--kv-transfer-config") + 1])
-        assert transfer["kv_connector"] == "SfaRemoteD2HConnector"
-        assert transfer["kv_connector_extra_config"]["transfer_backend"] == "kvio"
-        assert transfer["kv_connector_extra_config"]["kvio_mock"]
-        assert "Snapshot" not in json.dumps(transfer)
-        offload = json.loads(args[args.index("--additional-config") + 1])["sparse_kv_offload_config"]
-        assert offload["enabled"] == (role == "decode")
-        assert "--no-async-scheduling" in args
-        assert ("--enforce-eager" in args) == (role == "prefill" or eager)
-        assert ("--speculative-config" in args) == bool(mtp)
-        if mtp:
-            assert json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"] == 3
-        if role == "decode" and not eager:
-            assert json.loads(args[args.index("--compilation-config") + 1])["cudagraph_capture_sizes"] == [mtp + 1]
-        if role == "prefill":
-            assert args[args.index("--max-num-batched-tokens") + 1] == "1024"
-            assert "--enable-chunked-prefill" in args
 
 
 def test_prepare_generates_real_server_proxy_commands_without_starting(runner, options):
@@ -959,9 +936,9 @@ def test_online_acceptance_requires_new_descriptor_put_not_old_copy_counters(run
     if failure == "legacy_only":
         for name in ("put_calls", "put_descriptors", "put_bytes"):
             stats.pop(name)
-        stats.update(mock_writeback_planes=2, mock_writeback_bytes=128)
+        stats.update(urma_writeback_planes=2, urma_writeback_bytes=128)
     elif failure == "legacy_mismatch":
-        stats.update(mock_writeback_planes=2, mock_writeback_bytes=256)
+        stats.update(urma_writeback_planes=2, urma_writeback_bytes=256)
     else:
         stats[failure] = 0
     path.write_text(json.dumps(audit))
@@ -972,7 +949,7 @@ def test_online_acceptance_requires_new_descriptor_put_not_old_copy_counters(run
 def test_descriptor_put_aliases_may_be_compared_but_are_not_extra_evidence(runner, tmp_path):
     make_audits(tmp_path)
     audits = runner.validate_audits(tmp_path, 3)
-    audits["decode"][0]["kvio_get_stats"].update(mock_writeback_planes=2, mock_writeback_bytes=128)
+    audits["decode"][0]["kvio_get_stats"].update(urma_writeback_planes=2, urma_writeback_bytes=128)
     assert runner.validate_put_evidence(audits)["put_bytes"] == 128
 
 

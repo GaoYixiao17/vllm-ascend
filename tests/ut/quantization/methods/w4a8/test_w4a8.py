@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import regex as re
@@ -5,6 +6,7 @@ import torch
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_METHOD
 
@@ -13,6 +15,23 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     experts = 8
     input_size = 16
     output_size = 56
+
+    def test_a5_silu_uses_supported_separate_projection_path(self):
+        scheme = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+        with patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.get_current_hardware_profile",
+            return_value=SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+        ):
+            self.assertFalse(scheme.supports_fused_activation("silu"))
+            self.assertTrue(scheme.supports_fused_activation("situ"))
+
+    def test_signed_int4_unpack_preserves_both_nibbles(self):
+        values = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8).reshape(2, 8, 16)
+        result = AscendW4A8DynamicFusedMoEMethod._unpack_signed_int4(values)
+        expected = []
+        for byte in values.reshape(-1).tolist():
+            expected.extend([((byte & 15) ^ 8) - 8, (((byte >> 4) & 15) ^ 8) - 8])
+        self.assertTrue(torch.equal(result.reshape(-1), torch.tensor(expected, dtype=torch.int8)))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_ascend_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")

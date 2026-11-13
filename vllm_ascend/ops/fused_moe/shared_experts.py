@@ -27,12 +27,9 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
-    PreparedSharedExpertInput,
-    RoutedMoEMilestones,
-)
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import npu_stream_switch, shared_experts_calculation_stream
 
@@ -393,6 +390,14 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
+            clamp_limit = self.swiglu_limit
+            if (
+                clamp_limit <= 0
+                and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+            ):
+                # A5 requires a positive finite limit; max FP32 preserves the
+                # unbounded setting for every finite dequantized activation.
+                clamp_limit = torch.finfo(torch.float32).max
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -404,7 +409,7 @@ class AscendSharedExperts:
                 activate_left=True,
                 quant_mode=1,
                 swiglu_mode=1,
-                clamp_limit=self.swiglu_limit,
+                clamp_limit=clamp_limit,
                 **(
                     {}
                     if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)

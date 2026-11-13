@@ -1334,6 +1334,47 @@ class TestAscendSFAImpl(TestBase):
     def test_process_weights_for_fused_prolog_v3_unquantized(self):
         self._run_prolog_v3_weight_test(None, False)
 
+    def test_a5_prolog_slices_nd_storage_before_restoring_nz(self):
+        from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+
+        class InternalWeight:
+            def __init__(self, tensor):
+                self.tensor = tensor
+
+            def __getitem__(self, key):
+                raise AssertionError("Internal-format storage must be converted before slicing")
+
+        fused = torch.arange(24, dtype=torch.int8).reshape(4, 6)
+        query = torch.arange(16, dtype=torch.int8).reshape(2, 8)
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl._quant_type = AscendW8A8DynamicLinearMethod
+        impl.q_lora_rank = 2
+        impl.fused_qkv_a_proj = SimpleNamespace(
+            weight=SimpleNamespace(data=InternalWeight(fused)), weight_scale=torch.ones(6)
+        )
+        impl.q_proj = SimpleNamespace(weight=SimpleNamespace(data=InternalWeight(query)), weight_scale=torch.ones(8))
+        impl.enable_sparse_sfa_c8 = False
+        impl.is_kv_consumer = False
+
+        def cast(tensor, fmt):
+            if isinstance(tensor, InternalWeight):
+                self.assertEqual(fmt, 2)
+                return tensor.tensor
+            self.assertEqual(fmt, 29)
+            return tensor
+
+        with (
+            patch(
+                "vllm_ascend.attention.sfa_v1.get_current_hardware_profile",
+                return_value=SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+            ),
+            patch("torch_npu.npu_format_cast", side_effect=cast),
+        ):
+            impl._process_weights_for_fused_prolog_v3()
+        self.assertTrue(torch.equal(impl.weight_dq, fused[:, :2]))
+        self.assertTrue(torch.equal(impl.weight_dkv_kr, fused[:, 2:]))
+        self.assertTrue(torch.equal(impl.weight_uq_qr, query))
+
     def _run_prolog_v3_kv_consumer_dispose_test(self, rl_weight_update_enabled: bool):
         """Exercise the kv-consumer dispose branch of the PROLOG_V3 path."""
         mock_format_cast = patch("torch_npu.npu_format_cast", return_value=torch.randn(128, 128))
@@ -1638,3 +1679,32 @@ class TestAscendSFAImpl(TestBase):
         self.assertIs(impl._quant_type, AscendW8A8MXFP8DynamicLinearMethod)
 
     # (MLAPO runtime path requires NPU hardware; covered by integration tests.)
+
+
+def test_unquantized_mtp_prolog_does_not_wrap_auxiliary_scale():
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl._quant_type = None
+    impl.enable_sparse_sfa_c8 = False
+    impl.has_indexer = True
+    impl.local_num_heads = 2
+    impl.kv_lora_rank = 8
+    impl.qk_rope_head_dim = 4
+    impl.q_lora_rank = 8
+    impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
+    impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
+    impl.weight_dq = impl.weight_uq_qr = impl.W_UK_T = impl.weight_dkv_kr = torch.empty(1)
+    query_norm = torch.randn(2, 8, dtype=torch.bfloat16)
+    with patch(
+        "vllm_ascend.attention.sfa_v1.torch_npu.npu_mla_prolog_v3",
+        create=True,
+        return_value=(torch.randn(2, 2, 8), torch.randn(2, 2, 4), None, query_norm, torch.empty(0)),
+    ):
+        _, _, _, actual = impl._sfa_preprocess_prolog_v3(
+            hidden_states=torch.randn(2, 8, dtype=torch.bfloat16),
+            kv_cache=(torch.empty(1), torch.empty(1)),
+            cos=torch.randn(2, 4),
+            sin=torch.randn(2, 4),
+            slot_mapping=torch.arange(2),
+        )
+    assert isinstance(actual, torch.Tensor)
+    torch.testing.assert_close(actual, query_norm)

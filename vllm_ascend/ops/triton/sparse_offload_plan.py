@@ -412,6 +412,20 @@ def _prepare_tail_pages(
     origin,
     request_pools,
     host_blocks,
+    native_count,
+    native_mrs,
+    native_blocks,
+    native_offsets,
+    native_lengths,
+    native_hash,
+    native_error,
+    NATIVE: tl.constexpr,
+    TASKS: tl.constexpr,
+    MR: tl.constexpr,
+    REMOTE: tl.constexpr,
+    BYTES: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    HOST_PAGES: tl.constexpr,
     DIM: tl.constexpr,
     STRIDE: tl.constexpr,
     PAGE: tl.constexpr,
@@ -422,67 +436,99 @@ def _prepare_tail_pages(
     PUBLISH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    req, parity = tl.program_id(0), tl.program_id(1)
-    pool = tl.load(ids + req).to(tl.int32) - 1
-    begin = tl.load(cumulative + req - 1, req > 0, other=0)
-    end = tl.load(cumulative + req)
-    length = tl.load(lengths + req).to(tl.int32)
-    active = (pool >= 0) & (pool < POOLS) & (end > begin)
-    if PUBLISH:
-        if parity == 0:
-            tl.store(request_pools + req, tl.where(active, pool, -1))
-    if (pool >= 0) & (pool < POOLS) & (end > begin):
-        prefix = length - (end - begin)
-        initial = tl.load(origin + pool)
-        if initial < 0:
-            initial = prefix
+    # One native program owns the complete descriptor prefix. Avoid the A5
+    # compiler's global atomic lock across repeated tail-preparation launches.
+    # Local copies keep their existing parallel request/parity grid.
+    for task in range(TASKS):
+        if NATIVE:
+            req, parity = task // 2, task % 2
+        else:
+            req, parity = tl.program_id(0), tl.program_id(1)
+        pool = tl.load(ids + req).to(tl.int32) - 1
+        begin = tl.load(cumulative + req - 1, req > 0, other=0)
+        end = tl.load(cumulative + req)
+        length = tl.load(lengths + req).to(tl.int32)
+        active = (pool >= 0) & (pool < POOLS) & (end > begin)
         if PUBLISH:
             if parity == 0:
-                tl.store(origin + pool, initial)
-                tl.store(confirmed + pool, prefix)
-        last = tl.maximum(length - 1, 0) // PAGE
-        if PUBLISH:
-            logical_host = last - (last % 2 != parity).to(tl.int32)
-            host_block = tl.load(host_table + req * TABLE_STRIDE + logical_host, logical_host >= 0, other=-1)
-            tl.store(host_blocks + pool * 2 + parity, host_block)
-        first = tl.maximum(prefix, 0) // PAGE
-        logical = tl.where(first % 2 == parity, first, first + 1)
-        state = pool * 2 + parity
-        previous = tl.load(tags + state)
-        if (logical <= last) & (previous != logical):
-            pending = tl.load(dirty + state)
-            if (previous >= 0) & (pending != 0):
-                tl.store(errors + pool, 1)
-                tl.device_assert(False, "Uncommitted sparse KV tail overwritten")
-            # A new Decode page has no Host payload. Avoid even a masked
-            # load from block zero: mapped Host pools may leave it unmapped.
-            if logical * PAGE < initial:
-                host_block = tl.load(host_table + req * TABLE_STRIDE + logical)
-                hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
-                col = tl.arange(0, BLOCK)
-                host = tl.load(host_address).to(tl.pointer_type(cache.dtype.element_ty))
-                for chunk in range(tl.cdiv(PAGE * DIM, BLOCK)):
-                    offset = chunk * BLOCK + col
-                    mask = (offset < PAGE * DIM) & (logical * PAGE + offset // DIM < initial)
-                    value = tl.load(host + host_block * PAGE * DIM + offset, mask, other=0)
-                    tl.store(cache + hot * DIM + offset, value, offset < PAGE * DIM)
-            row = tl.arange(0, PAGE)
-            tl.store(valid + state * PAGE + row, (logical * PAGE + row < initial).to(tl.uint8))
-            tl.store(tags + state, logical)
-            tl.store(dirty + state, 0)
+                tl.store(request_pools + req, tl.where(active, pool, -1))
+        if (pool >= 0) & (pool < POOLS) & (end > begin):
+            prefix = length - (end - begin)
+            initial = tl.load(origin + pool)
+            if initial < 0:
+                initial = prefix
+            if PUBLISH:
+                if parity == 0:
+                    tl.store(origin + pool, initial)
+                    tl.store(confirmed + pool, prefix)
+            last = tl.maximum(length - 1, 0) // PAGE
+            if PUBLISH:
+                logical_host = last - (last % 2 != parity).to(tl.int32)
+                host_block = tl.load(host_table + req * TABLE_STRIDE + logical_host, logical_host >= 0, other=-1)
+                tl.store(host_blocks + pool * 2 + parity, host_block)
+            first = tl.maximum(prefix, 0) // PAGE
+            logical = tl.where(first % 2 == parity, first, first + 1)
+            state = pool * 2 + parity
+            previous = tl.load(tags + state)
+            if (logical <= last) & (previous != logical):
+                pending = tl.load(dirty + state)
+                if (previous >= 0) & (pending != 0):
+                    tl.store(errors + pool, 1)
+                    if NATIVE:
+                        tl.store(native_error, -53)
+                    tl.device_assert(False, "Uncommitted sparse KV tail overwritten")
+                # A new Decode page has no Host payload. Avoid even a masked
+                # load from block zero: mapped Host pools may leave it unmapped.
+                if logical * PAGE < initial:
+                    host_block = tl.load(host_table + req * TABLE_STRIDE + logical)
+                    hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
+                    col = tl.arange(0, BLOCK)
+                    if NATIVE:
+                        for chunk in range(tl.cdiv(PAGE * DIM, BLOCK)):
+                            offset = chunk * BLOCK + col
+                            tl.store(cache + hot * DIM + offset, 0, offset < PAGE * DIM)
+                        if (host_block >= 0) & (host_block < HOST_PAGES):
+                            index = tl.load(native_count)
+                            tl.store(native_count, index + 1)
+                            if index < CAPACITY:
+                                block = 2 * (index + 1)
+                                hashed = 2 * (block & (4 * CAPACITY - 2))
+                                tl.store(native_mrs + index, MR)
+                                tl.store(native_blocks + index, block)
+                                tl.store(native_offsets + index, hot * DIM * BYTES)
+                                tl.store(
+                                    native_lengths + index, tl.minimum(PAGE, initial - logical * PAGE) * DIM * BYTES
+                                )
+                                tl.store(native_hash + hashed, block)
+                                tl.store(native_hash + hashed + 1, REMOTE + host_block * PAGE * DIM * BYTES)
+                            else:
+                                tl.store(native_error, -54)
+                        else:
+                            tl.store(native_error, -53)
+                    else:
+                        host = tl.load(host_address).to(tl.pointer_type(cache.dtype.element_ty))
+                        for chunk in range(tl.cdiv(PAGE * DIM, BLOCK)):
+                            offset = chunk * BLOCK + col
+                            mask = (offset < PAGE * DIM) & (logical * PAGE + offset // DIM < initial)
+                            value = tl.load(host + host_block * PAGE * DIM + offset, mask, other=0)
+                            tl.store(cache + hot * DIM + offset, value, offset < PAGE * DIM)
+                row = tl.arange(0, PAGE)
+                tl.store(valid + state * PAGE + row, (logical * PAGE + row < initial).to(tl.uint8))
+                tl.store(tags + state, logical)
+                tl.store(dirty + state, 0)
 
-        # Reserve the generated range in this same launch. These bits describe
-        # the ordered KV writes, not payload readiness: commit runs only after
-        # the producer/attention streams have joined.
-        logical = tl.load(tags + state)
-        row = tl.arange(0, PAGE)
-        position = logical * PAGE + row
-        produced = (logical >= 0) & (position >= prefix) & (position < length)
-        initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
-        tl.store(valid + state * PAGE + row, tl.maximum(initialized, produced.to(tl.int32)).to(tl.uint8))
-        has_writes = (logical >= 0) & (logical * PAGE < length) & ((logical + 1) * PAGE > prefix)
-        changed = tl.maximum(tl.load(dirty + state), has_writes.to(tl.int32))
-        tl.store(dirty + state, changed)
+            # Reserve the generated range in this same launch. These bits describe
+            # the ordered KV writes, not payload readiness: commit runs only after
+            # the producer/attention streams have joined.
+            logical = tl.load(tags + state)
+            row = tl.arange(0, PAGE)
+            position = logical * PAGE + row
+            produced = (logical >= 0) & (position >= prefix) & (position < length)
+            initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
+            tl.store(valid + state * PAGE + row, tl.maximum(initialized, produced.to(tl.int32)).to(tl.uint8))
+            has_writes = (logical >= 0) & (logical * PAGE < length) & ((logical + 1) * PAGE > prefix)
+            changed = tl.maximum(tl.load(dirty + state), has_writes.to(tl.int32))
+            tl.store(dirty + state, changed)
 
 
 def prepare_tail_pages(
@@ -501,6 +547,9 @@ def prepare_tail_pages(
     publish,
     *,
     host_address=None,
+    native_workspace=None,
+    native_mr=0,
+    native_remote=0,
 ):
     """Admit/rotate clean pages and reserve this step's ordered KV writes.
 
@@ -512,7 +561,15 @@ def prepare_tail_pages(
         host_address = torch.tensor([host.data_ptr()], dtype=torch.int64, device=cache.device)
     elif isinstance(host_address, int):
         host_address = torch.tensor([host_address], dtype=torch.int64, device=cache.device)
-    _prepare_tail_pages[(getattr(metadata, "num_decodes", metadata.cum_query_lens.numel()), 2)](
+    ws = native_workspace
+    native_args = (
+        (ws.io_nums, ws.mr_ids, ws.block_ids, ws.mr_offsets, ws.block_lengths, ws.hash_table.view(-1), ws.error_code)
+        if ws is not None
+        else (cache,) * 7
+    )
+    requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
+    grid = (1, 1) if ws is not None else (requests, 2)
+    _prepare_tail_pages[grid](
         cache,
         host_address,
         metadata.req_ids_tensor,
@@ -526,6 +583,14 @@ def prepare_tail_pages(
         origin,
         request_pools,
         host_blocks,
+        *native_args,
+        ws is not None,
+        requests * 2 if ws is not None else 1,
+        native_mr,
+        native_remote,
+        cache.element_size(),
+        ws.mr_ids.numel() if ws is not None else 1,
+        host.shape[0],
         cache.shape[-1],
         cache.shape[1],
         page_size,

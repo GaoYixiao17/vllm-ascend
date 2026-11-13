@@ -25,7 +25,6 @@ from pydantic import ConfigDict, TypeAdapter, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1477,9 +1476,14 @@ class SparseKVOffloadConfig:
     _NPU_FUSED_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 1024 * 1024
 
     enabled: bool = False
-    # MemFabric remains the default; KVIO currently provides an explicit mock.
+    # MemFabric remains default; KVIO selects an native URMA transport.
     transfer_backend: Literal["memfabric", "kvio"] = "memfabric"
-    kvio_mock: bool = False
+    # Native A5 URMA: live token-none endpoint export and matching built artifacts.
+    kvio_urma_endpoint: str = ""
+    kvio_urma_library: str = ""
+    kvio_urma_kernel: str = ""
+    kvio_urma_device: str = "udmac0d1e2"
+    kvio_urma_aivs: int = 64
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
     # Select the attention consumer; ignored when both prefetches force Gather + SFA.
@@ -1503,17 +1507,27 @@ class SparseKVOffloadConfig:
             self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states
         )
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_mock(cls, values):
+        fields = getattr(values, "kwargs", values)
+        if isinstance(fields, dict) and "kvio_mock" in fields:
+            raise ValueError("kvio_mock was removed; KVIO requires a real URMA endpoint")
+        return values
+
     @model_validator(mode="after")
     def _validate_values(self):
         if self.transfer_backend == "kvio":
-            if not self.kvio_mock:
-                raise ValueError("KVIO currently requires kvio_mock=true; native transport is not enabled")
+            if not all((self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)):
+                raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
+            if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
+                raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
+            if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
+                raise ValueError("Native KVIO initially requires prefetch disabled")
             if self.lookup_backend != "turbo_lookup":
                 raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
             if self.keep_device_kv_cache:
-                raise ValueError("KVIO mock currently supports decode only, with keep_device_kv_cache=false")
-        elif self.kvio_mock:
-            raise ValueError("kvio_mock requires transfer_backend='kvio'")
+                raise ValueError("KVIO currently supports decode only, with keep_device_kv_cache=false")
         if self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
@@ -1543,31 +1557,23 @@ class SparseKVOffloadConfig:
             return
 
         if self.transfer_backend == "kvio":
-            tp_size = vllm_config.parallel_config.tensor_parallel_size
-            if tp_size not in (1, 2, 4, 8):
-                raise ValueError("KVIO mock supports tensor_parallel_size=1, 2, 4 or 8")
-            if tp_size > 1:
-                transfer = vllm_config.kv_transfer_config
-                extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-                if extra.get("transfer_backend") != "kvio" or extra.get("kvio_mock") is not True:
-                    raise ValueError(
-                        "KVIO multi-rank TP requires an explicit KVIO P/D connector; otherwise tensor_parallel_size=1"
-                    )
-                speculative = vllm_config.speculative_config
-                if speculative is not None and (
-                    getattr(speculative, "method", None) != "mtp" or speculative.num_speculative_tokens != 3
-                ):
-                    raise ValueError("KVIO multi-rank TP supports only disabled speculation or MTP3")
-                parallel = vllm_config.parallel_config
-                if any(
-                    getattr(parallel, dimension, 1) != 1
-                    for dimension in (
-                        "pipeline_parallel_size",
-                        "prefill_context_parallel_size",
-                        "decode_context_parallel_size",
-                    )
-                ):
-                    raise ValueError("KVIO multi-rank TP currently requires PP=PCP=DCP=1")
+            if get_ascend_device_type() != AscendDeviceType.A5:
+                raise ValueError("Native KVIO currently requires A5")
+            if vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError("Native KVIO initially supports TP1 only")
+            if not vllm_config.model_config.enforce_eager:
+                raise ValueError("Native KVIO initially requires enforce_eager=true")
+            speculative = vllm_config.speculative_config
+            if speculative is not None and (
+                speculative.num_speculative_tokens != 3
+                or getattr(speculative, "method", None) not in ("deepseek_mtp", "mtp")
+                or not getattr(speculative, "enforce_eager", False)
+            ):
+                raise ValueError("Native KVIO supports only eager MTP3 speculation")
+            transfer = vllm_config.kv_transfer_config
+            extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+            if extra.get("transfer_backend") != "kvio":
+                raise ValueError("Native KVIO requires a matching native KVIO P/D connector")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:

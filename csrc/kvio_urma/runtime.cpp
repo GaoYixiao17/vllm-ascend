@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: Apache-2.0
+// Worker-owned C API. Caller owns ACL initialization, device and stream.
+#include <acl/acl.h>
+#include <hccp.h>
+#include <hccp_ctx.h>
+#include <runtime/kernel.h>
+#include <tsd/tsd_client.h>
+#include <urma_types.h>
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "allocation_registry.hpp"
+#include "transport.hpp"
+using namespace native_urma;
+static void check_call(int rc, const char* call) {
+  if (rc)
+    throw std::runtime_error(std::string(call) + " rc=" + std::to_string(rc));
+}
+#define URMA_CALL(x) check_call((x), #x)
+static void require(bool ok, const char* msg) {
+  if (!ok) throw std::runtime_error(msg);
+}
+static void unhex(const std::string& text, void* dst, unsigned bytes) {
+  require(text.size() == bytes * 2, "invalid endpoint hex size");
+  auto p = static_cast<unsigned char*>(dst);
+  for (unsigned i = 0; i < bytes; ++i) {
+    size_t used = 0;
+    auto n = std::stoul(text.substr(i * 2, 2), &used, 16);
+    require(used == 2, "invalid hex");
+    p[i] = n;
+  }
+}
+struct NativeContext {
+  struct Resources {
+    void *qp = nullptr, *cq = nullptr, *rcq = nullptr;
+    Queue state{};
+  };
+  unsigned device = 0, physical_device = 0, lanes = 0;
+  bool initialized = false, tsd = false;
+  pid_t child = -1;
+  RaInitConfig init{};
+  void *ctx = nullptr, *token = nullptr, *remote_qp = nullptr,
+       *remote_mem = nullptr;
+  void *queue_memory = nullptr, *region_memory = nullptr, *args[2]{};
+  rtBinHandle bin = nullptr;
+  int transfer_stub = 0, finish_stub = 0;
+  std::vector<char> image;
+  std::vector<Resources> queues;
+  Params base{};
+  bool closing = false;
+  std::unique_ptr<AllocationRegistry> allocation_registry;
+  // No destructor calls ACL after worker teardown. Explicit close is required.
+  void close() {
+    closing = true;
+    URMA_CALL(aclrtSynchronizeDevice());
+    for (auto& q : queues)
+      if (q.qp) {
+        URMA_CALL(RaCtxQpDestroy(q.qp));
+        q.qp = nullptr;
+      }
+    if (allocation_registry) allocation_registry->close();
+    if (remote_mem) {
+      URMA_CALL(RaCtxRmemUnimport(ctx, remote_mem));
+      remote_mem = nullptr;
+    }
+    if (remote_qp) {
+      URMA_CALL(RaCtxQpUnimport(ctx, remote_qp));
+      remote_qp = nullptr;
+    }
+    for (auto& q : queues) {
+      if (q.rcq) {
+        URMA_CALL(RaCtxCqDestroy(ctx, q.rcq));
+        q.rcq = nullptr;
+      }
+      if (q.cq) {
+        URMA_CALL(RaCtxCqDestroy(ctx, q.cq));
+        q.cq = nullptr;
+      }
+    }
+    if (bin) {
+      URMA_CALL(rtDevBinaryUnRegister(bin));
+      bin = nullptr;
+    }
+    for (auto& arg : args)
+      if (arg) {
+        URMA_CALL(aclrtFree(arg));
+        arg = nullptr;
+      }
+    if (region_memory) {
+      URMA_CALL(aclrtFree(region_memory));
+      region_memory = nullptr;
+    }
+    if (queue_memory) {
+      URMA_CALL(aclrtFree(queue_memory));
+      queue_memory = nullptr;
+    }
+    if (token) {
+      URMA_CALL(RaCtxTokenIdFree(ctx, token));
+      token = nullptr;
+    }
+    if (ctx) {
+      URMA_CALL(RaCtxDeinit(ctx));
+      ctx = nullptr;
+    }
+    if (initialized) {
+      URMA_CALL(RaDeinit(&init));
+      initialized = false;
+    }
+    if (tsd) {
+      URMA_CALL(TsdProcessClose(device, child));
+      tsd = false;
+    }
+  }
+  void initialize_context(const char* name) {
+    RaInfo ri{};
+    ri.mode = 1;
+    ri.phyId = physical_device;
+    unsigned count = 0;
+    // HCCL may already own the process-wide online RA/HDC service. A second
+    // RaInit then fails with EEXIST. Probe the usable public API first; borrow
+    // that service without opening/closing its TSD child or calling RaDeinit.
+    const bool borrow_ra = RaGetDevEidInfoNum(ri, &count) == 0 && count > 0;
+    if (!borrow_ra) initialize_owned_ra();
+    URMA_CALL(RaGetDevEidInfoNum(ri, &count));
+    require(count && count <= 4096, "invalid EID count");
+    std::vector<HccpDevEidInfo> eids(count);
+    URMA_CALL(RaGetDevEidInfoList(ri, eids.data(), &count));
+    const HccpDevEidInfo* selected = nullptr;
+    for (auto& eid : eids)
+      if (!std::strcmp(name, eid.name)) {
+        selected = &eid;
+        break;
+      }
+    require(selected, "requested native URMA endpoint absent");
+    CtxInitCfg cfg{};
+    cfg.mode = 1;
+    CtxInitAttr attr{};
+    attr.phyId = physical_device;
+    attr.ub.eidIndex = selected->eidIndex;
+    attr.ub.eid = selected->eid;
+    URMA_CALL(RaCtxInit(&cfg, &attr, &ctx));
+    HccpTokenId tok{};
+    URMA_CALL(RaCtxTokenIdAlloc(ctx, &tok, &token));
+    std::fprintf(stderr, "Native URMA RA ownership=%s physical_device=%u\n",
+                 borrow_ra ? "caller" : "worker", physical_device);
+  }
+  void initialize_owned_ra() {
+    char hdc[] = "--hdcType=18";
+    ProcExtParam ext{};
+    ext.paramInfo = hdc;
+    ext.paramLen = sizeof(hdc);
+    ProcOpenArgs oa{};
+    oa.procType = TSD_SUB_PROC_HCCP;
+    oa.extParamList = &ext;
+    oa.extParamCnt = 1;
+    oa.subPid = &child;
+    URMA_CALL(TsdProcessOpen(device, &oa));
+    require(child > 0, "invalid HCCP PID");
+    tsd = true;
+    init.phyId = physical_device;
+    init.nicPosition = 1;
+    init.hdcType = 18;
+    init.enableHdcAsync = true;
+    URMA_CALL(RaInit(&init));
+    initialized = true;
+  }
+  std::vector<Queue> create_queues() {
+    DevBaseAttr caps{};
+    URMA_CALL(RaGetDevBaseAttr(ctx, &caps));
+    QpCreateAttr qa{};
+    qa.sqDepth = 4096;
+    qa.rqDepth = 256;
+    qa.transportMode = CONN_RM;
+    qa.ub.mode = JETTY_MODE_USER_CTL_NORMAL;
+    qa.ub.tokenIdHandle = token;
+    qa.ub.tokenValue = 4242;
+    qa.ub.rnrRetry = 7;
+    qa.ub.flag.bs.shareJfr = 1;
+    qa.ub.jfsFlag.bs.errorSuspend = 1;
+    qa.ub.extMode.sqebbNum = 4096;
+    bool ctp = false;
+    for (unsigned i = 0; i < MAX_PRIORITY_CNT; ++i)
+      if (caps.ub.priorityInfo[i].tpType.bs.ctp) {
+        qa.ub.priority = i;
+        ctp = true;
+        break;
+      }
+    require(ctp, "CTP priority unavailable");
+    queues.resize(lanes);
+    std::vector<Queue> states;
+    for (auto& q : queues) {
+      CqInfoT cq{};
+      cq.in.depth = kRingDepth;
+      cq.in.ub.mode = JFC_MODE_USER_CTL_NORMAL;
+      URMA_CALL(RaCtxCqCreate(ctx, &cq, &q.cq));
+      CqInfoT rcq{};
+      rcq.in = cq.in;
+      URMA_CALL(RaCtxCqCreate(ctx, &rcq, &q.rcq));
+      qa.scqHandle = q.cq;
+      qa.rcqHandle = q.rcq;
+      qa.srqHandle = q.cq;
+      QpCreateInfo qi{};
+      URMA_CALL(RaCtxQpCreate(ctx, &qa, &qi, &q.qp));
+      require(qi.ub.sqBuffVa && qi.ub.dbAddr && cq.out.bufAddr &&
+                  cq.out.swdbAddr && qi.ub.dbTokenId == 0 &&
+                  qi.ub.wqebbSize == 64 && cq.out.cqeSize == 64,
+              "unsupported normal queue mapping");
+      q.state.sq = qi.ub.sqBuffVa;
+      q.state.cq = cq.out.bufAddr;
+      q.state.sq_db = qi.ub.dbAddr;
+      q.state.cq_db = cq.out.swdbAddr;
+      states.push_back(q.state);
+    }
+    return states;
+  }
+  void import_peer(const char* endpoint) {
+    std::ifstream file(endpoint);
+    require(bool(file), "cannot open native endpoint file");
+    std::map<std::string, std::string> values;
+    std::string line, section;
+    while (std::getline(file, line)) {
+      auto begin = line.find_first_not_of(" -\t");
+      if (begin == std::string::npos) continue;
+      auto colon = line.find(':', begin);
+      if (colon == std::string::npos) continue;
+      auto key = line.substr(begin, colon - begin),
+           value = line.substr(colon + 1);
+      auto v = value.find_first_not_of(" \t\r");
+      value = v == std::string::npos ? "" : value.substr(v);
+      if (key == "qp_key" || key == "mem_key") section = key;
+      if (key == "size" || key == "value") key = section + "." + key;
+      values[key] = value;
+    }
+    QpImportInfoT peer{};
+    peer.in.key.size = std::stoul(values.at("qp_key.size"));
+    require(peer.in.key.size == 32, "wrong native QP key ABI");
+    unhex(values.at("qp_key.value"), peer.in.key.value, 64);
+    peer.in.ub.mode = JETTY_IMPORT_MODE_NORMAL;
+    peer.in.ub.type = TARGET_TYPE_JETTY;
+    peer.in.ub.tpType = 1;
+    URMA_CALL(RaCtxQpImport(ctx, &peer, &remote_qp));
+    MrImportInfoT mem{};
+    mem.in.key.size = std::stoul(values.at("mem_key.size"));
+    require(mem.in.key.size == sizeof(urma_seg_t), "wrong native segment ABI");
+    unhex(values.at("mem_key.value"), mem.in.key.value, 128);
+    urma_seg_t exported{};
+    std::memcpy(&exported, mem.in.key.value, sizeof(exported));
+    require(exported.attr.bs.token_policy == URMA_TOKEN_NONE,
+            "native Host exporter must use token NONE");
+    mem.in.ub.flags.bs.access = MEM_SEG_ACCESS_READ | MEM_SEG_ACCESS_WRITE;
+    URMA_CALL(RaCtxRmemImport(ctx, &mem, &remote_mem));
+    base.remote = std::stoull(values.at("remote_addr"));
+    base.remote_bytes = std::stoull(values.at("remote_size"));
+    require(base.remote == exported.ubva.va &&
+                base.remote_bytes <= exported.len && base.remote_bytes &&
+                base.remote <= UINT64_MAX - base.remote_bytes,
+            "invalid exported remote bounds");
+    base.tpn = peer.out.ub.tpn;
+    base.segment = exported.token_id >> 8;
+    unsigned char eid[16];
+    unhex(values.at("eid"), eid, 16);
+    auto encoded = reinterpret_cast<unsigned char*>(base.eid);
+    for (unsigned i = 0; i < 16; ++i) encoded[i] = eid[15 - i];
+  }
+  void register_regions(const Region* regions, unsigned region_count) {
+    for (unsigned i = 0; i < region_count; ++i)
+      require(regions[i].address && regions[i].bytes &&
+                  regions[i].address <= UINT64_MAX - regions[i].bytes,
+              "invalid local region");
+    auto register_memory = [this](const Region& allocation) -> void* {
+      MrRegInfoT reg{};
+      reg.in.mem.addr = allocation.address;
+      reg.in.mem.size = allocation.bytes;
+      reg.in.ub.flags.bs.tokenPolicy = MEM_SEG_TOKEN_PLAIN_TEXT;
+      reg.in.ub.flags.bs.access =
+          MEM_SEG_ACCESS_READ | MEM_SEG_ACCESS_WRITE | MEM_SEG_ACCESS_ATOMIC;
+      reg.in.ub.flags.bs.cacheable = 1;
+      reg.in.ub.flags.bs.nonPin = 1;
+      reg.in.ub.flags.bs.tokenIdValid = 1;
+      reg.in.ub.tokenValue = 4242;
+      reg.in.ub.tokenIdHandle = token;
+      void* handle = nullptr;
+      URMA_CALL(RaCtxLmemRegister(ctx, &reg, &handle));
+      return handle;
+    };
+    allocation_registry = std::make_unique<AllocationRegistry>(
+        device,
+        [](uint64_t address) {
+          void* base = nullptr;
+          size_t bytes = 0;
+          URMA_CALL(aclrtMemGetAddressRange(reinterpret_cast<void*>(address),
+                                            &base, &bytes));
+          return Region{reinterpret_cast<uint64_t>(base), bytes};
+        },
+        register_memory,
+        [this](void* handle) { URMA_CALL(RaCtxLmemUnregister(ctx, handle)); });
+    for (unsigned i = 0; i < region_count; ++i)
+      allocation_registry->acquire(regions[i]);
+  }
+  void upload_metadata(const std::vector<Queue>& states, const Region* regions,
+                       unsigned region_count) {
+    URMA_CALL(aclrtMalloc(&queue_memory, states.size() * sizeof(Queue),
+                          ACL_MEM_MALLOC_HUGE_FIRST));
+    URMA_CALL(aclrtMemcpy(queue_memory, states.size() * sizeof(Queue),
+                          states.data(), states.size() * sizeof(Queue),
+                          ACL_MEMCPY_HOST_TO_DEVICE));
+    URMA_CALL(aclrtMalloc(&region_memory, region_count * sizeof(Region),
+                          ACL_MEM_MALLOC_HUGE_FIRST));
+    URMA_CALL(aclrtMemcpy(region_memory, region_count * sizeof(Region), regions,
+                          region_count * sizeof(Region),
+                          ACL_MEMCPY_HOST_TO_DEVICE));
+    base.queues = (uintptr_t)queue_memory;
+    base.regions = (uintptr_t)region_memory;
+  }
+  void load_kernel(const char* kernel) {
+    std::ifstream binary(kernel, std::ios::binary);
+    require(bool(binary), "cannot open native kernel binary");
+    image.assign(std::istreambuf_iterator<char>(binary),
+                 std::istreambuf_iterator<char>());
+    rtDevBinary_t desc{};
+    desc.magic = RT_DEV_BINARY_MAGIC_ELF_AIVEC;
+    desc.data = image.data();
+    desc.length = image.size();
+    URMA_CALL(rtDevBinaryRegister(&desc, &bin));
+    URMA_CALL(rtFunctionRegister(bin, &transfer_stub, "kvio_urma_transfer_v3",
+                                 "kvio_urma_transfer_v3", 0));
+    URMA_CALL(rtFunctionRegister(bin, &finish_stub, "kvio_urma_finish_v3",
+                                 "kvio_urma_finish_v3", 0));
+  }
+  void open(unsigned requested_device, const char* name, const char* endpoint,
+            const char* kernel, unsigned requested_lanes, const Region* regions,
+            unsigned region_count) {
+    device = requested_device;
+    lanes = requested_lanes;
+    int32_t active = -1;
+    int64_t cores = 0;
+    URMA_CALL(aclrtGetDevice(&active));
+    require(active == int(device),
+            "native URMA must use caller's active device");
+    int32_t physical = -1;
+    URMA_CALL(aclrtGetPhyDevIdByLogicDevId(active, &physical));
+    require(physical >= 0, "invalid native URMA physical device mapping");
+    physical_device = unsigned(physical);
+    URMA_CALL(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores));
+    require(lanes && lanes <= kMaxAivs && lanes <= uint64_t(cores) &&
+                !(lanes & (lanes - 1)),
+            "invalid AIV count");
+    require(regions && region_count && region_count <= 4096,
+            "invalid registration count");
+    base.lanes = lanes;
+    base.region_count = region_count;
+    initialize_context(name);
+    const auto states = create_queues();
+    import_peer(endpoint);
+    register_regions(regions, region_count);
+    upload_metadata(states, regions, region_count);
+    load_kernel(kernel);
+  }
+};
+static void message(char* dst, size_t capacity, const char* text) {
+  if (dst && capacity) std::snprintf(dst, capacity, "%s", text);
+}
+extern "C" int kvio_urma_create(unsigned device, const char* name,
+                                const char* endpoint, const char* kernel,
+                                unsigned lanes, const Region* regions,
+                                unsigned count, void** out, char* error,
+                                size_t capacity) {
+  if (!out) return -1;
+  auto c = new NativeContext;
+  *out = c;  // Retain failed-open ownership if cleanup needs retry.
+  try {
+    c->open(device, name, endpoint, kernel, lanes, regions, count);
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, capacity, e.what());
+    return -1;
+  }
+}
+extern "C" uint64_t kvio_urma_remote_bytes(void* opaque) {
+  return static_cast<NativeContext*>(opaque)->base.remote_bytes;
+}
+extern "C" int kvio_urma_bind(void* opaque, const uint64_t* pointers,
+                              unsigned capacity, char* error, size_t length) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(!c->args[0] && capacity && !(capacity & (capacity - 1)) &&
+                capacity <= 131072,
+            "invalid or already bound workspace");
+    c->base.count = pointers[0];
+    c->base.mr_ids = pointers[1];
+    c->base.block_ids = pointers[2];
+    c->base.offsets = pointers[3];
+    c->base.lengths = pointers[4];
+    c->base.hash = pointers[5];
+    c->base.error = pointers[6];
+    c->base.wait = pointers[7];
+    c->base.capacity = capacity;
+    for (unsigned i = 0; i < 8; ++i)
+      require(pointers[i], "null native descriptor pointer");
+    for (unsigned read = 0; read < 2; ++read) {
+      auto p = c->base;
+      p.read = read;
+      URMA_CALL(
+          aclrtMalloc(&c->args[read], sizeof(p), ACL_MEM_MALLOC_HUGE_FIRST));
+      URMA_CALL(aclrtMemcpy(c->args[read], sizeof(p), &p, sizeof(p),
+                            ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, length, e.what());
+    return -1;
+  }
+}
+extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
+                                char* error, size_t length) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(!c->closing,
+            "native context is closing; only close retry is permitted");
+    require(read <= 1 && c->args[read] && stream,
+            "unbound native context or stream");
+    int32_t device = -1;
+    URMA_CALL(aclrtGetDevice(&device));
+    require(device == int32_t(c->device), "native context device changed");
+    void* args[] = {c->args[read]};
+    URMA_CALL(rtKernelLaunch(&c->transfer_stub, c->lanes, args, sizeof(args),
+                             nullptr, stream));
+    URMA_CALL(rtKernelLaunch(&c->finish_stub, 1, args, sizeof(args), nullptr,
+                             stream));
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, length, e.what());
+    return -1;
+  }
+}
+extern "C" int kvio_urma_close(void* opaque, char* error, size_t length) {
+  if (!opaque) return 0;
+  auto c = static_cast<NativeContext*>(opaque);
+  try {
+    c->close();
+    delete c;
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, length, e.what());
+    return -1;
+  }
+}
+
+extern "C" unsigned kvio_urma_abi_version() { return 3; }
+extern "C" int kvio_urma_stats(void* opaque, uint64_t* out, unsigned count) {
+  if (!opaque || !out || count != 6) return -1;
+  auto c = static_cast<NativeContext*>(opaque);
+  out[0] = c->base.region_count;
+  out[1] =
+      c->allocation_registry ? c->allocation_registry->physical_count() : 0;
+  out[2] =
+      c->allocation_registry ? c->allocation_registry->registered_bytes() : 0;
+  out[3] = c->lanes * 3ULL * 1024 * 1024;
+  out[4] = c->lanes * sizeof(Queue) + c->base.region_count * sizeof(Region) +
+           2 * sizeof(Params);
+  out[5] = c->lanes;
+  return 0;
+}

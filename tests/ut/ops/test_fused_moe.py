@@ -2479,3 +2479,32 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
         assert not any("ascend_moe_forward_complete" in str(node.target) for node in graph.graph.nodes)
     finally:
         library._destroy()
+
+
+@pytest.mark.parametrize(
+    "a5,limit,expected", [(True, 0.0, torch.finfo(torch.float32).max), (True, 3.0, 3.0), (False, 0.0, 0.0)]
+)
+def test_shared_int8_unbounded_swiglu_limit_on_a5(monkeypatch, a5, limit, expected):
+    family = shared_experts_module.DeviceAdaptorFamily
+    executor = AscendSharedExperts.__new__(AscendSharedExperts)
+    executor.layer = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=None, weight_scale=None, weight_scale_fp32=None),
+        down_proj=SimpleNamespace(weight=None, weight_scale=None),
+    )
+    executor.situ_activation = None
+    executor.swiglu_limit = limit
+    executor.swiglu_alpha = 1.0
+    executor.swiglu_beta = 0.0
+    executor._wait_for_milestone = MagicMock()
+    executor._wait_for_routed_stage = MagicMock()
+    profile = SimpleNamespace(
+        device_adaptor_family=family.FP8_OPTIMIZED if a5 else family.STANDARD, supports=lambda _: False
+    )
+    monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(shared_experts_module.torch_npu, "npu_dynamic_quant", MagicMock(return_value=(None, None)))
+    monkeypatch.setattr(shared_experts_module.torch_npu, "npu_quant_matmul", MagicMock(return_value=None))
+    activation = MagicMock(return_value=(None, None))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_dequant_swiglu_quant", activation, raising=False)
+    milestones = SimpleNamespace(router_output_ready=None, routed_gmm2_start=None)
+    executor._run_a8_int_mlp(torch.ones(1, 4), milestones, None, "down")
+    assert activation.call_args.kwargs["clamp_limit"] == expected

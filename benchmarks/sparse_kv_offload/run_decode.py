@@ -45,12 +45,7 @@ def counter(raw, name):
 def build_arguments(options):
     """Use the measured TP1/DP16/EP16 C8 configuration; vary only BS and budget."""
     backend = getattr(options, "transfer_backend", "memfabric")
-    mock = getattr(options, "kvio_mock", False)
     eager = getattr(options, "enforce_eager", False)
-    if backend == "kvio" and not mock:
-        raise ValueError("KVIO acceptance requires --kvio-mock")
-    if mock and backend != "kvio":
-        raise ValueError("--kvio-mock requires --transfer-backend kvio")
     # 64K/128 = 512 prefix blocks, plus five decode blocks and shared headroom.
     # Reserve the pool's null block as well as one max-length request.
     minimum_blocks = (REPLAY_MAX_MODEL_LEN + REPLAY_BLOCK_SIZE - 1) // REPLAY_BLOCK_SIZE + 1
@@ -72,12 +67,8 @@ def build_arguments(options):
         offload.update(prefetch_indexshare_kv=indexshare, enable_prefetch_with_hidden_states=prediction)
     if prediction:
         offload["prefetch_top_k"] = REPLAY_TOPK
-    if backend == "kvio":
-        if indexshare or prediction:
-            raise ValueError("KVIO mock acceptance currently requires both prefetch options disabled")
-        offload.update(transfer_backend="kvio", kvio_mock=True)
     transfer = {
-        "kv_connector": "KVIOMockSnapshotConnector" if backend == "kvio" else "SfaRemoteD2HConnector",
+        "kv_connector": "SfaRemoteD2HConnector",
         "kv_role": "kv_consumer",
         "kv_port": getattr(options, "kv_port", 43310),
         "engine_id": "matrix-turbo-no-prefetch-exact",
@@ -141,8 +132,6 @@ def build_arguments(options):
     ]
     if eager:
         args.append("--enforce-eager")
-    if backend == "kvio":
-        args.append("--no-async-scheduling")
     return args, blocks
 
 
@@ -181,14 +170,13 @@ def prepare(options):
         "input": str(options.input.resolve()),
         "snapshot": str(options.snapshot.resolve()),
         "transfer_backend": getattr(options, "transfer_backend", "memfabric"),
-        "kvio_mock": getattr(options, "kvio_mock", False),
         "enforce_eager": getattr(options, "enforce_eager", False),
     }
     (run / "config.json").write_text(json.dumps(config, indent=2))
     (run / "control.json").write_text(json.dumps({"label": "startup", "bs": options.local_bs, "profile": False}))
     boot = run / "bootstrap"
     boot.mkdir()
-    bootstrap = "kvio_worker_bootstrap.py" if config["transfer_backend"] == "kvio" else "worker_bootstrap.py"
+    bootstrap = "worker_bootstrap.py"
     (boot / "sitecustomize.py").write_text((BUNDLE / bootstrap).read_text())
     (boot / "benchmark_paths.py").write_text(
         "from pathlib import Path\n"
@@ -342,8 +330,7 @@ def main():
         "--prefetch-hidden-states", action="store_true", help="Predict and prefetch the next group leader KV"
     )
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--transfer-backend", choices=["memfabric", "kvio"], default="memfabric")
-    parser.add_argument("--kvio-mock", action="store_true", help="Use descriptor-driven device copies; no network I/O")
+    parser.add_argument("--transfer-backend", choices=["memfabric"], default="memfabric")
     parser.add_argument("--enforce-eager", action="store_true", help="Disable target Graph capture")
     parser.add_argument(
         "--cache-dtype",
@@ -409,11 +396,6 @@ def main():
         else:
             audit = json.loads((run / f"graph-bs{options.local_bs}-dp0.json").read_text())
             assert audit["graph_tokens"] == 4 * options.local_bs and "FULL" in audit["graph_mode"], audit
-            if options.kvio_mock:
-                assert "Replaying aclgraph" in (run / "service.log").read_text(errors="replace"), (
-                    "KVIO FULL acceptance requires an actual native ACLGraph replay"
-                )
-                audit["native_replay_observed"] = True
         rounds = [measure(run, config, f"{prefix}-r{i}") for i in (1, 2, 3)]
         counts = {key: sum(row["counters"][key] for row in rounds) for key in COUNTERS}
         drafts, proposed, accepted = (counts[key] for key in COUNTERS)
@@ -435,7 +417,6 @@ def main():
             "indexshare_prefetch": options.prefetch_indexshare_kv,
             "tps_definition": f"sum of per-request steady output token rates across {DP_SIZE} ranks",
             "transfer_backend": config["transfer_backend"],
-            "kvio_mock": config["kvio_mock"],
             "execution_mode": "eager" if options.enforce_eager else "FULL_DECODE_ONLY",
         }
         (run / "summary.json").write_text(json.dumps(result, indent=2))
@@ -490,16 +471,6 @@ def main():
             ],
             check=True,
         )
-    if options.kvio_mock:
-        audits = [json.loads((run / f"kvio-mock-dp{rank}.json").read_text()) for rank in range(DP_SIZE)]
-        assert all(
-            row["mock"] is True and row["online_pd"] is False and row["stats"]["gather_calls"] > 0 for row in audits
-        )
-        assert all(row["stats"]["get_descriptors"] > 0 for row in audits)
-        assert all(row["stats"]["mock_writeback_bytes"] > 0 for row in audits)
-        assert all(row["memfabric_modules"] == [] for row in audits), "KVIO mock workers loaded MemFabric"
-        result["kvio_mock_audits"] = audits
-        result["performance_scope"] = "device-memory mock copies; not real RDMA/URMA performance"
     result["status"] = "passed"
     (run / "summary.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2), flush=True)

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/kvio_mock.py"
+SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/kvio_plan.py"
 SCALARS = ("HOST_K", "HOST_V", "KEY_MR", "VALUE_MR")
 
 

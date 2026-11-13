@@ -967,12 +967,20 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
+        # A5 cannot clone slices of internal-format tensors. Slice ordinary ND
+        # storage, then restore the fused kernel's NZ layout below.
+        a5_weights = get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        if a5_weights:
+            fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
+        query_weight = self.q_proj.weight.data
+        if a5_weights:
+            query_weight = torch_npu.npu_format_cast(query_weight, ACL_FORMAT_FRACTAL_ND)
         if qt is not None:
-            weight_uq_qr = self.q_proj.weight.data.contiguous()
+            weight_uq_qr = query_weight.contiguous()
         else:
-            weight_uq_qr = self.q_proj.weight.data.T.contiguous()
+            weight_uq_qr = query_weight.T.contiguous()
 
         self.weight_dq = torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ)
         self.weight_dkv_kr = torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ)
@@ -1339,7 +1347,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             if q_c is None:
                 raise RuntimeError("npu_mla_prolog_v3 did not return query_norm for SFA indexer.")
             q_c = q_c.view(-1, self.q_lora_rank)
-            if q_c_scale is not None:
+            # CANN may return an auxiliary scale tensor for an unquantized
+            # query_norm as well. Only quantized prologs produce the tuple
+            # consumed by the indexer's quantized projection path. In
+            # particular, the original MTP draft can remain entirely BF16.
+            if qt is not None and q_c_scale is not None:
                 if qt is AscendW8A8MXFP8DynamicLinearMethod:
                     q_c_scale = q_c_scale.view(-1, q_c_scale.shape[-1])
                     q_c = (q_c, q_c_scale)

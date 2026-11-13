@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Small real-Host-DRAM Gather/accepted-tail integration test (no model weights)."""
+import argparse
+import json
+import socket
+import zlib
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+import torch_npu  # noqa: F401
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+
+
+def exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_offsets, pages, page):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import kvio_pd_worker as pd
+
+    parallel = SimpleNamespace(
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        data_parallel_rank=0,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True),
+        parallel_config=parallel,
+        kv_transfer_config=SimpleNamespace(
+            kv_port=0,
+            kv_connector_extra_config={"pd_read_timeout_s": 30.0, "kvio_pd_max_chunk_bytes": 2048},
+        ),
+    )
+    layout = SimpleNamespace(
+        num_blocks=pages,
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=[name], kv_cache_spec=SimpleNamespace(block_size=page)),
+            SimpleNamespace(layer_names=[name + ".indexer"], kv_cache_spec=SimpleNamespace(block_size=page)),
+        ],
+    )
+    index = torch.arange(pages * page * 3, dtype=torch.int32).remainder(61).to(torch.int8)
+    index = index.reshape(pages, page, 1, 3).to("npu")
+    destination_index = torch.zeros_like(index)
+    manager = SimpleNamespace(offload_layer_names=[name], kvio_backend=backend)
+    with patch.object(pd, "get_ip", return_value="127.0.0.1"), patch.object(
+        pd, "get_sparse_kv_offload_manager", return_value=manager
+    ):
+        consumer = pd.KVIOPDConsumerWorker(config, True, layout)
+        producer = pd.KVIOPDProducerWorker(config, layout, "prefill")
+        consumer.register_kv_caches({name: geometry, name + ".indexer": (destination_index,)})
+        producer.register_kv_caches({name: source, name + ".indexer": (index,)})
+    generation = "native-real-host"
+    d_id, p_id = "online" + "D" * 9, "online" + "P" * 9
+    try:
+        consumer.start_load_kv(
+            SimpleNamespace(
+                finished_req_ids=set(),
+                requests=[
+                    SimpleNamespace(
+                        req_id=d_id,
+                        kvio_generation=generation,
+                        num_tokens=7,
+                        main_block_ids=[1, 3],
+                        indexer_block_ids=[2, 5],
+                    )
+                ],
+            )
+        )
+        metadata = SimpleNamespace(
+            requests={
+                p_id: SimpleNamespace(
+                    kvio_generation=generation,
+                    remote_host="127.0.0.1",
+                    remote_port=int(consumer.endpoint.rsplit(":", 1)[1]),
+                    remote_tp_size=1,
+                    remote_pcp_size=1,
+                    remote_dcp_size=1,
+                    prompt_len=7,
+                    local_computed_tokens=7,
+                    local_transed_tokens=0,
+                    chunk_finish=True,
+                    local_block_ids=[[6, 4], [3, 6]],
+                )
+            }
+        )
+        producer.start_load_kv(metadata)
+        producer.on_kv_cache_written(name, metadata)
+        producer.save_kv_layer(name, None, SimpleNamespace(), metadata)
+        assert consumer.get_finished() == (set(), {d_id})
+        assert producer.audit_state()["component_hashes"] == consumer.audit_state()["component_hashes"]
+        for plane, tensor in enumerate(source):
+            if not tensor.numel():
+                continue
+            width = tensor.shape[-1] * tensor.element_size()
+            raw = tensor.view(torch.uint8).cpu().reshape(pages * page, width).numpy()
+            for i in range(7):
+                dst = [1, 3][i // page] * page + i % page
+                src = [6, 4][i // page] * page + i % page
+                start = remote_offsets[plane] + dst * width
+                expected_remote[start : start + width] = raw[src].tobytes()
+        for i in range(7):
+            assert torch.equal(destination_index[[2, 5][i // page], i % page], index[[3, 6][i // page], i % page])
+        print("PASS real P/D receiver to native remote Host DRAM", flush=True)
+    finally:
+        producer.shutdown()
+        consumer.shutdown()
+
+
+def run(args):
+    torch.npu.set_device(0)
+    config = SimpleNamespace(
+        kvio_urma_endpoint=args.endpoint,
+        kvio_urma_library=args.library,
+        kvio_urma_kernel=args.kernel,
+        kvio_urma_device="udmac0d1e2",
+        kvio_urma_aivs=args.aivs,
+    )
+    connection = socket.create_connection((args.server, args.port), timeout=30)
+    control = connection.makefile("rwb", buffering=0)
+
+    def command(text):
+        control.write((text + "\n").encode())
+        return control.readline().decode().strip()
+
+    expected_remote = bytearray([0xA5]) * (32 << 20)
+
+    def crc():
+        actual = command("CRC")
+        expected = f"CRC {zlib.crc32(expected_remote):08x}"
+        assert actual == expected, (actual, expected)
+
+    try:
+        assert command("CLEAR 1 0") == "OK"
+        for packed in (True, False):
+            assert command("CLEAR 1 0") == "OK"
+            expected_remote[:] = bytes([0xA5]) * len(expected_remote)
+            dtype, widths = (torch.int8, (656, 0)) if packed else (torch.bfloat16, (512, 64))
+            page, pages, stride = 4, 16, 4112
+            local = [torch.zeros((1, stride, 1, width), dtype=dtype, device="npu") for width in widths]
+            geometry = [torch.empty((pages, page, 1, width), dtype=dtype, device="meta") for width in widths]
+            source = []
+            remote_offset = []
+            offset = 0
+            for plane, width in enumerate(widths):
+                size = pages * page * width * dtype.itemsize
+                raw = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
+                source.append(raw.view(dtype).reshape(pages, page, 1, width).to("npu"))
+                remote_offset.append(offset)
+                expected_remote[offset : offset + size] = raw.numpy().tobytes()
+                offset += size
+            backend = KVIOBackend(
+                ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1, native_config=config
+            )
+            try:
+                name = "model.layers.0"
+                backend.upload_snapshot(name, source[0], source[1])
+                backend.check_step()
+                crc()
+                # P/D byte ingress also uses real PUT + GET verification.
+                payload = bytes(range(127))
+                returned = backend.upload_remote_bytes(name, 0, 128, payload)
+                assert returned == payload
+                expected_remote[128 : 128 + len(payload)] = payload
+                crc()
+                print("PASS native snapshot and P/D byte ingress", packed, flush=True)
+                exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_offset, pages, page)
+                backend.check_step()
+                crc()
+                # Restore the source and exercise same-context repeated dynamic GET.
+                backend.upload_snapshot(name, source[0], source[1])
+                for plane, tensor in enumerate(source):
+                    data = tensor.view(torch.uint8).cpu().numpy().tobytes()
+                    begin = remote_offset[plane]
+                    expected_remote[begin : begin + len(data)] = data
+                query = torch.full((1, 2048), -1, dtype=torch.int32, device="npu")
+                membership = torch.zeros((1, 1, 2096), dtype=torch.int16, device="npu")
+                table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
+                common = SimpleNamespace(
+                    stable_prefix_lens=torch.tensor([pages * page], dtype=torch.int32, device="npu"),
+                    full_kv_block_table=table,
+                )
+                plan = SimpleNamespace(
+                    topk=query,
+                    control_offset=2080,
+                    common_inputs=common,
+                    block_table=torch.ones((1, 2048), dtype=torch.int32, device="npu"),
+                )
+                for iteration in range(45):
+                    n = (0, 1, 7, 65, 2048)[iteration] if iteration < 5 else 2048
+                    query.fill_(-1)
+                    membership.zero_()
+                    membership[0, 0, 2084] = 0
+                    membership[0, 0, 2086] = stride
+                    query[0, :n] = torch.arange(n, dtype=torch.int32, device="npu") % (pages * page)
+                    membership[0, 0, 32 : 32 + n] = (-torch.arange(1, n + 1, dtype=torch.int32, device="npu")).to(
+                        torch.int16
+                    )
+                    for tensor in local:
+                        tensor.view(torch.uint8).fill_(0xA5)
+                    backend.gather(name, plan, membership, *local, page)
+                    backend.check_step()
+                    assert int(backend.primitive.workspace.io_nums[0].cpu()) == n * (1 if packed else 2)
+                    assert int(backend.primitive.workspace.wait_out[0].cpu()) == n * (1 if packed else 2)
+                    for tensor, src, width in zip(local, source, widths):
+                        if width:
+                            got = tensor.view(-1, width).view(torch.uint8).cpu()
+                            want = src.view(-1, width).view(torch.uint8).cpu()
+                            for i in range(n):
+                                assert torch.equal(got[i], want[i % (pages * page)])
+                            assert bool((got[n:] == 0xA5).all()), "GET modified guards"
+                backend.configure_writeback(1, page)
+                state_shape = (2, 1, 1, 2)
+                owner = SimpleNamespace(
+                    _get_offload_layer_id=lambda _: 0,
+                    topk_buffers_k=[local[0]],
+                    topk_buffers_v=[local[1]],
+                    tail_tags=torch.full(state_shape, -1, dtype=torch.int32, device="npu"),
+                    tail_valid=torch.zeros((*state_shape, page), dtype=torch.uint8, device="npu"),
+                    tail_dirty=torch.zeros(state_shape, dtype=torch.int32, device="npu"),
+                    tail_errors=torch.zeros((1, 1), dtype=torch.int32, device="npu"),
+                    tail_confirmed=torch.zeros(1, dtype=torch.int32, device="npu"),
+                    tail_origin=torch.full((1,), -1, dtype=torch.int32, device="npu"),
+                    tail_request_pools=torch.full((1,), -1, dtype=torch.int32, device="npu"),
+                    tail_host_blocks=torch.full((1, 2), -1, dtype=torch.int32, device="npu"),
+                    tail_addresses=torch.zeros((4, 1), dtype=torch.int64, device="npu"),
+                    offload_layer_names=[name],
+                    block_size=page,
+                )
+                meta = SimpleNamespace(
+                    req_ids_tensor=torch.tensor([1], dtype=torch.int32, device="npu"),
+                    seq_lens=torch.tensor([6], dtype=torch.int32, device="npu"),
+                    cum_query_lens=torch.tensor([1], dtype=torch.int32, device="npu"),
+                    block_table=table,
+                    num_decodes=1,
+                )
+                backend.prepare_native_tail_pages(name, meta, owner)
+                backend.check_step()
+                hot = stride - page
+                for plane, (tensor, src, width) in enumerate(zip(local, source, widths)):
+                    if not width:
+                        continue
+                    got = tensor.view(-1, width).view(torch.uint8).cpu()
+                    want = src.view(-1, width).view(torch.uint8).cpu()
+                    assert torch.equal(got[hot], want[4]), "historical tail prefix GET failed"
+                    assert bool((got[hot + 1 : hot + page] == 0).all())
+                    tensor.view(torch.uint8).reshape(stride, -1)[hot : hot + page].fill_(31 + plane)
+                    owner.tail_valid[plane, 0, 0, 1].fill_(1)
+                    owner.tail_dirty[plane, 0, 0, 1] = 1
+                    owner.tail_tags[plane, 0, 0, 1] = 1
+                    begin = remote_offset[plane] + page * width * dtype.itemsize
+                    expected_remote[begin : begin + page * width * dtype.itemsize] = bytes([31 + plane]) * (
+                        page * width * dtype.itemsize
+                    )
+                owner.tail_confirmed.fill_(7)
+                samples = torch.tensor([[42]], dtype=torch.int64, device="npu")
+                backend.writeback_completed_blocks(
+                    owner.tail_tags,
+                    owner.tail_valid,
+                    owner.tail_dirty,
+                    owner.tail_request_pools,
+                    owner.tail_host_blocks,
+                    owner.tail_confirmed,
+                    samples,
+                    1,
+                    page,
+                )
+                backend.check_step()
+                crc()
+                assert not bool(owner.tail_dirty.cpu().any()), "dirty bits survived successful PUT"
+                # Invalid eligible PUT must retain dirty state and poison the context.
+                owner.tail_dirty[0, 0, 0, 1] = 1
+                owner.tail_host_blocks[0, 1] = -1
+                backend.writeback_completed_blocks(
+                    owner.tail_tags,
+                    owner.tail_valid,
+                    owner.tail_dirty,
+                    owner.tail_request_pools,
+                    owner.tail_host_blocks,
+                    owner.tail_confirmed,
+                    samples,
+                    1,
+                    page,
+                )
+                try:
+                    backend.check_step()
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("invalid PUT did not poison native context")
+                assert int(owner.tail_dirty[0, 0, 0, 1].cpu()) == 1
+                crc()
+                for tensor in local:
+                    tensor.view(torch.uint8).fill_(0xA5)
+                ready = backend.gather(name, plan, membership, *local, page)
+                assert int(ready[0, 0, 2084].cpu()) == -1
+                assert not bool(plan.block_table.cpu().any())
+                for tensor in local:
+                    assert bool((tensor.view(torch.uint8).cpu() == 0xA5).all())
+                print(
+                    json.dumps(
+                        dict(
+                            packed=packed,
+                            status="PASS",
+                            dynamic_gathers=45,
+                            native_tail_get=True,
+                            accepted_put=True,
+                            sticky_error=True,
+                        )
+                    ),
+                    flush=True,
+                )
+            finally:
+                backend.close()
+    finally:
+        command("QUIT")
+        control.close()
+        connection.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--aivs", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=8)
+    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--library", required=True)
+    parser.add_argument("--kernel", required=True)
+    parser.add_argument("--server", default="192.168.0.214")
+    parser.add_argument("--port", type=int, default=29763)
+    run(parser.parse_args())

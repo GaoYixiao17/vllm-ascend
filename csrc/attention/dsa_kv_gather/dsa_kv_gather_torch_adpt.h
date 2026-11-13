@@ -82,12 +82,21 @@ inline at::Tensor dsa_kv_gather(
     auto ioCount = ioNums.narrow(0, 0, 1);
     auto scalar = [&](int64_t value) { return at::full({1}, value, int64Options); };
     auto errorCode = at::empty({1}, int32Options);
-    EXEC_NPU_CMD(aclnnGetPutBatch, scalar(1), scalar(0), scalar(0), ioCount,
-        scalar(detail::kGetOpcode), mrIds, blockIds, mrOffsets,
+    auto linkId = scalar(1);
+    auto zero = scalar(0);
+    auto opcode = scalar(detail::kGetOpcode);
+    auto waitResult = at::empty({1}, int64Options);
+    EXEC_NPU_CMD(aclnnGetPutBatch, linkId, zero, zero, ioCount,
+        opcode, mrIds, blockIds, mrOffsets,
         storageOffsets, blockLengths, hashTable, errorCode);
-    EXEC_NPU_CMD(aclnnSendWait, scalar(1), ioCount, at::empty({1}, int64Options));
+    EXEC_NPU_CMD(aclnnSendWait, linkId, ioCount, waitResult);
     // 读回错误码会同步设备，图捕获期间非法；replay 路径在下一次 eager 调用上报。
-    if (torch_npu::utils::is_graph_capturing()) { return ready; }
+    aclmdlRICaptureStatus captureStatus = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+    aclmdlRI model = nullptr;
+    const auto captureRet = aclmdlRICaptureGetInfo(c10_npu::getCurrentNPUStream().stream(), &captureStatus, &model);
+    TORCH_CHECK(captureRet == ACL_SUCCESS, "dsa_kv_gather capture query failed: ", captureRet);
+    TORCH_CHECK(captureStatus != ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED, "dsa_kv_gather capture invalidated");
+    if (captureStatus == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE) { return ready; }
     const int32_t code = errorCode.item<int32_t>();
     TORCH_CHECK(code == 0 || code == detail::kNoWorkErrorCode,
         "dsa_kv_gather UB transfer failed with error code ", code);
