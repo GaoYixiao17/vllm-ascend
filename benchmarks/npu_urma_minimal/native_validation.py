@@ -69,8 +69,9 @@ def config(args, aivs=None):
         kvio_urma_endpoint=args.endpoint,
         kvio_urma_library=args.library,
         kvio_urma_kernel=args.kernel,
-        kvio_urma_device="udmac0d1e2",
+        kvio_urma_device=getattr(args, "urma_device", "udmac0d1e2"),
         kvio_urma_aivs=aivs or args.aivs,
+        kvio_urma_window=getattr(args, "window", 16),
     )
 
 
@@ -92,11 +93,15 @@ def descriptors(primitive, count, *, regions=None, offsets=None):
     ws.io_nums.copy_(torch.tensor([count, 0], dtype=torch.int64, device=device))
     ws.mr_ids[:count].copy_(torch.zeros_like(indices) if regions is None else regions)
     ws.mr_offsets[:count].copy_(indices * PAGE_BYTES + GUARD_BYTES if offsets is None else offsets)
-    ws.block_ids[:count].copy_(blocks)
+    if ws.remote_offsets is None:
+        ws.block_ids[:count].copy_(blocks)
     ws.block_lengths[:count].fill_(IO_BYTES)
-    ws.hash_table.zero_()
-    ws.hash_table[blocks, 0] = blocks
-    ws.hash_table[blocks, 1] = (indices + 1) * PAGE_BYTES
+    if ws.remote_offsets is not None:
+        ws.remote_offsets[:count].copy_((indices + 1) * PAGE_BYTES)
+    else:
+        ws.hash_table.zero_()
+        ws.hash_table[blocks, 0] = blocks
+        ws.hash_table[blocks, 1] = (indices + 1) * PAGE_BYTES
     ws.error_code.zero_()
 
 
@@ -240,12 +245,13 @@ def benchmark(args, peer):
         handle = primitive.handle if args.historical else primitive._handle
         raw_stream = stream.npu_stream
 
-        def submit(opcode):
+        def submit_native(opcode, target_stream=None):
             # Identical C API invocation on both artifacts, outside Python backend wrappers.
-            call(library.kvio_urma_submit, handle, raw_stream, int(opcode == GET_OPCODE))
+            call(library.kvio_urma_submit, handle, target_stream or raw_stream, int(opcode == GET_OPCODE))
 
         samples = max(args.iterations, math.ceil(16384 * args.aivs / IO_COUNT) + 8)
         for direction, opcode in (("WRITE", PUT_OPCODE), ("READ", GET_OPCODE)):
+            graph = None
             seed = args.seed + int(opcode == GET_OPCODE)
             payload = pattern(IO_COUNT, seed)
             expected = np.full((IO_COUNT, PAGE_BYTES), 0xA5, dtype=np.uint8)
@@ -255,6 +261,24 @@ def benchmark(args, peer):
             if direction == "WRITE":
                 local[:, GUARD_BYTES : GUARD_BYTES + IO_BYTES].copy_(torch.from_numpy(payload))
             stream.synchronize()
+            if getattr(args, "graph", False):
+                capture_stream = torch.npu.Stream()
+                capture_stream.wait_stream(stream)
+                with torch.npu.stream(capture_stream):
+                    submit_native(opcode, capture_stream.npu_stream)
+                capture_stream.synchronize()
+                check_completion(primitive, IO_COUNT)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=capture_stream):
+                    submit_native(opcode, capture_stream.npu_stream)
+                capture_stream.synchronize()
+
+            def submit(opcode, graph=graph):
+                if graph is None:
+                    submit_native(opcode)
+                else:
+                    graph.replay()
+
             for _ in range(args.warmup):
                 submit(opcode)
                 stream.synchronize()
@@ -273,9 +297,14 @@ def benchmark(args, peer):
             p50, p95 = np.percentile(timings, [50, 95])
             emit(
                 event="performance",
-                scope="host_submit_two_kernels_stream_completion",
+                scope=(
+                    "host_graph_replay_stream_completion"
+                    if graph is not None
+                    else "host_submit_two_kernels_stream_completion"
+                ),
                 historical=args.historical,
                 aivs=args.aivs,
+                window=getattr(args, "window", 16),
                 direction=direction,
                 io_count=IO_COUNT,
                 io_bytes=IO_BYTES,
@@ -289,6 +318,7 @@ def benchmark(args, peer):
                 verified_local_guards=True,
                 verified_remote_full_segment=True,
                 samples_us=timings,
+                graph=graph is not None,
             )
             if args.device_events:
                 # Queue many identical transfers; amortize the start-event host drain.
@@ -310,7 +340,9 @@ def benchmark(args, peer):
                     batch_count=100,
                     average_us=start.elapsed_time(end) * 1000 / 100,
                     scope="NPU_event_span_of_100_queued_transfers_including_start_host_gap",
+                    graph=graph is not None,
                 )
+            graph = None
     finally:
         primitive.close()
         emit(event="benchmark_close", historical=args.historical, aivs=args.aivs, status="PASS")
@@ -340,6 +372,7 @@ def reject_cross_allocation(args):
         args.endpoint.encode(),
         args.kernel.encode(),
         args.aivs,
+        getattr(args, "window", 16),
         regions,
         1,
         ctypes.byref(handle),
@@ -465,12 +498,15 @@ def main():
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--library", required=True)
     parser.add_argument("--kernel", required=True)
-    parser.add_argument("--aivs", type=int, choices=(8, 16, 32, 64), default=8)
+    parser.add_argument("--urma-device", default="udmac0d1e2", help="Local NPU-side RA endpoint; topology-dependent")
+    parser.add_argument("--aivs", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=2)
+    parser.add_argument("--window", type=int, choices=(1, 2, 4, 8, 16), default=16)
     parser.add_argument("--server", default="192.168.0.214")
     parser.add_argument("--port", type=int, default=29765)
     parser.add_argument("--historical", action="store_true")
     parser.add_argument("--memory-only", action="store_true")
     parser.add_argument("--device-events", action="store_true")
+    parser.add_argument("--graph", action="store_true", help="Time captured transfer/finish graph replay")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=80)
     parser.add_argument("--cycles", type=int, default=16)

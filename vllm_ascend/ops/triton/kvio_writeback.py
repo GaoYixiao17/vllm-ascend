@@ -26,6 +26,8 @@ def _plan_writeback(
     lengths,
     hash_table,
     error,
+    remote_offsets,
+    DIRECT: tl.constexpr,
     POOLS: tl.constexpr,
     PLANE_LAYERS: tl.constexpr,
     PAGE: tl.constexpr,
@@ -88,14 +90,19 @@ def _plan_writeback(
                             block = 2 * (count + 1)
                             hashed = 2 * (block & (4 * MAX_IO - 2))
                             tl.store(mr_ids + count, mr)
-                            tl.store(block_ids + count, block)
+                            if not DIRECT:
+                                tl.store(block_ids + count, block)
                             tl.store(offsets + count, local_token * width)
-                            tl.store(storage_offsets + count, 0)
+                            if not DIRECT:
+                                tl.store(storage_offsets + count, 0)
                             tl.store(lengths + count, PAGE * width)
-                            tl.store(hash_table + hashed, block)
-                            tl.store(hash_table + hashed + 1, remote + host * PAGE * width)
-                            tl.store(hash_table + hashed + 2, 0)
-                            tl.store(hash_table + hashed + 3, 0)
+                            if DIRECT:
+                                tl.store(remote_offsets + count, remote + host * PAGE * width)
+                            else:
+                                tl.store(hash_table + hashed, block)
+                                tl.store(hash_table + hashed + 1, remote + host * PAGE * width)
+                                tl.store(hash_table + hashed + 2, 0)
+                                tl.store(hash_table + hashed + 3, 0)
                             tl.store(snapshot + count * 3, state)
                             tl.store(snapshot + count * 3 + 1, logical)
                             tl.store(snapshot + count * 3 + 2, host)
@@ -195,12 +202,14 @@ def plan_writeback(
         sampled,
         workspace.io_nums,
         workspace.mr_ids,
-        workspace.block_ids,
+        workspace.block_ids if workspace.remote_offsets is None else workspace.mr_ids,
         workspace.mr_offsets,
-        workspace.storage_offsets,
+        workspace.storage_offsets if workspace.remote_offsets is None else workspace.mr_ids,
         workspace.block_lengths,
-        workspace.hash_table,
+        workspace.hash_table if workspace.remote_offsets is None else workspace.mr_ids,
         workspace.error_code,
+        workspace.remote_offsets if workspace.remote_offsets is not None else workspace.mr_ids,
+        workspace.remote_offsets is not None,
         pools,
         2 * layers,
         page_size,

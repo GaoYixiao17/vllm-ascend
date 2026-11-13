@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device-only ingress descriptor planning for persistent URMA PUT."""
+
 from vllm.triton_utils import tl, triton
 
 
@@ -13,6 +14,8 @@ def _tokens(
     lengths,
     hash_table,
     error,
+    remote_offsets,
+    DIRECT: tl.constexpr,
     N: tl.constexpr,
     WIDTH: tl.constexpr,
     MR: tl.constexpr,
@@ -29,11 +32,15 @@ def _tokens(
                 block = 2 * (total + 1)
                 hashed = 2 * (block & (4 * CAPACITY - 2))
                 tl.store(mr_ids + total, MR)
-                tl.store(blocks + total, block)
+                if not DIRECT:
+                    tl.store(blocks + total, block)
                 tl.store(offsets + total, i * WIDTH)
                 tl.store(lengths + total, WIDTH)
-                tl.store(hash_table + hashed, block)
-                tl.store(hash_table + hashed + 1, REMOTE + slot * WIDTH)
+                if DIRECT:
+                    tl.store(remote_offsets + total, REMOTE + slot * WIDTH)
+                else:
+                    tl.store(hash_table + hashed, block)
+                    tl.store(hash_table + hashed + 1, REMOTE + slot * WIDTH)
                 total += 1
             else:
                 invalid = True
@@ -49,11 +56,13 @@ def plan_tokens(ws, slots, width, mr, remote, tokens):
         slots,
         ws.io_nums,
         ws.mr_ids,
-        ws.block_ids,
+        ws.block_ids if ws.remote_offsets is None else ws.mr_ids,
         ws.mr_offsets,
         ws.block_lengths,
-        ws.hash_table.view(-1),
+        ws.hash_table.view(-1) if ws.remote_offsets is None else ws.mr_ids,
         ws.error_code,
+        ws.remote_offsets if ws.remote_offsets is not None else ws.mr_ids,
+        ws.remote_offsets is not None,
         slots.numel(),
         width,
         mr,

@@ -22,6 +22,7 @@ def _latch_submission_error(batch_error, error_latch):
 
 @triton.jit
 def _finalize_gather(
+    batch_error,
     error_latch,
     io_nums,
     counters,
@@ -34,8 +35,12 @@ def _finalize_gather(
     HEADER_WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    error = tl.load(error_latch)
+    previous = tl.load(error_latch)
+    current = tl.load(batch_error)
+    error = tl.where(previous != 0, previous, current)
     if tl.program_id(0) == 0:
+        tl.store(error_latch, error)
+        tl.store(batch_error, error)
         calls = tl.load(counters)
         descriptors = tl.load(counters + 1)
         submitted = tl.load(io_nums)
@@ -59,9 +64,9 @@ def latch_submission_error(batch_error, error_latch):
 
 def finalize_gather(batch_error, error_latch, io_nums, counters, ready, physical_table, control, topk, header_words):
     """Latch transfer errors, count successful I/O and invalidate failed routes."""
-    latch_submission_error(batch_error, error_latch)
     programs = triton.cdiv(max(ready.numel(), physical_table.numel()), _BLOCK_WORDS)
     _finalize_gather[(programs,)](
+        batch_error,
         error_latch,
         io_nums,
         counters,

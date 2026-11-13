@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
+
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import connector as connector_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import SfaPDProducerMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import SFAPDRD2HScheduler
@@ -154,7 +155,7 @@ def test_kvio_native_tp1_admission_and_graph_or_transport_rejection(tp):
         with pytest.raises(ValueError, match="TP1"):
             connector._validate_kvio_config(vc, offload(True))
     vc.model_config.enforce_eager = False
-    with pytest.raises(ValueError, match="eager"):
+    with pytest.raises(ValueError, match="eager" if tp == 1 else "TP1"):
         connector._validate_kvio_config(vc, offload(True))
     connector.is_producer, connector.is_consumer = False, True
     with pytest.raises(ValueError, match="both select KVIO"):
@@ -237,3 +238,11 @@ def test_cancellation_ids_reach_the_worker_even_without_new_requests(scheduler):
     meta = scheduler.build_connector_meta(SimpleNamespace(finished_req_ids={"cancelled-request"}))
     assert meta.finished_req_ids == {"cancelled-request"}
     assert meta.requests == []
+
+
+def test_native_decode_consumer_admits_graph_with_private_transport_state():
+    connector = object.__new__(connector_module.SfaRemoteD2HConnector)
+    connector.is_producer, connector.is_consumer, connector.use_layerwise = False, True, True
+    vc = config()
+    vc.model_config.enforce_eager = False
+    connector._validate_kvio_config(vc, offload(False))

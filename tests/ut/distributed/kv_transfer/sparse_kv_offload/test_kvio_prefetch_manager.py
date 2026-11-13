@@ -29,11 +29,12 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
             order.append(f"{self.name}:wait:{event}")
 
     caller, transfer = Stream(purpose), Stream("kvio")
-    tensors = [MagicMock() for _ in range(6)]
-    topk, member, prefix, host_table, physical_table, private = tensors
+    tensors = [MagicMock() for _ in range(7)]
+    topk, member, prefix, host_table, physical_table, private, miss_ranks = tensors
     plan = SimpleNamespace(
         topk=topk,
         block_table=physical_table,
+        miss_ranks=miss_ranks,
         common_inputs=SimpleNamespace(stable_prefix_lens=prefix, full_kv_block_table=host_table),
     )
     manager = object.__new__(module.SparseKVOffloadManager)

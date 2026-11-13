@@ -7,6 +7,7 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 import torch
+
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_descriptors import (
     DEFAULT_MAX_IO,
     PUT_OPCODE,
@@ -19,8 +20,7 @@ if TYPE_CHECKING:
 _COMPACT_PLAN_CONTROL = 2080
 _PLAN_HEADER_WORDS = 16
 _GATHER_CORES = 32
-_DESCRIPTOR_WORDS = 5
-_HASH_WORDS_PER_IO = 8
+_DESCRIPTOR_WORDS = 4
 _SCALAR_RESERVE_WORDS = 10
 _MAX_PLANES = 2
 _MR_WORDS = 2
@@ -39,7 +39,7 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     Reserve both MR planes even for packed C8 and round scalar payloads up to
     int64 words. The variable remote segment is budgeted separately per block.
     """
-    descriptors = (_DESCRIPTOR_WORDS + _HASH_WORDS_PER_IO) * DEFAULT_MAX_IO
+    descriptors = _DESCRIPTOR_WORDS * DEFAULT_MAX_IO
     registration = _MAX_PLANES * layers * _MR_WORDS
     scalar_and_mr = (_SCALAR_RESERVE_WORDS + registration) * torch.int64.itemsize
     ready = rows * (_COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS) * torch.int16.itemsize
@@ -48,7 +48,18 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
     graph_state = len(_GATHER_PURPOSES) * _GATHER_COUNTERS * torch.int64.itemsize
     graph_state += _ERROR_LATCH_WORDS * torch.int32.itemsize
     graph_state += _PUT_COUNTERS * torch.int64.itemsize
-    return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state
+    logical = layers * (
+        rows
+        * (
+            TOPK * 2 * torch.int64.itemsize
+            + 2096 * torch.int16.itemsize
+            + 4 * (torch.int64.itemsize + torch.int32.itemsize)
+        )
+        + 20
+    )
+    # Conservative reservation: each layer could lead a distinct Lookup group.
+    miss_ranks = layers * rows * TOPK * torch.int32.itemsize
+    return descriptors * torch.int64.itemsize + scalar_and_mr + ready + audit + graph_state + logical + miss_ranks
 
 
 def _serialize_native(function):
@@ -155,7 +166,7 @@ class KVIOBackend:
         )
         # Context failure survives every subsequent plan/replay. Recovery
         # requires a new context; neither a successful batch nor a read clears it.
-        self.error_latch = torch.zeros(_ERROR_LATCH_WORDS, dtype=torch.int32, device=device)
+        self.error_latch = self.primitive.error_latch
         self.device_counters = torch.zeros(_GATHER_COUNTERS, dtype=torch.int64, device=device)
         self.prefetch_counters = torch.zeros(
             (len(_GATHER_PURPOSES) - 1, _GATHER_COUNTERS), dtype=torch.int64, device=device
@@ -182,8 +193,6 @@ class KVIOBackend:
         self._closed = True
 
     def _require_open(self) -> None:
-        if self.native and torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Native URMA currently requires eager execution")
         if self._closed:
             raise RuntimeError("KVIO backend is closed")
 
@@ -277,28 +286,6 @@ class KVIOBackend:
         """Load actual payload into the same remote segment used by GET."""
         self._require_open()
         self._upload_native_snapshot(layer_name, key, value, block_ids=block_ids)
-        return
-        for source, destination in zip((key, value), self.remote_caches(layer_name)):
-            if not destination.numel():
-                if source is not None and source.numel():
-                    raise ValueError("KVIO snapshot has a nonempty plane for an empty remote cache")
-                continue
-            if source is None or source.dtype != destination.dtype or source.shape[1:] != destination.shape[1:]:
-                raise ValueError("KVIO snapshot plane dtype and block layout must match the remote cache")
-            if block_ids is None:
-                if source.shape[0] > destination.shape[0]:
-                    raise ValueError("KVIO snapshot exceeds remote cache capacity")
-                destination[: source.shape[0]].copy_(source)
-            else:
-                if block_ids.ndim != 1 or block_ids.numel() != source.shape[0]:
-                    raise ValueError("KVIO snapshot block IDs must match the payload block count")
-                index = block_ids.to(device=destination.device, dtype=torch.int64)
-                if destination.dtype == torch.float8_e4m3fn:
-                    # NPU index_copy has no fp8 kernel; copy the raw bytes.
-                    # ``.to(torch.int8)`` would convert values, so reinterpret.
-                    destination.view(torch.int8).index_copy_(0, index, source.to(destination.device).view(torch.int8))
-                else:
-                    destination.index_copy_(0, index, source.to(destination.device))
 
     @_serialize_native
     def gather(
@@ -355,8 +342,11 @@ class KVIOBackend:
             _GATHER_CORES,
             key_mr_id=layer.key_mr_id,
             value_mr_id=layer.value_mr_id,
+            miss_ranks=getattr(plan, "miss_ranks", None),
+            logical_cache=getattr(plan, "kvio_logical_cache", None),
         )
-        self._latch_submission_error()
+        if not self.primitive.direct:
+            self._latch_submission_error()
         self.primitive.transfer()
         self._finalize_gather(ready, plan.block_table, counters)
         return ready
@@ -635,11 +625,9 @@ class KVIOBackend:
             ws.io_nums[0] = 1
             ws.error_code.zero_()
             ws.mr_ids[0] = self._stage_mr
-            ws.block_ids[0] = 2
             ws.mr_offsets[0] = 0
             ws.block_lengths[0] = len(part)
-            ws.hash_table.view(-1)[4] = 2
-            ws.hash_table.view(-1)[5] = int(metadata[0]) + offset + start
+            ws.remote_offsets[0] = int(metadata[0]) + offset + start
             self._latch_submission_error()
             self.primitive.transfer(PUT_OPCODE)
             self._latch_submission_error()

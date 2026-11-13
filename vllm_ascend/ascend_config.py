@@ -25,6 +25,7 @@ from pydantic import ConfigDict, TypeAdapter, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
+
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1482,8 +1483,11 @@ class SparseKVOffloadConfig:
     kvio_urma_endpoint: str = ""
     kvio_urma_library: str = ""
     kvio_urma_kernel: str = ""
+    # Local NPU-side RA endpoint; names/access domains are not portable across hosts.
+    # This is independent of the Host memory exporter's URMA device name.
     kvio_urma_device: str = "udmac0d1e2"
     kvio_urma_aivs: int = 64
+    kvio_urma_window: int = 16
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
     # Select the attention consumer; ignored when both prefetches force Gather + SFA.
@@ -1522,6 +1526,8 @@ class SparseKVOffloadConfig:
                 raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
             if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
                 raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
+            if not 1 <= self.kvio_urma_window <= 16:
+                raise ValueError("Native KVIO in-flight window must be in [1, 16]")
             if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
                 raise ValueError("Native KVIO initially requires prefetch disabled")
             if self.lookup_backend != "turbo_lookup":
@@ -1561,15 +1567,12 @@ class SparseKVOffloadConfig:
                 raise ValueError("Native KVIO currently requires A5")
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("Native KVIO initially supports TP1 only")
-            if not vllm_config.model_config.enforce_eager:
-                raise ValueError("Native KVIO initially requires enforce_eager=true")
             speculative = vllm_config.speculative_config
             if speculative is not None and (
                 speculative.num_speculative_tokens != 3
                 or getattr(speculative, "method", None) not in ("deepseek_mtp", "mtp")
-                or not getattr(speculative, "enforce_eager", False)
             ):
-                raise ValueError("Native KVIO supports only eager MTP3 speculation")
+                raise ValueError("Native KVIO supports only MTP3 speculation")
             transfer = vllm_config.kv_transfer_config
             extra = getattr(transfer, "kv_connector_extra_config", None) or {}
             if extra.get("transfer_backend") != "kvio":

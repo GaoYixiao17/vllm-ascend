@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Persistent, stream-ordered A5 URMA transport. No CPU WR or mock fallback."""
+
 import ctypes
 import threading
 from contextlib import contextmanager
@@ -31,14 +32,14 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         for field in ("kvio_urma_library", "kvio_urma_kernel", "kvio_urma_endpoint"):
             if not Path(getattr(config, field)).is_file():
                 raise ValueError(f"Native URMA requires an existing {field}")
-        super().__init__(local_regions, max_io=max_io)
+        super().__init__(local_regions, max_io=max_io, direct=True)
         self._library = ctypes.CDLL(config.kvio_urma_library)
         lib = self._library
         if not hasattr(lib, "kvio_urma_abi_version"):
-            raise RuntimeError("Native URMA library predates ABI v3; rebuild library and kernel together")
+            raise RuntimeError("Native URMA library predates ABI v4; rebuild library and kernel together")
         lib.kvio_urma_abi_version.argtypes = []
         lib.kvio_urma_abi_version.restype = ctypes.c_uint
-        if lib.kvio_urma_abi_version() != 3:
+        if lib.kvio_urma_abi_version() != 4:
             raise RuntimeError("Native URMA ABI mismatch; rebuild library and kernel together")
         P, U, S = ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t
         E = ctypes.POINTER(ctypes.c_char)
@@ -47,6 +48,7 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             ctypes.c_char_p,
             ctypes.c_char_p,
             ctypes.c_char_p,
+            U,
             U,
             ctypes.POINTER(_Region),
             U,
@@ -74,6 +76,7 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
                 config.kvio_urma_endpoint.encode(),
                 config.kvio_urma_kernel.encode(),
                 config.kvio_urma_aivs,
+                getattr(config, "kvio_urma_window", 16),
                 regions,
                 len(regions),
                 ctypes.byref(self._handle),
@@ -87,15 +90,19 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             tensors = (
                 ws.io_nums,
                 ws.mr_ids,
-                ws.block_ids,
                 ws.mr_offsets,
                 ws.block_lengths,
-                ws.hash_table,
+                ws.remote_offsets,
                 ws.error_code,
                 ws.wait_out,
+                self.error_latch,
             )
             pointers = (ctypes.c_uint64 * len(tensors))(*(t.data_ptr() for t in tensors))
             self._call(lib.kvio_urma_bind, self._handle, pointers, max_io)
+            self._event = torch.npu.ExternalEvent()
+            stream = torch.npu.current_stream(self.device)
+            self._event.record(stream)
+            self._last_stream = stream.npu_stream
         except Exception:
             if self._handle.value:
                 self._call(lib.kvio_urma_close, self._handle)
@@ -135,18 +142,30 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         """Serialize descriptor producers and native consumers across streams."""
         with self._lock:
             self._require_open()
-            if torch.npu.is_current_stream_capturing():
-                raise RuntimeError("Native URMA currently requires eager execution")
             if torch.npu.current_device() != self.device.index:
                 raise RuntimeError("Native URMA device changed")
             stream = torch.npu.current_stream(self.device)
-            if self._event is not None:
+            stream_id = stream.npu_stream
+            capturing = torch.npu.is_current_stream_capturing()
+            if capturing and self._last_stream != stream_id:
+                raise RuntimeError("Warm up native URMA on the capture stream before capturing")
+            if not capturing and self._event is not None and self._last_stream != stream_id:
                 stream.wait_event(self._event)
             try:
                 yield
             finally:
                 # Includes descriptor planning, all CQ waits and status publication.
-                self._event = stream.record_event()
+                # Capture only stable device work. Replay records completion
+                # outside the graph, so a first cross-stream replay cannot wait
+                # for an event node in the graph it has not submitted yet.
+                if not capturing:
+                    self._event.record(stream)
+                    self._last_stream = stream_id
+
+    def replay(self, graph):
+        """Replay with the same cross-stream queue/workspace ownership as eager."""
+        with self.transaction():
+            graph.replay()
 
     def transfer(self, opcode=GET_OPCODE):
         self._require_open()

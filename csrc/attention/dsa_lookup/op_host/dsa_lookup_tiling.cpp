@@ -294,8 +294,13 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
 
     const auto* prepare_mode = attrs->GetAttrPointer<int64_t>(4U);
     OPS_LOG_E_IF_NULL(context, prepare_mode, return ge::GRAPH_FAILED);
+    OPS_ERR_IF((*prepare_mode & ~int64_t(0x5f)) != 0,
+               OPS_LOG_E(context->GetNodeName(), "Unknown Lookup preparation bits."), return ge::GRAPH_FAILED);
     const int64_t preparation = *prepare_mode & 7;
-    const int64_t lookup_phase = *prepare_mode >> 3;
+    const int64_t lookup_phase = (*prepare_mode >> 3) & 3;
+    const bool emit_misses = (*prepare_mode & 64) != 0;
+    OPS_ERR_IF(emit_misses && ((*prepare_mode & 4) == 0 || lookup_phase != 0),
+               OPS_LOG_E(context->GetNodeName(), "Miss export requires compact NORMAL Lookup."), return ge::GRAPH_FAILED);
     OPS_ERR_IF((preparation != 0 && preparation != 1 && preparation != 2 &&
                     preparation != 5 && preparation != 6) ||
                    lookup_phase < 0 || lookup_phase > 2,
@@ -357,7 +362,7 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
                    OPS_LOG_E(context->GetNodeName(), "Missing external plan output."), return ge::GRAPH_FAILED);
         const auto& dims = shape->GetStorageShape();
         OPS_ERR_IF(desc->GetDataType() != (i == 0 ? ge::DT_INT16 : ge::DT_INT32) ||
-                       dims.GetDimNum() != (i == 3 ? 1U : 2U) || dims.GetDim(0) != (compact && i != 0 ? 0 : *plan_tokens) ||
+                       dims.GetDimNum() != (i == 3 ? 1U : 2U) || dims.GetDim(0) != (compact && i != 0 && !(i == 1 && emit_misses) ? 0 : *plan_tokens) ||
                        (i != 3 && dims.GetDim(1) != widths[i]),
                    OPS_LOG_E(context->GetNodeName(), "Invalid external plan output shape or dtype."),
                    return ge::GRAPH_FAILED);
@@ -411,6 +416,8 @@ static ge::graphStatus DsaLookupTilingFunc(gert::TilingContext* context)
     const uint64_t rows = num_requests;
     const bool is_ascend950 = ascendc_platform.GetSocVersion() ==
         platform_ascendc::SocVersion::ASCEND950;
+    OPS_ERR_IF(emit_misses && !is_ascend950,
+               OPS_LOG_E(context->GetNodeName(), "Miss export currently requires Ascend950."), return ge::GRAPH_FAILED);
     if (!is_ascend950 && lookup_phase == 0 && rows * 2U <= aiv_num) {
         // Small batches need row parallelism before sharing index reads is
         // useful. Keep groups inside one request and preserve its existing

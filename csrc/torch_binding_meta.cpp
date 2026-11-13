@@ -712,8 +712,9 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     const at::Tensor& topk, const at::Tensor& ids, const at::Tensor& lengths,
     const at::Tensor& cumulative, const at::Tensor& table,
     int64_t mtp, int64_t cache_stride, bool invalidate, bool write_host,
-    bool compact, int64_t lookup_phase)
+    bool compact, int64_t lookup_phase, bool emit_misses)
 {
+    TORCH_CHECK(!emit_misses || (compact && lookup_phase == 0), "miss export requires compact NORMAL Lookup");
     TORCH_CHECK(mtp >= 0 && mtp <= 3, "mtp must be in [0, 3]");
     TORCH_CHECK(lookup_phase >= 0 && lookup_phase <= 2,
                 "lookup_phase must be NORMAL(0), PREDICT(1), or RECONCILE(2)");
@@ -740,6 +741,12 @@ std::vector<at::Tensor> dsa_lookup_prepare_plan_meta(
     TORCH_CHECK(lookup_phase == 0 || compact, "Prediction phases require a compact plan");
     const auto base_size = rows * (2048 + 6) + tokens * (2048 + 7 + table.sym_size(1));
     const auto prepared_size = lookup_phase == 2 ? (base_size + 7) / 8 * 8 + tokens * 1048 : base_size;
+    if (emit_misses) {
+        return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
+                at::empty_symint(c10::SymDimVector{tokens, 2096}, options.dtype(at::kShort)),
+                at::empty_symint(c10::SymDimVector{prepared_size}, options),
+                at::empty_symint(c10::SymDimVector{tokens, 2048}, options)};
+    }
     if (compact) {
         return {at::empty_symint(c10::SymDimVector{rows, 2048}, options),
                 at::empty_symint(c10::SymDimVector{tokens, 2096}, options.dtype(at::kShort)),

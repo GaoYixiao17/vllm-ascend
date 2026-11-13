@@ -302,6 +302,12 @@ __simt_callee__ inline void ProcessSegment(
                         index + index_base + static_cast<uint32_t>(query[j]),
                         static_cast<int32_t>(PENDING_TAG | static_cast<uint32_t>(slot)));
                 }
+                if ((prepare_mode & 64U) != 0U && has_plan) {
+                    // Reuse Lookup's existing prefix scan and canonical
+                    // allocation decision. Each half/sub owns a disjoint span.
+                    plan_indices[static_cast<uint64_t>(plan_token) * QUERY_WIDTH +
+                        half * QUERY_HALF + sub * QUERY_SUB + ordinal] = lane_begin + j;
+                }
                 observed[j] = slot;
                 miss = 1;
             }
@@ -344,6 +350,15 @@ __simt_callee__ inline void ProcessSegment(
         if (has_plan) {
             const uint64_t descriptor = static_cast<uint64_t>(plan_token) * plan_storage +
                 plan_descriptor + half * 16U;
+            if ((prepare_mode & 64U) != 0U) {
+                // Independent aligned words avoid halfword RMW races between subs.
+                auto* count_out = reinterpret_cast<__gm__ int32_t*>(
+                    membership + descriptor + 8U + sub * 2U);
+                count_out[0] = budget;
+                if (sub == 0U) {
+                    reinterpret_cast<__gm__ int32_t*>(membership + descriptor + 14U)[0] = QUERY_SUB;
+                }
+            }
             const bool safe = prepare_mode != 0U && head >= 0 &&
                 head <= static_cast<int32_t>(FREE_SLOT_SUB) && budget == total;
             if (leader_membership != nullptr) {

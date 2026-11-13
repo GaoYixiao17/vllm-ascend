@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Exercise owned and HCCL-borrowed RA lifetimes with actual NPU GET/PUT."""
+
 import argparse
 from types import SimpleNamespace
 
@@ -29,11 +30,9 @@ def exercise(args, name):
         ws.io_nums.copy_(torch.tensor([1, 0], dtype=torch.int64, device="npu"))
         ws.mr_ids[0] = 0
         ws.mr_offsets[0] = 64
-        ws.block_ids[0] = 2
         ws.block_lengths[0] = 576
-        ws.hash_table[2, 0] = 2
         # Dedicated scratch page at the end of this experiment's Host segment.
-        ws.hash_table[2, 1] = args.remote_bytes - 4096
+        ws.remote_offsets[0] = args.remote_bytes - 4096
         for opcode in (PUT_OPCODE, GET_OPCODE):
             if opcode == GET_OPCODE:
                 local.fill_(0xA5)

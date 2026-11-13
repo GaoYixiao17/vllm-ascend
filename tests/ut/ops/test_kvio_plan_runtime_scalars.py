@@ -158,3 +158,40 @@ def test_offsets_and_mr_ids_use_one_actual_binding_key(planner):
 def test_geometry_still_generates_distinct_specializations(planner):
     calls = [launch(planner, (17, 32, 0, 1), rows=rows) for rows in (1, 2, 4, 8)]
     assert len({call[0] for call in calls}) == 4
+
+
+def test_direct_layer_binding_keeps_large_addresses_and_mr_ids_in_one_actual_jit_key():
+    namespace = actual_binder_globals()
+    source = SOURCE.with_name("kvio_logical_plan.py")
+    node = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_bind")
+    node.body = [ast.Pass()]
+
+    def jit(function=None, **options):
+        def decorate(function):
+            return PlannerBinding(function, options, namespace)
+
+        return decorate if function is None else decorate(function)
+
+    exports = dict(triton=SimpleNamespace(jit=jit), tl=SimpleNamespace(constexpr="constexpr", int64="int64"))
+    module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
+    exec(compile(module, str(source), "exec"), exports)
+    binder = exports["_bind"]
+    for km, vm, kr, vr in [(0, 1, 0, 0), (2, 3, 16, 32), (9, 11, 2**31 + 7, 2**40 + 17), (0, 1, 2**62, 2**62 + 128)]:
+        binder[(9,)](
+            *(TensorArgument((16,)) for _ in range(13)),
+            WORDS=2096,
+            KB=576,
+            VB=64,
+            KM=km,
+            VM=vm,
+            KR=kr,
+            VR=vr,
+            LOGICAL=2048,
+            CAPACITY=4096,
+            BLOCK=256,
+        )
+    assert len({call[0] for call in binder.calls}) == 1
+    runtime_names = [n for n, p in binder.signature.parameters.items() if p.annotation != "constexpr"]
+    for call in binder.calls:
+        types = dict(zip(runtime_names, call[2]))
+        assert all(types[name] == "i64" for name in ("KM", "VM", "KR", "VR"))

@@ -6,7 +6,7 @@ The manager owns KV storage. This backend owns lookup metadata and pool-row
 assignment, and receives cache references explicitly without a manager dependency.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
@@ -115,6 +115,8 @@ class DsaPlan:
     query_count: torch.Tensor | None = None
     control_offset: int = 16384
     leader_membership: torch.Tensor | None = None
+    miss_ranks: torch.Tensor | None = None
+    kvio_logical_cache: dict = field(default_factory=dict)
 
 
 class DsaPlanBackend:
@@ -135,7 +137,9 @@ class DsaPlanBackend:
         tp_rank: int,
         async_maintain: bool,
         device: torch.device,
+        kvio_miss_export: bool = False,
     ) -> None:
+        self.kvio_miss_export = kvio_miss_export
         self.model_config = model_config
         self.lookup_backend = lookup_backend
         self.block_size = block_size
@@ -447,6 +451,8 @@ class DsaPlanBackend:
         # metadata and payload on separate streams, so both must be visible
         # before another Lookup can reuse any slot.
         self._wait_for_state(state)
+        export = getattr(self, "kvio_miss_export", False) and lookup_phase == DSA_LOOKUP_NORMAL
+        extra = {"emit_misses": True} if export else {}
         result = torch.ops._C_ascend.dsa_lookup_prepare_plan(
             state.index,
             state.reverse,
@@ -463,8 +469,9 @@ class DsaPlanBackend:
             False,  # Incremental KV is written back as confirmed full blocks.
             True,  # One signed-slot plan shared by C8 and C16.
             lookup_phase,
+            **extra,
         )
-        resident_slots, membership, packed = result
+        resident_slots, membership, packed = result[:3]
         offset = rows * DSA_TOPK
         expanded_pools = packed[offset : offset + rows]
         offset += rows * 5
@@ -501,6 +508,7 @@ class DsaPlanBackend:
             state,
             group,
         )
+        plan.miss_ranks = result[3] if export else None
         plan.control_offset = DSA_COMPACT_PLAN_CONTROL_OFFSET
         plan.resident_layout = resident_layout
         plan.common_inputs = common

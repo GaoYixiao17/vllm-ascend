@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
     SFAPDRD2HProducerScheduler,
     SFAPDRD2HScheduler,
@@ -81,13 +82,13 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         if backend == "kvio":
             self._validate_kvio_config(vllm_config, offload_config)
         if self.is_producer:
-            assert (
-                not decode_offload_enabled
-            ), "SfaRemoteD2HConnector producer (P) must run with sparse_kv_offload_config.enabled=false."
+            assert not decode_offload_enabled, (
+                "SfaRemoteD2HConnector producer (P) must run with sparse_kv_offload_config.enabled=false."
+            )
         if self.is_consumer:
-            assert (
-                decode_offload_enabled
-            ), "SfaRemoteD2HConnector consumer (D) must run with sparse_kv_offload_config.enabled=true."
+            assert decode_offload_enabled, (
+                "SfaRemoteD2HConnector consumer (D) must run with sparse_kv_offload_config.enabled=true."
+            )
 
         if role == KVConnectorRole.SCHEDULER:
             # Producer scheduler prepares P-side metadata; consumer scheduler
@@ -140,8 +141,10 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         extra = vllm_config.kv_transfer_config.kv_connector_extra_config
         if "kvio_mock" in extra:
             raise ValueError("kvio_mock was removed; select transfer_backend='kvio' for native URMA")
-        if vllm_config.parallel_config.tensor_parallel_size != 1 or not vllm_config.model_config.enforce_eager:
-            raise ValueError("Native KVIO P/D requires TP1 and eager execution")
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("Native KVIO P/D requires TP1")
+        if self.is_producer and not vllm_config.model_config.enforce_eager:
+            raise ValueError("Native KVIO P/D producer requires eager execution")
         parallel = vllm_config.parallel_config
         dimensions = (
             "pipeline_parallel_size",

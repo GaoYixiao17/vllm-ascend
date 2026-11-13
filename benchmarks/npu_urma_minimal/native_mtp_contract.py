@@ -5,6 +5,7 @@
 Synthetic descriptors validate transport behavior; actual model acceptance is
 measured separately with the model runner's unmodified sampling output.
 """
+
 import argparse
 import zlib
 from types import SimpleNamespace
@@ -119,6 +120,11 @@ def run_layout(args, peer, packed):
                 PAGE,
             )
             backend.check_step()
+            ws = backend.primitive.workspace
+            block_bytes = [PAGE * width * dtype.itemsize for width in widths if width]
+            expected_count = len(block_bytes) if accepted == 4 else 0
+            assert int(ws.io_nums.cpu()[0]) == expected_count
+            assert ws.block_lengths[:expected_count].cpu().tolist() == (block_bytes if accepted == 4 else [])
             for plane, width in enumerate(widths):
                 if width:
                     assert int(dirty[plane, 0, 0, 1].cpu()) == int(accepted < 4)
@@ -128,6 +134,8 @@ def run_layout(args, peer, packed):
                 event="mtp_accepted_tail",
                 packed=packed,
                 accepted_including_bonus=accepted,
+                block_bytes=block_bytes,
+                put_descriptors=expected_count,
                 unaccepted_page_retained=True,
                 status="PASS",
             )
@@ -140,11 +148,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("endpoint", "library", "kernel"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--urma-device", default="udmac0d1e2")
     parser.add_argument("--aivs", type=int, default=64)
+    parser.add_argument("--window", type=int, choices=(1, 2, 4, 8, 16), default=16)
     parser.add_argument("--server", default="192.168.0.214")
     parser.add_argument("--port", type=int, default=29765)
     args = parser.parse_args()
     torch.npu.set_device(0)
+    torch.npu.set_per_process_memory_fraction(0.005)
     peer = Peer(args)
     try:
         for packed in (False, True):

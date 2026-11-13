@@ -329,16 +329,18 @@ struct NativeContext {
     desc.data = image.data();
     desc.length = image.size();
     URMA_CALL(rtDevBinaryRegister(&desc, &bin));
-    URMA_CALL(rtFunctionRegister(bin, &transfer_stub, "kvio_urma_transfer_v3",
-                                 "kvio_urma_transfer_v3", 0));
-    URMA_CALL(rtFunctionRegister(bin, &finish_stub, "kvio_urma_finish_v3",
-                                 "kvio_urma_finish_v3", 0));
+    URMA_CALL(rtFunctionRegister(bin, &transfer_stub, "kvio_urma_transfer_v4",
+                                 "kvio_urma_transfer_v4", 0));
+    URMA_CALL(rtFunctionRegister(bin, &finish_stub, "kvio_urma_finish_v4",
+                                 "kvio_urma_finish_v4", 0));
   }
   void open(unsigned requested_device, const char* name, const char* endpoint,
-            const char* kernel, unsigned requested_lanes, const Region* regions,
-            unsigned region_count) {
+            const char* kernel, unsigned requested_lanes, unsigned window,
+            const Region* regions, unsigned region_count) {
     device = requested_device;
     lanes = requested_lanes;
+    require(window && window <= kMaxWindow, "invalid URMA in-flight window");
+    base.window = window;
     int32_t active = -1;
     int64_t cores = 0;
     URMA_CALL(aclrtGetDevice(&active));
@@ -369,14 +371,14 @@ static void message(char* dst, size_t capacity, const char* text) {
 }
 extern "C" int kvio_urma_create(unsigned device, const char* name,
                                 const char* endpoint, const char* kernel,
-                                unsigned lanes, const Region* regions,
-                                unsigned count, void** out, char* error,
-                                size_t capacity) {
+                                unsigned lanes, unsigned window,
+                                const Region* regions, unsigned count,
+                                void** out, char* error, size_t capacity) {
   if (!out) return -1;
   auto c = new NativeContext;
   *out = c;  // Retain failed-open ownership if cleanup needs retry.
   try {
-    c->open(device, name, endpoint, kernel, lanes, regions, count);
+    c->open(device, name, endpoint, kernel, lanes, window, regions, count);
     return 0;
   } catch (const std::exception& e) {
     message(error, capacity, e.what());
@@ -395,12 +397,12 @@ extern "C" int kvio_urma_bind(void* opaque, const uint64_t* pointers,
             "invalid or already bound workspace");
     c->base.count = pointers[0];
     c->base.mr_ids = pointers[1];
-    c->base.block_ids = pointers[2];
-    c->base.offsets = pointers[3];
-    c->base.lengths = pointers[4];
-    c->base.hash = pointers[5];
-    c->base.error = pointers[6];
-    c->base.wait = pointers[7];
+    c->base.offsets = pointers[2];
+    c->base.lengths = pointers[3];
+    c->base.remotes = pointers[4];
+    c->base.error = pointers[5];
+    c->base.wait = pointers[6];
+    c->base.latch = pointers[7];
     c->base.capacity = capacity;
     for (unsigned i = 0; i < 8; ++i)
       require(pointers[i], "null native descriptor pointer");
@@ -453,7 +455,7 @@ extern "C" int kvio_urma_close(void* opaque, char* error, size_t length) {
   }
 }
 
-extern "C" unsigned kvio_urma_abi_version() { return 3; }
+extern "C" unsigned kvio_urma_abi_version() { return 4; }
 extern "C" int kvio_urma_stats(void* opaque, uint64_t* out, unsigned count) {
   if (!opaque || !out || count != 6) return -1;
   auto c = static_cast<NativeContext*>(opaque);

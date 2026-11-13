@@ -1,5 +1,3 @@
-import os
-import tempfile
 import typing
 from dataclasses import dataclass
 from zlib import adler32
@@ -14,15 +12,18 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, UniformTypeKVCacheSpecs
 from vllm.v1.utils import CpuGpuBuffer
+
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DSA_FREE_HEAD_SEGMENT_STRIDE
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
+    DSA_FREE_HEAD_SEGMENT_STRIDE,
+    DsaPlanBackend,
+)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     DSA_RESIDENT_SLOTS as DSA_RESIDENT_SLOTS,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DSA_TOPK as DSA_TOPK
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlan as _NpuFusedPlan
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaPlanBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     _npu_cache_geometry as _npu_cache_geometry,
 )
@@ -906,6 +907,24 @@ class SparseKVOffloadManager:
                 raise RuntimeError("Gather requires KVIO or dual prefetch state")
             return self.indexshare_prefetch.gather_leader(layer_name, plan, membership)
         producer = torch_npu.npu.current_stream()
+        ready, completed = self._submit_kvio_gather(
+            layer_name, plan, membership, consumer_plan=consumer_plan, purpose=purpose
+        )
+        producer.wait_event(completed)
+        return ready
+
+    def gather_kv_async(self, layer_name, plan, membership, *, consumer_plan, purpose="demand"):
+        """Return (private ready plan, event) without blocking independent compute.
+
+        The caller must join the event before attention, Maintain, or buffer
+        reuse. Payload lands directly in its final resident KV region.
+        """
+        if self.kvio_backend is None or consumer_plan is None:
+            raise ValueError("Async KVIO Gather requires native backend and a private consumer plan")
+        return self._submit_kvio_gather(layer_name, plan, membership, consumer_plan=consumer_plan, purpose=purpose)
+
+    def _submit_kvio_gather(self, layer_name, plan, membership, *, consumer_plan, purpose):
+        producer = torch_npu.npu.current_stream()
         self.kvio_stream.wait_event(producer.record_event())
         for tensor in (
             plan.topk,
@@ -915,6 +934,8 @@ class SparseKVOffloadManager:
             plan.block_table,
         ):
             tensor.record_stream(self.kvio_stream)
+        if plan.miss_ranks is not None:
+            plan.miss_ranks.record_stream(self.kvio_stream)
         if consumer_plan is not None:
             consumer_plan.record_stream(self.kvio_stream)
         layer = self._get_offload_layer_id(layer_name)
@@ -930,11 +951,11 @@ class SparseKVOffloadManager:
                     consumer_plan=consumer_plan,
                     purpose=purpose,
                 )
-        finally:
-            # An interrupted submission must also join before the caller's
-            # drain can release/reassign rows read by the transfer stream.
+        except BaseException:
+            # Failure still joins before the caller can drain or reassign KV.
             producer.wait_event(self.kvio_stream.record_event())
-        return ready
+            raise
+        return ready, self.kvio_stream.record_event()
 
     def _initialize_npu_prefetch(self) -> None:
         if self.sparse_kv_offload_config.prefetch_indexshare_kv:
@@ -1358,6 +1379,7 @@ class SparseKVOffloadManager:
             topk_buffers_v=self.topk_buffers_v,
             tp_rank=self.tp_rank,
             async_maintain=self.sparse_kv_offload_config.async_maintain,
+            kvio_miss_export=getattr(self, "transfer_backend", "memfabric") == "kvio",
             device=device,
         )
 
@@ -1855,12 +1877,12 @@ class SparseKVOffloadManager:
             assert layer_id > 0, "No previous layer to reuse."
             gvas_offset = self.gvas_k_bases[layer_id] - self.gvas_k_bases[layer_id - 1]
             addr_offset = self.addr_k_bases[layer_id] - self.addr_k_bases[layer_id - 1]
-            assert (
-                self.gvas_v_bases[layer_id] - self.gvas_v_bases[layer_id - 1] == gvas_offset
-            ), "k/v gvas base delta mismatch."
-            assert (
-                self.addr_v_bases[layer_id] - self.addr_v_bases[layer_id - 1] == addr_offset
-            ), "k/v addr base delta mismatch."
+            assert self.gvas_v_bases[layer_id] - self.gvas_v_bases[layer_id - 1] == gvas_offset, (
+                "k/v gvas base delta mismatch."
+            )
+            assert self.addr_v_bases[layer_id] - self.addr_v_bases[layer_id - 1] == addr_offset, (
+                "k/v addr base delta mismatch."
+            )
             self.gvas_buffer_npu += gvas_offset
             self.addr_buffer_npu += addr_offset
         else:
