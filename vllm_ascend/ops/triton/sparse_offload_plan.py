@@ -419,7 +419,9 @@ def _prepare_tail_pages(
     native_lengths,
     native_hash,
     native_error,
+    native_remote_offsets,
     NATIVE: tl.constexpr,
+    DIRECT: tl.constexpr,
     TASKS: tl.constexpr,
     MR: tl.constexpr,
     REMOTE: tl.constexpr,
@@ -494,13 +496,22 @@ def _prepare_tail_pages(
                                 block = 2 * (index + 1)
                                 hashed = 2 * (block & (4 * CAPACITY - 2))
                                 tl.store(native_mrs + index, MR)
-                                tl.store(native_blocks + index, block)
+                                if not DIRECT:
+                                    tl.store(native_blocks + index, block)
                                 tl.store(native_offsets + index, hot * DIM * BYTES)
                                 tl.store(
                                     native_lengths + index, tl.minimum(PAGE, initial - logical * PAGE) * DIM * BYTES
                                 )
-                                tl.store(native_hash + hashed, block)
-                                tl.store(native_hash + hashed + 1, REMOTE + host_block * PAGE * DIM * BYTES)
+                                if DIRECT:
+                                    tl.store(
+                                        native_remote_offsets + index,
+                                        REMOTE + host_block.to(tl.int64) * PAGE * DIM * BYTES,
+                                    )
+                                else:
+                                    tl.store(native_hash + hashed, block)
+                                    tl.store(
+                                        native_hash + hashed + 1, REMOTE + host_block.to(tl.int64) * PAGE * DIM * BYTES
+                                    )
                             else:
                                 tl.store(native_error, -54)
                         else:
@@ -562,10 +573,20 @@ def prepare_tail_pages(
     elif isinstance(host_address, int):
         host_address = torch.tensor([host_address], dtype=torch.int64, device=cache.device)
     ws = native_workspace
+    direct = ws is not None and ws.remote_offsets is not None
     native_args = (
-        (ws.io_nums, ws.mr_ids, ws.block_ids, ws.mr_offsets, ws.block_lengths, ws.hash_table.view(-1), ws.error_code)
+        (
+            ws.io_nums,
+            ws.mr_ids,
+            ws.mr_ids if direct else ws.block_ids,
+            ws.mr_offsets,
+            ws.block_lengths,
+            ws.mr_ids if direct else ws.hash_table.view(-1),
+            ws.error_code,
+            ws.remote_offsets if direct else ws.mr_ids,
+        )
         if ws is not None
-        else (cache,) * 7
+        else (cache,) * 8
     )
     requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
     grid = (1, 1) if ws is not None else (requests, 2)
@@ -585,6 +606,7 @@ def prepare_tail_pages(
         host_blocks,
         *native_args,
         ws is not None,
+        direct,
         requests * 2 if ws is not None else 1,
         native_mr,
         native_remote,

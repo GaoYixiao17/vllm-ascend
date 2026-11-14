@@ -1486,6 +1486,8 @@ class SparseKVOffloadConfig:
     # Local NPU-side RA endpoint; names/access domains are not portable across hosts.
     # This is independent of the Host memory exporter's URMA device name.
     kvio_urma_device: str = "udmac0d1e2"
+    # Explicit physical NPU -> UDMA endpoint mapping; visibility may reorder IDs.
+    kvio_urma_devices: dict[int, str] = dataclasses.field(default_factory=dict)
     kvio_urma_aivs: int = 64
     kvio_urma_window: int = 16
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
@@ -1524,6 +1526,8 @@ class SparseKVOffloadConfig:
         if self.transfer_backend == "kvio":
             if not all((self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)):
                 raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
+            if any(key < 0 or not value or "\0" in value for key, value in self.kvio_urma_devices.items()):
+                raise ValueError("Native KVIO device map requires nonnegative physical IDs and nonempty endpoint names")
             if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
                 raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
             if not 1 <= self.kvio_urma_window <= 16:

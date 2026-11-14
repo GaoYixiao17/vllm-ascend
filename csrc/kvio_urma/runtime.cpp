@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -138,7 +139,14 @@ struct NativeContext {
         selected = &eid;
         break;
       }
-    require(selected, "requested native URMA endpoint absent");
+    if (!selected) {
+      std::set<std::string> names;
+      for (const auto& eid : eids) names.emplace(eid.name);
+      for (const auto& candidate : names)
+        std::fprintf(stderr, "Native URMA candidate name=%s physical_npu=%u\n",
+                     candidate.c_str(), physical_device);
+      throw std::runtime_error("requested native URMA endpoint absent");
+    }
     CtxInitCfg cfg{};
     cfg.mode = 1;
     CtxInitAttr attr{};

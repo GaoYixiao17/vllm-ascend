@@ -11,6 +11,22 @@ import torch
 from .kvio_descriptors import DEFAULT_MAX_IO, GET_OPCODE, PUT_OPCODE, KVIODescriptorPlanner
 
 
+def resolve_urma_device(config, logical_device):
+    mapping = getattr(config, "kvio_urma_devices", {})
+    if not mapping:
+        return config.kvio_urma_device
+    runtime = ctypes.CDLL("libascendcl.so")
+    physical_id = ctypes.c_int32(-1)
+    query = runtime.aclrtGetPhyDevIdByLogicDevId
+    query.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
+    query.restype = ctypes.c_int32
+    if query(logical_device, ctypes.byref(physical_id)) != 0 or physical_id.value < 0:
+        raise RuntimeError("Cannot resolve physical NPU for native URMA endpoint selection")
+    if physical_id.value not in mapping:
+        raise ValueError(f"No native URMA endpoint configured for physical NPU {physical_id.value}")
+    return mapping[physical_id.value]
+
+
 class _Region(ctypes.Structure):
     _fields_ = [("address", ctypes.c_uint64), ("bytes", ctypes.c_uint64)]
 
@@ -72,7 +88,7 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             self._call(
                 lib.kvio_urma_create,
                 torch.npu.current_device(),
-                config.kvio_urma_device.encode(),
+                resolve_urma_device(config, torch.npu.current_device()).encode(),
                 config.kvio_urma_endpoint.encode(),
                 config.kvio_urma_kernel.encode(),
                 config.kvio_urma_aivs,
