@@ -9,7 +9,7 @@ The existing planner class is reused only to generate its device descriptor ABI.
 ## Supported initial scope
 
 - Ascend950DT / CANN 9.1.0, UB_CTP, one dedicated live token-none Host segment.
-- TP1, PP/PCP/DCP1, eager execution, no prefetch. Optional MTP is restricted
+- TP1/2/4/8 configuration with PP/PCP/DCP1 and prefetch disabled. Optional MTP is restricted
   to eager `mtp`/`deepseek_mtp` with three speculative tokens.
 - Packed byte KV, including a tested 656B main plane, and separate BF16 K/RoPE.
 - Dynamic device IO count, zero-IO no-op, bounds/overflow checks, persistent
@@ -236,3 +236,22 @@ guards, remote full-segment CRC and stable registration counts are checked.
 These are synthetic eager KV/attention-chain checks. They do not run a model
 scheduler, real weights, token generation, multi-rank communication or Graph,
 and do not establish full GLM Decode correctness or TPOT.
+
+## Shared storage pool integration
+
+The manager and prefetch scheduler submit Gather and block PUT through a shared
+`KVStoragePool`. URMA and mapped MemFabric retain separate data movement kernels.
+The default MemFabric fused attention path remains available; explicit
+`attention_backend="gather_sfa"` selects mapped Gather plus resident SFA.
+
+Each TP rank registers its own resident HBM. Physical NPU IDs can select local
+UDMA endpoints through `kvio_urma_devices`; endpoint names must be verified on
+the target machine. The owner rank posts block PUT, and group errors prevent
+dirty-state publication. Native prefetch remains disabled, and
+`keep_device_kv_cache=true` is rejected.
+
+This integration retains the ABI4 batched SQ publication and stalled-head CQ
+polling kernel. CPU contracts and controller preparation are regression checks,
+not evidence of full-model or serial TP8 Prefill/Decode acceptance. Local
+Prefill registration and offline checkpoint/resume remain experimental and are
+not included in this integration.

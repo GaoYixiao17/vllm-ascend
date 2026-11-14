@@ -34,7 +34,15 @@ def writeback():
     def latch(error, sticky):
         sticky[0] = sticky[0] or error[0]
 
+    shared = source.with_name("storage_block.py")
+    helpers = [n for n in ast.parse(shared.read_text()).body if isinstance(n, ast.FunctionDef)]
+    for node in helpers:
+        node.decorator_list = []
+    helper_ns = dict(tl=CPU)
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), str(shared), "exec"), helper_ns)
     namespace = dict(
+        accepted_prefix=helper_ns["accepted_prefix"],
+        completed_block=helper_ns["completed_block"],
         tl=CPU,
         triton=SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
         latch_submission_error=latch,

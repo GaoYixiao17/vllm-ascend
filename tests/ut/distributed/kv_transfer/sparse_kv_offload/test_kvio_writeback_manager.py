@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """A failed accepted PUT must join its caller and reject that same sample."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as module
 
 
@@ -28,6 +29,8 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
 
     caller, transfer = Stream("caller"), Stream("kvio")
     manager = object.__new__(module.SparseKVOffloadManager)
+    manager.lookup_backend, manager.max_num_topk_rows = "turbo_lookup", 4
+    manager.topk_buffers_k, manager.topk_buffers_v = [torch.empty(1)], [torch.empty(0)]
     manager.kvio_stream = transfer
     manager.kvio_backend = MagicMock()
     manager.tp_size, manager.block_size = 1, 128
@@ -92,11 +95,14 @@ def test_memfabric_accepted_tail_keeps_existing_copy_and_visibility_join():
     manager.tp_group, manager.tail_visibility = MagicMock(), object()
     for name in ("addresses", "tags", "valid", "dirty", "request_pools", "host_blocks", "confirmed"):
         setattr(manager, "tail_" + name, object())
-    manager.topk_buffers_k = [SimpleNamespace(dtype=torch.bfloat16)]
-    manager.topk_buffers_v = [SimpleNamespace(shape=(1, 128, 64))]
-    stream, sampled = MagicMock(), object()
+    manager.lookup_backend, manager.max_num_topk_rows = "turbo_lookup", 4
+    manager.topk_buffers_k = [torch.empty(1, dtype=torch.bfloat16)]
+    manager.topk_buffers_v = [torch.empty(1, 128, 64)]
+    stream, sampled = MagicMock(), MagicMock()
     with (
         patch.object(module.torch_npu.npu, "current_stream", return_value=stream),
+        patch.object(module.torch_npu.npu, "Stream", return_value=stream),
+        patch.object(module.torch_npu.npu, "stream", return_value=nullcontext()),
         patch("vllm_ascend.ops.triton.sparse_offload_plan.commit_completed_tail_blocks") as copy,
     ):
         manager.writeback_completed_blocks(SimpleNamespace(num_decodes=2), sampled)

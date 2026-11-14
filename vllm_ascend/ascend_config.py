@@ -1483,8 +1483,6 @@ class SparseKVOffloadConfig:
     kvio_urma_endpoint: str = ""
     kvio_urma_library: str = ""
     kvio_urma_kernel: str = ""
-    # Local NPU-side RA endpoint; names/access domains are not portable across hosts.
-    # This is independent of the Host memory exporter's URMA device name.
     kvio_urma_device: str = "udmac0d1e2"
     # Explicit physical NPU -> UDMA endpoint mapping; visibility may reorder IDs.
     kvio_urma_devices: dict[int, str] = dataclasses.field(default_factory=dict)
@@ -1492,8 +1490,8 @@ class SparseKVOffloadConfig:
     kvio_urma_window: int = 16
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
-    # Select the attention consumer; ignored when both prefetches force Gather + SFA.
-    attention_backend: Literal["sfa_offload", "sfa_offload_opt"] = "sfa_offload"
+    # Select the attention consumer; dual prefetch also requires Gather + SFA.
+    attention_backend: Literal["sfa_offload", "sfa_offload_opt", "gather_sfa"] = "sfa_offload"
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
@@ -1508,9 +1506,11 @@ class SparseKVOffloadConfig:
 
     @property
     def use_gather_sfa(self) -> bool:
-        """KVIO and dual prefetch consume KV through Gather + resident SFA."""
-        return self.transfer_backend == "kvio" or (
-            self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states
+        """Choose the resident SFA consumer independently of storage transport."""
+        return (
+            self.attention_backend == "gather_sfa"
+            or self.transfer_backend == "kvio"
+            or (self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states)
         )
 
     @model_validator(mode="before")
@@ -1538,6 +1538,8 @@ class SparseKVOffloadConfig:
                 raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
             if self.keep_device_kv_cache:
                 raise ValueError("KVIO currently supports decode only, with keep_device_kv_cache=false")
+        if self.use_gather_sfa and self.lookup_backend == "cpu":
+            raise ValueError("Gather + resident SFA requires an NPU Lookup backend")
         if self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
@@ -1569,8 +1571,8 @@ class SparseKVOffloadConfig:
         if self.transfer_backend == "kvio":
             if get_ascend_device_type() != AscendDeviceType.A5:
                 raise ValueError("Native KVIO currently requires A5")
-            if vllm_config.parallel_config.tensor_parallel_size != 1:
-                raise ValueError("Native KVIO initially supports TP1 only")
+            if vllm_config.parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+                raise ValueError("Native KVIO supports TP sizes 1, 2, 4 or 8")
             speculative = vllm_config.speculative_config
             if speculative is not None and (
                 speculative.num_speculative_tokens != 3

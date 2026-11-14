@@ -1,18 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native model launches must contain real endpoint/artifact configuration."""
+
 import importlib.util
 import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 
-def test_native_controller_prepares_only_real_urma(monkeypatch, tmp_path):
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_native_controller_prepares_only_real_urma(monkeypatch, tmp_path, tp):
     scripts = Path(__file__).resolve().parents[3] / "benchmarks/sparse_kv_offload"
     monkeypatch.syspath_prepend(str(scripts))
     spec = importlib.util.spec_from_file_location("native_glm_controller", scripts / "run_native_glm_mtp.py")
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
+    runtime = tmp_path / "set_env.sh"
+    runtime.write_text("#!/bin/sh\n")
+    original_options = runner.options
+
+    def options(arguments, output):
+        result = original_options(arguments, output)
+        result.env = runtime
+        return result
+
+    monkeypatch.setattr(runner, "options", options)
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(
@@ -31,8 +45,13 @@ def test_native_controller_prepares_only_real_urma(monkeypatch, tmp_path):
         endpoint=tmp_path / "endpoint.yaml",
         library=tmp_path / "libkvio_urma.so",
         kernel=tmp_path / "kernel.o",
-        prefill_device="0",
-        decode_device="1",
+        prefill_device=",".join(map(str, range(tp))),
+        decode_device=",".join(map(str, range(tp) if tp == 8 else range(tp, 2 * tp))),
+        tensor_parallel_size=tp,
+        prefill_host="192.0.2.10" if tp == 8 else "127.0.0.1",
+        urma_devices="{}",
+        port_base=8946,
+        hccl_base=59100,
         prompt_tokens=2303,
         output_tokens=12,
         rounds=2,

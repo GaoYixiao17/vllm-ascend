@@ -41,17 +41,31 @@ def validate_shared_store_identity(records, topology):
     validate_worker_ranks(records, topology, "decode")
     groups = {}
     for record in records:
-        identity = record.get("shared_store_identity", {})
-        if (
-            type(identity.get("st_dev")) is not int
-            or identity["st_dev"] < 0
-            or any(
-                type(identity.get(name)) is not int or identity[name] <= 0
-                for name in ("st_ino", "size", "device_address", "host_address")
-            )
-        ):
-            raise RuntimeError("Every Decode TP rank requires its actual mapped shared-store identity")
-        physical = {name: identity[name] for name in ("st_dev", "st_ino", "size")}
+        remote = record.get("storage_identity", {})
+        if remote.get("backend") == "urma":
+            digests = (remote.get("endpoint_sha256"), remote.get("layout_sha256"))
+            if (
+                type(remote.get("bytes")) is not int
+                or remote["bytes"] <= 0
+                or any(
+                    not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+                    for value in digests
+                )
+            ):
+                raise RuntimeError("Every Decode TP rank requires its actual remote storage identity")
+            physical = {key: remote[key] for key in ("backend", "bytes", "endpoint_sha256", "layout_sha256")}
+        else:
+            identity = record.get("shared_store_identity", {})
+            if (
+                type(identity.get("st_dev")) is not int
+                or identity["st_dev"] < 0
+                or any(
+                    type(identity.get(name)) is not int or identity[name] <= 0
+                    for name in ("st_ino", "size", "device_address", "host_address")
+                )
+            ):
+                raise RuntimeError("Every Decode TP rank requires its actual mapped shared-store identity")
+            physical = {name: identity[name] for name in ("st_dev", "st_ino", "size")}
         dp = record["data_parallel_rank"]
         if dp in groups and groups[dp] != physical:
             raise RuntimeError("Decode TP ranks do not share the same physical cold segment")

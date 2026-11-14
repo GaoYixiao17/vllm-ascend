@@ -27,8 +27,6 @@ def indexshare_plan_width(backend):
 
 class DsaIndexSharePrefetch:
     def __init__(self, manager):
-        if getattr(manager, "kvio_backend", None) is None and not hasattr(torch.ops._C_ascend, "dsa_kv_gather"):
-            raise RuntimeError("IndexShare prefetch requires the dsa_kv_gather custom op")
         self.manager = manager
         self.stream = torch_npu.npu.Stream()
         self.pending = {}
@@ -61,28 +59,11 @@ class DsaIndexSharePrefetch:
             raise ValueError("Leader Gather requires an IndexShare group leader")
         if self.leader_consumer_plan is None:
             raise RuntimeError("Leader Gather requires both prefetches")
-        if getattr(self.manager, "kvio_backend", None) is not None:
-            return self.manager.gather_kv(
-                layer_name,
-                plan,
-                membership,
-                consumer_plan=self.leader_consumer_plan[: plan.topk.shape[0]],
-            )
-        layer = self.manager._get_offload_layer_id(layer_name)
-        host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(layer_name)
-        return torch.ops._C_ascend.dsa_kv_gather(
-            plan.topk,
+        return self.manager.gather_kv(
+            layer_name,
+            plan,
             membership,
-            plan.common_inputs.stable_prefix_lens,
-            plan.common_inputs.full_kv_block_table,
-            self.manager.topk_buffers_k[layer],
-            self.manager.topk_buffers_v[layer],
-            host_k,
-            host_v,
-            self.leader_consumer_plan[: plan.topk.shape[0]],
-            self.manager.block_size,
-            plan.control_offset,
-            _GATHER_CORES,
+            consumer_plan=self.leader_consumer_plan[: plan.topk.shape[0]],
         )
 
     def _join_pending(self):
@@ -112,31 +93,13 @@ class DsaIndexSharePrefetch:
             self.pending[follower] = (None, None)
             wait_for_kv_layer_from_connector(follower)
             with torch_npu.npu.stream(self.stream):
-                if getattr(self.manager, "kvio_backend", None) is not None:
-                    ready = self.manager.gather_kv(
-                        follower,
-                        plan,
-                        plan.membership,
-                        consumer_plan=self.consumer_plans[ordinal, : plan.topk.shape[0]],
-                        purpose="indexshare",
-                    )
-                else:
-                    layer = self.manager._get_offload_layer_id(follower)
-                    host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(follower)
-                    ready = torch.ops._C_ascend.dsa_kv_gather(
-                        plan.topk,
-                        plan.membership,
-                        plan.common_inputs.stable_prefix_lens,
-                        plan.common_inputs.full_kv_block_table,
-                        self.manager.topk_buffers_k[layer],
-                        self.manager.topk_buffers_v[layer],
-                        host_k,
-                        host_v,
-                        self.consumer_plans[ordinal, : plan.topk.shape[0]],
-                        self.manager.block_size,
-                        plan.control_offset,
-                        _GATHER_CORES,
-                    )
+                ready = self.manager.gather_kv(
+                    follower,
+                    plan,
+                    plan.membership,
+                    consumer_plan=self.consumer_plans[ordinal, : plan.topk.shape[0]],
+                    purpose="indexshare",
+                )
                 done = self.stream.record_event()
             self.pending[follower] = (done, ready)
         return done
@@ -391,30 +354,13 @@ class DsaHiddenStatePrefetch:
             after_event if after_event is not None else torch_npu.npu.current_stream().record_event()
         )
         with torch_npu.npu.stream(self.transfer_stream):
-            if getattr(self.manager, "kvio_backend", None) is not None:
-                self.manager.gather_kv(
-                    name,
-                    prediction_plan,
-                    prediction_plan.membership,
-                    consumer_plan=target.consumer_plan[: prediction_plan.topk.shape[0]],
-                    purpose="hidden_state",
-                )
-            else:
-                host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(name)
-                torch.ops._C_ascend.dsa_kv_gather(
-                    prediction_plan.topk,
-                    prediction_plan.membership,
-                    prediction_plan.common_inputs.stable_prefix_lens,
-                    prediction_plan.common_inputs.full_kv_block_table,
-                    self.manager.topk_buffers_k[target.layer_id],
-                    self.manager.topk_buffers_v[target.layer_id],
-                    host_k,
-                    host_v,
-                    target.consumer_plan[: prediction_plan.topk.shape[0]],
-                    self.manager.block_size,
-                    prediction_plan.control_offset,
-                    _GATHER_CORES,
-                )
+            self.manager.gather_kv(
+                name,
+                prediction_plan,
+                prediction_plan.membership,
+                consumer_plan=target.consumer_plan[: prediction_plan.topk.shape[0]],
+                purpose="hidden_state",
+            )
             payload_ready = self.transfer_stream.record_event()
             self.manager.plan_backend.set_npu_payload_ready(prediction_plan, payload_ready)
         for tensor in (prediction_plan.topk, prediction_plan.membership, *prediction_plan.common_inputs):

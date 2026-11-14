@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_prefetch
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as module
@@ -38,9 +39,10 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
         common_inputs=SimpleNamespace(stable_prefix_lens=prefix, full_kv_block_table=host_table),
     )
     manager = object.__new__(module.SparseKVOffloadManager)
+    manager.lookup_backend, manager.max_num_topk_rows = "turbo_lookup", 4
     manager.kvio_stream = transfer
     manager._get_offload_layer_id = lambda _: 0
-    manager.topk_buffers_k, manager.topk_buffers_v, manager.block_size = [object()], [object()], 128
+    manager.topk_buffers_k, manager.topk_buffers_v, manager.block_size = [torch.empty(1)], [torch.empty(0)], 128
     manager.kvio_backend = MagicMock()
 
     def gather(*args, **kwargs):
@@ -87,6 +89,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
 @pytest.mark.parametrize("hidden,followers", [(False, False), (True, False), (False, True), (True, True)])
 def test_both_storage_backends_initialize_the_requested_prefetch(backend, hidden, followers):
     manager = object.__new__(module.SparseKVOffloadManager)
+    manager.storage_pool = MagicMock()
     manager.transfer_backend = backend
     manager.sparse_kv_offload_config = SimpleNamespace(
         prefetch_indexshare_kv=followers, enable_prefetch_with_hidden_states=hidden

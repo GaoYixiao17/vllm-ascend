@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.storage_plan import prepare_logical_plan
+
 GET_OPCODE = 0x46
 # Semantic operation selectors; the native kernel encodes hardware opcodes.
 PUT_OPCODE = 0x45
@@ -28,17 +30,6 @@ class KVIOWorkspace:
     error_code: torch.Tensor
     wait_out: torch.Tensor
     remote_offsets: torch.Tensor | None = None
-
-
-@dataclass
-class KVIOLogicalPlan:
-    slots: torch.Tensor
-    sources: torch.Tensor
-    io_nums: torch.Tensor
-    error_code: torch.Tensor
-    ready: torch.Tensor
-    counts: torch.Tensor
-    errors: torch.Tensor
 
 
 def create_workspace(device: torch.device | str, max_io: int = DEFAULT_MAX_IO, *, direct=False) -> KVIOWorkspace:
@@ -228,38 +219,11 @@ class KVIODescriptorPlanner:
                 raise ValueError("KVIO miss ranks must match the query geometry")
             host_k, host_v, host_pages, kb, vb = geometry
             hot = key.numel() * key.element_size() // kb
-            capturing = self.device.type == "npu" and torch.npu.is_current_stream_capturing()
-            cache_key = (
-                query.data_ptr(),
-                membership.data_ptr(),
-                prefix.data_ptr(),
-                table.data_ptr(),
-                miss_ranks.data_ptr() if miss_ranks is not None else None,
-                query.shape[0],
-                pageSize,
-                control,
-                hot,
-                host_pages,
-                capturing,
-            )
-            logical = logical_cache.get(cache_key) if logical_cache is not None else None
-            from vllm_ascend.ops.triton.kvio_logical_plan import bind, translate
+            from vllm_ascend.ops.triton.kvio_logical_plan import bind
 
-            if logical is None:
-                rows = query.shape[0]
-                opt = dict(dtype=torch.int64, device=self.device)
-                logical = KVIOLogicalPlan(
-                    torch.empty(rows * TOPK, **opt),
-                    torch.empty(rows * TOPK, **opt),
-                    torch.empty(2, **opt),
-                    torch.empty(1, dtype=torch.int32, device=self.device),
-                    torch.empty_like(membership),
-                    torch.empty(rows * 4, **opt),
-                    torch.empty(rows * 4, dtype=torch.int32, device=self.device),
-                )
-                translate(logical, miss_ranks, query, membership, prefix, table, pageSize, hot, host_pages, control)
-                if logical_cache is not None:
-                    logical_cache[cache_key] = logical
+            logical = prepare_logical_plan(
+                query, membership, prefix, table, miss_ranks, pageSize, hot, host_pages, control, logical_cache
+            )
             bind(self.workspace, logical, ready, key_mr_id, value_mr_id, host_k, host_v, kb, vb, self.error_latch)
             return ready
         if miss_ranks is not None:

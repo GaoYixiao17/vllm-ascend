@@ -46,7 +46,6 @@ OFFLOAD_K_CACHE_CPU_INDEX = 2
 OFFLOAD_V_CACHE_CPU_INDEX = 3
 OFFLOAD_TOPK_BUFFER_K_INDEX = 4
 OFFLOAD_TOPK_BUFFER_V_INDEX = 5
-_KVIO_TP_GROUP_ERROR = -55
 
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
@@ -620,6 +619,7 @@ class SparseKVOffloadManager:
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
         self.kvio_backend = None
+        self.storage_pool = None
         self.transfer_backend = getattr(sparse_kv_offload_config, "transfer_backend", "memfabric")
         self.indexshare_prefetch = None
         self.hidden_state_prefetch = None
@@ -664,15 +664,13 @@ class SparseKVOffloadManager:
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
             if sparse_kv_offload_config.use_gather_sfa:
                 logger.info_once(
-                    "Sparse KV transport/prefetch uses independent Gather and resident SFA; "
-                    "attention_backend=%s is ignored.",
+                    "Sparse KV uses Gather into resident KV followed by SFA; configured consumer=%s.",
                     sparse_kv_offload_config.attention_backend,
                 )
                 DsaPlanBackend.validate_operators(
                     self.lookup_backend,
                     use_gather_sfa=True,
                     cache_dtype=vllm_config.cache_config.cache_dtype,
-                    kvio_transport=self.transfer_backend == "kvio",
                 )
             else:
                 DsaPlanBackend.validate_operators(self.lookup_backend, sparse_kv_offload_config.attention_backend)
@@ -699,7 +697,7 @@ class SparseKVOffloadManager:
         )
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
             if self.tp_size not in (1, 2, 4, 8):
-                raise ValueError("KVIO mock supports TP1, TP2, TP4 or TP8")
+                raise ValueError("Remote KV storage supports TP sizes 1, 2, 4 or 8")
             self.offload = None
             return
         self.offload = _memfabric_offload()
@@ -887,77 +885,27 @@ class SparseKVOffloadManager:
             )
         return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
 
-    def gather_kv(
-        self,
-        layer_name: str,
-        plan: _NpuFusedPlan,
-        membership: torch.Tensor,
-        *,
-        consumer_plan: torch.Tensor | None = None,
-        purpose: str = "demand",
-    ) -> torch.Tensor:
-        """Serialize KVIO descriptors and join completion on the calling stream.
+    def _get_storage_pool(self):
+        if getattr(self, "storage_pool", None) is None:
+            from .kv_storage_pool import create_storage_pool
 
-        Prefetch callers own separate ready plans. All callers share the same
-        transfer stream, so descriptor publication, GET and completion remain
-        ordered even while prediction and model computation overlap.
-        """
-        if self.kvio_backend is None:
-            if self.indexshare_prefetch is None:
-                raise RuntimeError("Gather requires KVIO or dual prefetch state")
-            return self.indexshare_prefetch.gather_leader(layer_name, plan, membership)
-        producer = torch_npu.npu.current_stream()
-        ready, completed = self._submit_kvio_gather(
-            layer_name, plan, membership, consumer_plan=consumer_plan, purpose=purpose
-        )
-        producer.wait_event(completed)
-        return ready
+            self.storage_pool = create_storage_pool(self)
+        return self.storage_pool
+
+    def gather_kv(self, layer_name, plan, membership, *, consumer_plan=None, purpose="demand"):
+        pool = self._get_storage_pool()
+        ready = pool.ready_plan[: membership.shape[0]] if consumer_plan is None else consumer_plan
+        result = pool.gather_async(plan, layer_name, membership, ready, purpose=purpose)
+        return result.wait_on(torch_npu.npu.current_stream())
 
     def gather_kv_async(self, layer_name, plan, membership, *, consumer_plan, purpose="demand"):
-        """Return (private ready plan, event) without blocking independent compute.
-
-        The caller must join the event before attention, Maintain, or buffer
-        reuse. Payload lands directly in its final resident KV region.
-        """
-        if self.kvio_backend is None or consumer_plan is None:
-            raise ValueError("Async KVIO Gather requires native backend and a private consumer plan")
-        return self._submit_kvio_gather(layer_name, plan, membership, consumer_plan=consumer_plan, purpose=purpose)
-
-    def _submit_kvio_gather(self, layer_name, plan, membership, *, consumer_plan, purpose):
-        producer = torch_npu.npu.current_stream()
-        self.kvio_stream.wait_event(producer.record_event())
-        for tensor in (
-            plan.topk,
-            membership,
-            plan.common_inputs.stable_prefix_lens,
-            plan.common_inputs.full_kv_block_table,
-            plan.block_table,
-        ):
-            tensor.record_stream(self.kvio_stream)
-        if plan.miss_ranks is not None:
-            plan.miss_ranks.record_stream(self.kvio_stream)
-        if consumer_plan is not None:
-            consumer_plan.record_stream(self.kvio_stream)
-        layer = self._get_offload_layer_id(layer_name)
-        try:
-            with torch_npu.npu.stream(self.kvio_stream):
-                ready = self.kvio_backend.gather(
-                    layer_name,
-                    plan,
-                    membership,
-                    self.topk_buffers_k[layer],
-                    self.topk_buffers_v[layer],
-                    self.block_size,
-                    consumer_plan=consumer_plan,
-                    purpose=purpose,
-                )
-        except BaseException:
-            # Failure still joins before the caller can drain or reassign KV.
-            producer.wait_event(self.kvio_stream.record_event())
-            raise
-        return ready, self.kvio_stream.record_event()
+        if consumer_plan is None:
+            raise ValueError("Async Gather requires a private consumer plan")
+        result = self._get_storage_pool().gather_async(plan, layer_name, membership, consumer_plan, purpose=purpose)
+        return result.ready_plan, result.completed
 
     def _initialize_npu_prefetch(self) -> None:
+        self._get_storage_pool()
         if self.sparse_kv_offload_config.prefetch_indexshare_kv:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
 
@@ -968,12 +916,16 @@ class SparseKVOffloadManager:
             self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
             self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
 
-    def close_kvio_backend(self) -> None:
-        """Release shared cold views after receiver shutdown and device drain."""
+    def close_storage_pool(self) -> None:
+        """Drain device submissions before releasing registered storage views."""
+        pool = getattr(self, "storage_pool", None)
+        if pool is not None:
+            pool.close()
+        elif self.kvio_backend is not None:
+            self.kvio_backend.close(unlink=False)
         if self.kvio_backend is not None:
             self.k_caches_cpu.clear()
             self.v_caches_cpu.clear()
-            self.kvio_backend.close(unlink=False)
 
     def register_kv_caches(
         self,
@@ -1068,6 +1020,27 @@ class SparseKVOffloadManager:
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
 
+            if self.tp_size > 1:
+                # Broadcast geometry, never a process-local Host pointer. Each
+                # rank registers its own resident HBM against the same remote layout.
+                layout = torch.empty((self.num_layers, 2, 4), dtype=torch.int64, device=device)
+                if self.tp_rank == 0:
+                    layout.copy_(
+                        torch.tensor(
+                            [[list(k.shape), list(v.shape)] for k, v in zip(self.k_caches_cpu, self.v_caches_cpu)],
+                            dtype=torch.int64,
+                            device=device,
+                        )
+                    )
+                self.tp_group.broadcast(layout, src=0)
+                if self.tp_rank != 0:
+                    shapes = layout.cpu().tolist()
+                    self.k_caches_cpu = [
+                        torch.empty(row[0], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_k)
+                    ]
+                    self.v_caches_cpu = [
+                        torch.empty(row[1], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_v)
+                    ]
             self.kvio_backend = KVIOBackend(
                 self.offload_layer_names,
                 self.topk_buffers_k,
@@ -1405,154 +1378,28 @@ class SparseKVOffloadManager:
             self.kvio_backend.configure_writeback(self.npu_pool_capacity, self.block_size)
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
-        if self.kvio_backend is not None and getattr(self.kvio_backend, "native", False):
-            self.kvio_backend.prepare_native_tail_pages(layer_name, metadata, self)
-            return
-        from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
-
-        layer = self._get_offload_layer_id(layer_name)
-        host_k, host_v = (
-            self.get_fused_overlap_cpu_kv_inputs(layer_name)
-            if getattr(self, "kvio_backend", None) is None
-            else self.kvio_backend.remote_caches(layer_name)
-        )
-        for plane, (cache, host) in enumerate(
-            ((self.topk_buffers_k[layer], host_k), (self.topk_buffers_v[layer], host_v))
-        ):
-            if cache.numel():
-                # Packed FP8 is payload here: preserve every byte in tail copies.
-                if cache.dtype == torch.float8_e4m3fn:
-                    cache, host = cache.view(torch.int8), host.view(torch.int8)
-                # Track both C16 planes independently: neither may reuse a
-                # dirty page before its complete payload has reached Host.
-                prepare_tail_pages(
-                    cache,
-                    host,
-                    metadata,
-                    self.tail_tags[plane, layer],
-                    self.tail_valid[plane, layer],
-                    self.tail_dirty[plane, layer],
-                    self.tail_errors[layer],
-                    self.tail_confirmed,
-                    self.tail_origin,
-                    self.tail_request_pools,
-                    self.tail_host_blocks,
-                    self.block_size,
-                    layer_name == self.offload_layer_names[0],
-                    # Reuse the registered address tensor. Constructing it
-                    # from a Python integer here performs a synchronous H2D
-                    # copy, which is forbidden during GLOBAL graph capture.
-                    host_address=self.tail_addresses[2 + plane, layer : layer + 1],
-                )
+        self._get_storage_pool().prepare_tail_pages(layer_name, metadata)
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
-        kvio_backend = getattr(self, "kvio_backend", None)
-        if kvio_backend is not None:
-            if self.tp_size > 1:
-                self._writeback_kvio_tp_tail(common.num_decodes, sampled_token_ids)
-                self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
-                return
-            # Target/draft Graphs have completed. Reject a poisoned transfer
-            # before accepted pages or sampled tokens can be published.
-            kvio_backend.check_step()
-            self._writeback_kvio_tail(common.num_decodes, sampled_token_ids)
-            # PUT failures must reject this sample, not a later forward. This
-            # host boundary also waits for the caller's completion dependency.
-            kvio_backend.check_step()
-        else:
-            from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
-
-            commit_completed_tail_blocks(
-                self.tail_addresses,
-                self.tail_tags,
-                self.tail_valid,
-                self.tail_dirty,
-                self.tail_request_pools,
-                self.tail_host_blocks,
-                self.tail_confirmed,
-                sampled_token_ids,
-                common.num_decodes,
-                (
-                    self.topk_buffers_k[0].view(torch.int8)
-                    if self.topk_buffers_k[0].dtype == torch.float8_e4m3fn
-                    else self.topk_buffers_k[0]
-                ),
-                self.topk_buffers_v[0].shape[-1],
-                self.block_size,
-                self.tp_rank == 0,
-            )
+        pool = self._get_storage_pool()
+        pool.check_step()
+        error = None
+        try:
+            result = pool.put_blocks_async(common, sampled_token_ids)
+            result.wait_on(torch_npu.npu.current_stream())
+        except Exception as exc:
+            error = exc
+        pool.check_step(error)
+        error, committed = None, False
+        try:
+            committed = pool.commit_blocks()
+        except Exception as exc:
+            error = exc
+        if committed or error is not None:
+            pool.check_step(error)
         if self.tp_size > 1:
-            # HCCL orders TP0's mapped Host stores before any peer's Graph
-            # reads. This is one visibility join per step, independent of layers.
             self.tp_group.all_reduce(self.tail_visibility)
         self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
-
-    def _check_kvio_tp_step(self, phase: str, error: Exception | None = None) -> None:
-        """Exchange status before raising, so no peer enters the next collective."""
-        code = 0
-        try:
-            code = self.kvio_backend.error_code()
-        except Exception as exc:
-            error = error or exc
-        local = (code or (_KVIO_TP_GROUP_ERROR if error is not None else 0), str(error) if error is not None else None)
-        statuses = [None] * self.tp_size
-        torch.distributed.all_gather_object(statuses, local, group=self.tp_group.cpu_group)
-        failed = next((status for status in statuses if status[0]), None)
-        if failed is not None:
-            self.kvio_backend.publish_group_error(failed[0])
-            raise RuntimeError(f"KVIO TP{self.tp_size} {phase} failed on the group: {statuses}; rebuild the engine")
-
-    def _writeback_kvio_tp_tail(self, num_requests: int, sampled_token_ids: torch.Tensor) -> None:
-        """Let TP0 PUT once and publish local dirty state only after group success."""
-        self._check_kvio_tp_step("forward")
-        error = None
-        try:
-            self._writeback_kvio_tail(num_requests, sampled_token_ids, defer_finalize=True)
-        except Exception as exc:
-            error = exc
-        self._check_kvio_tp_step("PUT/Wait and generation validation", error)
-        producer = torch_npu.npu.current_stream()
-        self.kvio_stream.wait_event(producer.record_event())
-        error = None
-        try:
-            with torch_npu.npu.stream(self.kvio_stream):
-                self.kvio_backend.finalize_writeback(self.tail_dirty, record_io=self.tp_rank == 0)
-        except Exception as exc:
-            error = exc
-        finally:
-            producer.wait_event(self.kvio_stream.record_event())
-        self._check_kvio_tp_step("dirty publication", error)
-
-    def _writeback_kvio_tail(
-        self, num_requests: int, sampled_token_ids: torch.Tensor, *, defer_finalize: bool = False
-    ) -> None:
-        """Order accepted PUT with every GET using the same descriptor storage."""
-        producer = torch_npu.npu.current_stream()
-        self.kvio_stream.wait_event(producer.record_event())
-        sampled_token_ids.record_stream(self.kvio_stream)
-        try:
-            with torch_npu.npu.stream(self.kvio_stream):
-                arguments = (
-                    self.tail_tags,
-                    self.tail_valid,
-                    self.tail_dirty,
-                    self.tail_request_pools,
-                    self.tail_host_blocks,
-                    self.tail_confirmed,
-                    sampled_token_ids,
-                    num_requests,
-                    self.block_size,
-                )
-                if defer_finalize:
-                    self.kvio_backend.submit_writeback(*arguments, write=self.tp_rank == 0)
-                    self.kvio_backend.validate_writeback(
-                        self.tail_tags, self.tail_valid, self.tail_dirty, self.tail_host_blocks
-                    )
-                else:
-                    self.kvio_backend.writeback_completed_blocks(*arguments)
-        finally:
-            # Also protect pool reuse after a partially submitted PUT raises.
-            producer.wait_event(self.kvio_stream.record_event())
 
     def _validate_npu_maintain_capability(self, device: torch.device) -> None:
         # Older kernels silently ignore mode 3. Probe once at initialization,
@@ -1700,7 +1547,7 @@ class SparseKVOffloadManager:
         capturing: bool = False,
     ) -> None:
         if getattr(self, "kvio_backend", None) is not None:
-            raise RuntimeError("KVIO mock uses accepted tail-page writeback; local prefill offload is unsupported")
+            raise RuntimeError("Native KVIO uses accepted tail-page writeback; local prefill is unsupported")
         if has_prefill and self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if k_cache_npu is None or v_cache_npu is None:
                 raise ValueError("NPU mixed/prefill offload requires device KV caches")

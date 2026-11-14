@@ -65,6 +65,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         backend = MagicMock()
         backend.check_step.side_effect = RuntimeError("KVIO context is poisoned")
         manager.kvio_backend = backend
+        manager.storage_pool = SimpleNamespace(check_step=backend.check_step)
         manager.tp_size = 1
         # No tail state is initialized: failure must be checked before
         # generating or submitting accepted-page PUT descriptors.
@@ -76,8 +77,6 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         backend.check_step.assert_called_once_with()
         commit.assert_not_called()
         backend.writeback_completed_blocks.assert_not_called()
-
-
 
     def test_memfabric_load_failure_preserves_cause(self):
         with (

@@ -23,6 +23,7 @@ import regex as re
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.utils.network_utils import get_ip
+
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_protocol import VERSION
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_transport import (
     Receiver,
@@ -710,7 +711,7 @@ class KVIOPDConsumerWorker(_ParallelWorker):
                     # Shutdown must not wait for another TP rank to exit.
                     self._components.clear()
                     manager = getattr(self, "offload_manager", None)
-                    close = getattr(manager, "close_kvio_backend", None)
+                    close = getattr(manager, "close_storage_pool", None)
                     if close is not None:
                         close()
                     self._backend_closed = True

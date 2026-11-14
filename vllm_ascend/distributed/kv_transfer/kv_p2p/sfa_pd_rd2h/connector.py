@@ -141,8 +141,8 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         extra = vllm_config.kv_transfer_config.kv_connector_extra_config
         if "kvio_mock" in extra:
             raise ValueError("kvio_mock was removed; select transfer_backend='kvio' for native URMA")
-        if vllm_config.parallel_config.tensor_parallel_size != 1:
-            raise ValueError("Native KVIO P/D requires TP1")
+        if vllm_config.parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+            raise ValueError("Native KVIO P/D supports TP sizes 1, 2, 4 or 8")
         if self.is_producer and not vllm_config.model_config.enforce_eager:
             raise ValueError("Native KVIO P/D producer requires eager execution")
         parallel = vllm_config.parallel_config
@@ -155,8 +155,6 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("KVIO online P/D requires PP=PCP=DCP=1")
         if not self.use_layerwise:
             raise ValueError("KVIO online P/D requires use_layerwise=true")
-        if self.is_producer and not vllm_config.model_config.enforce_eager:
-            raise ValueError("KVIO online P/D producer currently requires enforce_eager=true")
         scheduler = getattr(vllm_config, "scheduler_config", None)
         if getattr(scheduler, "async_scheduling", False):
             raise ValueError("KVIO online P/D currently requires async_scheduling=false")

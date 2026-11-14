@@ -4,13 +4,17 @@
 import ast
 from contextlib import contextmanager
 from pathlib import Path
+from runpy import run_path
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 
 class Tensor:
+    device = torch.device("cpu")
+
     def __init__(self, name, calls):
         self.name, self.calls = name, calls
 
@@ -49,11 +53,7 @@ def manager(fail=False):
         for n in ast.parse(source.read_text()).body
         if isinstance(n, ast.ClassDef) and n.name == "SparseKVOffloadManager"
     )
-    methods = [
-        n
-        for n in owner.body
-        if isinstance(n, ast.FunctionDef) and n.name in ("gather_kv", "gather_kv_async", "_submit_kvio_gather")
-    ]
+    methods = [n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name in ("gather_kv", "gather_kv_async")]
     namespace = dict(torch=torch, torch_npu=SimpleNamespace(npu=npu), _NpuFusedPlan=object)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
     consumer = Tensor("consumer", calls)
@@ -68,12 +68,18 @@ def manager(fail=False):
     obj = SimpleNamespace(
         kvio_stream=comm,
         kvio_backend=SimpleNamespace(gather=gather),
-        topk_buffers_k=[object()],
-        topk_buffers_v=[object()],
+        lookup_backend="turbo_lookup",
+        max_num_topk_rows=4,
+        topk_buffers_k=[Tensor("K", calls)],
+        topk_buffers_v=[Tensor("V", calls)],
         block_size=128,
         _get_offload_layer_id=lambda name: 0,
     )
-    for name in ("gather_kv", "gather_kv_async", "_submit_kvio_gather"):
+    with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu=npu)}):
+        pool_module = run_path(str(source.with_name("kv_storage_pool.py")))
+    pool = pool_module["URMAKVStoragePool"](obj)
+    obj._get_storage_pool = lambda: pool
+    for name in ("gather_kv", "gather_kv_async"):
         setattr(obj, name, MethodType(namespace[name], obj))
     plan = SimpleNamespace(
         topk=Tensor("query", calls),

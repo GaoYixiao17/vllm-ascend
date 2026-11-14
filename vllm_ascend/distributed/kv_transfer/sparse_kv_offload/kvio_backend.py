@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Worker-owned remote URMA KV storage, registrations and Gather context."""
 
+import hashlib
+import json
 from dataclasses import dataclass
 from functools import wraps
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -151,6 +154,24 @@ class KVIOBackend:
                 key_mr_id=mr_ids[0],
                 value_mr_id=mr_ids[1],
             )
+        layout = [
+            (
+                name,
+                list(layer.key.shape),
+                str(layer.key.dtype),
+                list(layer.value.shape),
+                str(layer.value.dtype),
+                layer.key_metadata.tolist(),
+                layer.value_metadata.tolist(),
+            )
+            for name, layer in self._layers.items()
+        ]
+        self.audit_identity = dict(
+            backend="urma",
+            bytes=self.remote_pool_bytes,
+            endpoint_sha256=hashlib.sha256(Path(native_config.kvio_urma_endpoint).read_bytes()).hexdigest(),
+            layout_sha256=hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest(),
+        )
         self._staging = []
         from .kvio_urma import KVIOPrimitiveURMA
 
@@ -343,7 +364,7 @@ class KVIOBackend:
             key_mr_id=layer.key_mr_id,
             value_mr_id=layer.value_mr_id,
             miss_ranks=getattr(plan, "miss_ranks", None),
-            logical_cache=getattr(plan, "kvio_logical_cache", None),
+            logical_cache=getattr(plan, "storage_logical_cache", None),
         )
         if not self.primitive.direct:
             self._latch_submission_error()

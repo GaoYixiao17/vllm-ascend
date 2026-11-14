@@ -5,6 +5,7 @@
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
+from vllm_ascend.ops.triton.storage_block import accepted_prefix, completed_block
 
 
 @triton.jit
@@ -64,8 +65,7 @@ def _plan_writeback(
             sample_column < SAMPLE_WIDTH,
             other=-1,
         )
-        accepted = tl.sum((samples >= 0).to(tl.int32), 0).to(tl.int64)
-        prefix = confirmed_prefix + accepted
+        prefix = accepted_prefix(confirmed_prefix, samples)
         for plane_layer in range(PLANE_LAYERS):
             mr = tl.load(geometry + plane_layer * 6)
             remote = tl.load(geometry + plane_layer * 6 + 1)
@@ -77,9 +77,7 @@ def _plan_writeback(
                 logical = tl.load(tags + state, pool_ok, other=-1).to(tl.int64)
                 changed = tl.load(dirty + state, pool_ok, other=0)
                 present = tl.load(valid + state * PAGE + token_offset, pool_ok & (token_offset < PAGE), other=0)
-                complete = tl.sum((present != 0).to(tl.int32), 0) == PAGE
-                eligible = pool_ok & ~duplicate & (width > 0) & (logical >= 0)
-                eligible = eligible & ((logical + 1) * PAGE <= prefix) & (changed != 0) & complete
+                eligible = pool_ok & ~duplicate & (width > 0) & completed_block(logical, changed, prefix, present, PAGE)
                 if eligible:
                     host = tl.load(host_blocks + pool * 2 + parity).to(tl.int64)
                     host_ok = (host >= 0) & (host < pages)

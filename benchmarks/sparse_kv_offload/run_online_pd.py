@@ -355,7 +355,7 @@ def server_arguments(options, role):
         "serve",
         str(options.model.resolve()),
         "--host",
-        "127.0.0.1",
+        getattr(options, "api_host", "127.0.0.1"),
         "--port",
         str(options.prefill_port if producer else options.decode_port),
         "--served-model-name",
@@ -555,7 +555,9 @@ def prepare(options):
     """Validate the acceptance scope and prepare isolated P/D/proxy launches."""
     decoder_compilation_mode(options)
     prefill_cards, decode_cards = devices(options.prefill_devices), devices(options.decode_devices)
-    if set(prefill_cards) & set(decode_cards):
+    if getattr(options, "prefill_host", "127.0.0.1") in ("127.0.0.1", "localhost", "0.0.0.0", "::1") and (
+        set(prefill_cards) & set(decode_cards)
+    ):
         raise ValueError("P and D must use disjoint device groups")
     topology = parallel_topology(options)
     if topology["tensor_parallel_size"] > 1 and (
@@ -727,7 +729,7 @@ def prepare(options):
         "--port",
         str(options.proxy_port),
         "--prefiller-hosts",
-        "127.0.0.1",
+        getattr(options, "prefill_host", "127.0.0.1"),
         "--prefiller-ports",
         str(options.prefill_port),
         "--decoder-hosts",
@@ -798,6 +800,9 @@ def install_online_audit(role, directory):
                 audit["prefetch_audit"] = snapshot_prefetch(manager)
             if backend is not None:
                 audit["kvio_get_stats"] = backend.stats
+                identity = getattr(backend, "audit_identity", None)
+                if identity is not None:
+                    audit["storage_identity"] = dict(identity)
                 store = getattr(backend, "shared_store", None)
                 if store is not None:
                     audit["shared_store_identity"] = dict(store.audit_identity)
@@ -960,7 +965,7 @@ def wait_for_clean_audits(run, timeout=30, *, topology=None):
     raise TimeoutError("Online workers did not release request ownership, sessions and progress after HTTP completion")
 
 
-def validate_audits(run, rounds, *, topology=None):
+def validate_audits(run, rounds, *, topology=None, indexer_dtype="int8"):
     audits = {}
     hashes_by_role = {}
     for role in ("prefill", "decode"):
@@ -997,8 +1002,9 @@ def validate_audits(run, rounds, *, topology=None):
                 completed = record.get("component_hashes", {})
             if tp_enabled:
                 components = {key.rsplit("/", 1)[-1] for key in completed}
-                if not {"indexer", "scale"}.issubset(components):
-                    raise RuntimeError(f"Every {role} TP rank requires its own indexer and scale hashes")
+                required = {"indexer"} if indexer_dtype in ("bf16", "bfloat16") else {"indexer", "scale"}
+                if not required.issubset(components):
+                    raise RuntimeError(f"Every {role} TP rank requires its own indexer and required scale hashes")
                 if record["tensor_parallel_rank"] == 0:
                     if "k" not in components:
                         raise RuntimeError(f"{role} TP owner requires the shared main KV hash")

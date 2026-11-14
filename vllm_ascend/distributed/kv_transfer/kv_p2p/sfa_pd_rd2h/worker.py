@@ -449,6 +449,9 @@ class SFAPDRD2HConsumerWorker:
         read_thread = getattr(self, "_mf_read_thread", None)
         if read_thread is not None:
             read_thread.stop()
+        manager = getattr(self, "offload_manager", None)
+        if manager is not None:
+            manager.close_storage_pool()
 
 
 class SFAPDRD2HProducerWorker:

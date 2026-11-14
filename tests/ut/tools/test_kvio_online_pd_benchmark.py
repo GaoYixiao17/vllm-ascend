@@ -66,8 +66,6 @@ def options(tmp_path):
     )
 
 
-
-
 def test_prepare_generates_real_server_proxy_commands_without_starting(runner, options):
     run, config = runner.prepare(options)
     assert not config["full_78_layer_model"] and not config["snapshot_restore"]
@@ -1925,3 +1923,40 @@ def test_tp_prefetch_prepare_preserves_exact_flags_and_installs_acceptance_obser
     assert "install_prefetch_audit" in (run / "decode/bootstrap/sitecustomize.py").read_text()
     assert "install_prefetch_audit" not in (run / "prefill/bootstrap/sitecustomize.py").read_text()
     assert not (run / "prefill.pid").exists()
+
+
+@pytest.mark.parametrize("mismatch", [None, "endpoint_sha256", "layout_sha256", "bytes"])
+def test_tp_native_storage_identity_matches_registration_and_layout(runner, options, tmp_path, mismatch):
+    configure_tp2(options)
+    make_tp2_audits(tmp_path)
+    for rank in range(2):
+        path = tmp_path / f"decode/worker-dp0-tp{rank}.json"
+        record = json.loads(path.read_text())
+        record.pop("shared_store_identity")
+        identity = dict(backend="urma", bytes=4096, endpoint_sha256="a" * 64, layout_sha256="b" * 64)
+        if rank == 1 and mismatch:
+            identity[mismatch] = 8192 if mismatch == "bytes" else "c" * 64
+        record["storage_identity"] = identity
+        path.write_text(json.dumps(record))
+    if mismatch:
+        with pytest.raises(RuntimeError, match="physical cold segment"):
+            runner.validate_audits(tmp_path, 1, topology=runner.parallel_topology(options))
+    else:
+        runner.validate_audits(tmp_path, 1, topology=runner.parallel_topology(options))
+
+
+@pytest.mark.parametrize("dtype,valid", [("bf16", True), ("int8", False)])
+def test_tp_bfloat16_indexer_requires_no_quantization_scale(runner, options, tmp_path, dtype, valid):
+    configure_tp2(options)
+    make_tp2_audits(tmp_path)
+    for path in tmp_path.glob("*/worker*.json"):
+        record = json.loads(path.read_text())
+        record["component_hashes"] = {
+            key: value for key, value in record["component_hashes"].items() if not key.endswith("/scale")
+        }
+        path.write_text(json.dumps(record))
+    if valid:
+        runner.validate_audits(tmp_path, 1, topology=runner.parallel_topology(options), indexer_dtype=dtype)
+    else:
+        with pytest.raises(RuntimeError, match="required scale"):
+            runner.validate_audits(tmp_path, 1, topology=runner.parallel_topology(options), indexer_dtype=dtype)

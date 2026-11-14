@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.storage_block import accepted_prefix, completed_block
+
 _PROLOG_SLOT_BLOCK_SIZE = 128
 
 
@@ -665,25 +667,24 @@ def _commit_completed_tail_blocks(
             columns < SAMPLED_WIDTH,
             other=-1,
         )
-        prefix = tl.load(confirmed + pool) + tl.sum((token >= 0).to(tl.int32), 0)
+        prefix = accepted_prefix(tl.load(confirmed + pool), token)
         state = (plane_layer * POOLS + pool) * 2 + parity
         logical = tl.load(tags + state)
         changed = tl.load(dirty + state)
-        if (logical >= 0) & ((logical + 1) * PAGE <= prefix) & (changed != 0):
-            row = tl.arange(0, PAGE)
-            initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
-            if tl.sum(initialized, 0) == PAGE:
-                if WRITE:
-                    source = tl.load(addresses + plane * LAYERS + layer).to(tl.pointer_type(ELEMENT))
-                    target = tl.load(addresses + (plane + 2) * LAYERS + layer).to(tl.pointer_type(ELEMENT))
-                    host_block = tl.load(host_blocks + pool * 2 + parity)
-                    hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
-                    col = tl.arange(0, BLOCK)
-                    for chunk in range(tl.cdiv(PAGE * dimension, BLOCK)):
-                        offset = chunk * BLOCK + col
-                        payload = tl.load(source + hot * dimension + offset, offset < PAGE * dimension, other=0)
-                        tl.store(target + host_block * PAGE * dimension + offset, payload, offset < PAGE * dimension)
-                tl.store(dirty + state, 0)
+        row = tl.arange(0, PAGE)
+        initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
+        if completed_block(logical, changed, prefix, initialized, PAGE):
+            if WRITE:
+                source = tl.load(addresses + plane * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                target = tl.load(addresses + (plane + 2) * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                host_block = tl.load(host_blocks + pool * 2 + parity)
+                hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
+                col = tl.arange(0, BLOCK)
+                for chunk in range(tl.cdiv(PAGE * dimension, BLOCK)):
+                    offset = chunk * BLOCK + col
+                    payload = tl.load(source + hot * dimension + offset, offset < PAGE * dimension, other=0)
+                    tl.store(target + host_block * PAGE * dimension + offset, payload, offset < PAGE * dimension)
+            tl.store(dirty + state, 0)
 
 
 def commit_completed_tail_blocks(

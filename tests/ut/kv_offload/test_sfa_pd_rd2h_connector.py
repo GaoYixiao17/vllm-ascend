@@ -1445,3 +1445,14 @@ def test_pp_producer_requires_structured_mf_meta_ack():
     thread._send_mf_meta("tcp://d:1", dealer, msgspec.msgpack.Encoder())
 
     assert "tcp://d:1" in thread._mf_meta_sent_paths
+
+
+def test_consumer_shutdown_stops_receiver_before_storage_drain():
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import SFAPDRD2HConsumerWorker
+
+    worker = object.__new__(SFAPDRD2HConsumerWorker)
+    order = []
+    worker._mf_read_thread = SimpleNamespace(stop=lambda: order.append("receiver_stopped"))
+    worker.offload_manager = SimpleNamespace(close_storage_pool=lambda: order.append("storage_drained"))
+    worker.shutdown()
+    assert order == ["receiver_stopped", "storage_drained"]

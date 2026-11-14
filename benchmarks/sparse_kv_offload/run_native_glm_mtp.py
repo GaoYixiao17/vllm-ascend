@@ -5,19 +5,49 @@
 Only process groups created here are stopped. No synthetic KV or model output
 replaces actual prefill, draft proposals, verification or sampling.
 """
+
 import argparse
+import ast
 import contextlib
+import hashlib
 import json
 import os
 import shlex
 import signal
+import statistics
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
 import run_online_pd as online
+
+
+def install_legacy_manager(path):
+    """Use exact pre-refactor submission methods with the same fixed kernels."""
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as module
+
+    tree = ast.parse(Path(path).read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SparseKVOffloadManager")
+    names = {
+        "gather_kv",
+        "gather_kv_async",
+        "_submit_kvio_gather",
+        "writeback_completed_blocks",
+        "_writeback_kvio_tail",
+        "_writeback_kvio_tp_tail",
+        "_check_kvio_tp_step",
+    }
+    nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert len(nodes) == len(names)
+    namespace = dict(vars(module))
+    namespace["_KVIO_TP_GROUP_ERROR"] = -55
+    body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes]
+    exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(path), "exec"), namespace)
+    for name in names:
+        setattr(module.SparseKVOffloadManager, name, namespace[name])
 
 
 def stop(process):
@@ -37,11 +67,21 @@ def start(script, log):
         return subprocess.Popen(["bash", str(script)], stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def wait_health(port, path, processes):
+def wait_health(port, path, processes, logs=()):
     deadline = time.monotonic() + 1800
     while time.monotonic() < deadline:
         if any(p.poll() is not None for p in processes):
             raise RuntimeError("An experiment server exited; inspect role logs")
+        for log in logs:
+            if log.exists():
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 65536))
+                    tail = stream.read().decode(errors="replace")
+                if any(
+                    marker in tail
+                    for marker in ("WorkerProc hit an exception.", "EngineCore encountered a fatal error.")
+                ):
+                    raise RuntimeError(f"Model worker failed; inspect {log}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2):
                 return
@@ -62,16 +102,18 @@ def options(args, output):
         baseline_results=None,
         prefill_devices=args.prefill_device,
         decode_devices=args.decode_device,
-        tensor_parallel_size=1,
-        prefill_port=8946,
-        decode_port=8947,
-        proxy_port=8948,
-        prefill_kv_port=45710,
-        decode_kv_port=45810,
-        prefill_worker_port=57710,
-        prefill_dp_port=57810,
-        decode_worker_port=57910,
-        decode_dp_port=58010,
+        tensor_parallel_size=args.tensor_parallel_size,
+        prefill_host=args.prefill_host,
+        api_host="0.0.0.0" if args.prefill_host != "127.0.0.1" else "127.0.0.1",
+        prefill_port=args.port_base,
+        decode_port=args.port_base + 1,
+        proxy_port=args.port_base + 2,
+        prefill_kv_port=45710 + (args.port_base - 8946) * 100,
+        decode_kv_port=45810 + (args.port_base - 8946) * 100,
+        prefill_worker_port=57710 + (args.port_base - 8946) * 100,
+        prefill_dp_port=57810 + (args.port_base - 8946) * 100,
+        decode_worker_port=57910 + (args.port_base - 8946) * 100,
+        decode_dp_port=58010 + (args.port_base - 8946) * 100,
         prompt_tokens=args.prompt_tokens,
         output_tokens=args.output_tokens,
         max_model_len=4096,
@@ -110,10 +152,16 @@ def prepare(args, variant):
                 kvio_urma_kernel=str(args.kernel),
                 kvio_urma_device="udmac0d1e2",
                 kvio_urma_aivs=64,
+                kvio_urma_devices={int(k): v for k, v in json.loads(args.urma_devices).items()},
             )
+        if variant == "hbm_reference" and role == "decode":
+            index = command.index("--kv-transfer-config")
+            del command[index : index + 2]
+            additional["sparse_kv_offload_config"] = {"enabled": False}
+            command[command.index("--max-num-batched-tokens") + 1] = "256"
         command[command.index("--additional-config") + 1] = json.dumps(additional)
         script = run / f"launch-{role}.sh"
-        hccl_port = 59100 if role == "prefill" else 59300
+        hccl_port = args.hccl_base + (0 if role == "prefill" else 200)
         script.write_text(
             "\n".join(
                 (
@@ -131,8 +179,18 @@ def prepare(args, variant):
             )
             + "\n"
         )
+    if variant == "legacy_manager":
+        bootstrap = run / "decode/bootstrap/sitecustomize.py"
+        with bootstrap.open("a") as stream:
+            stream.write(
+                "\nfrom run_native_glm_mtp import install_legacy_manager\n"
+                + f"install_legacy_manager({str(args.compare_manager)!r})\n"
+            )
+    if variant == "hbm_reference":
+        opt.prefill_port = opt.proxy_port = opt.decode_port
     config.update(
-        transport="native_URMA",
+        manager_variant=variant,
+        transport="standalone_HBM" if variant == "hbm_reference" else "native_URMA",
         main_kv_dtype="bfloat16",
         indexer_kv_dtype="bf16",
         actual_mtp=True,
@@ -146,7 +204,11 @@ def fetch(port, path):
         return response.read().decode()
 
 
-def audit(run, rounds):
+def audit(run, rounds, tp=1):
+    if tp > 1:
+        topology = dict(tensor_parallel_size=tp, prefill_data_parallel_size=1, decode_data_parallel_size=1)
+        online.wait_for_clean_audits(run, topology=topology)
+        return online.validate_audits(run, rounds, topology=topology, indexer_dtype="bf16")
     deadline = time.monotonic() + 30
     while True:
         try:
@@ -177,7 +239,7 @@ def requests(args, opt, run, prompt_ids):
         if prompt_ids is None:
             text = "The following is a repetition task. Repeat the number seven separated by spaces. " * 1000
             prompt_ids = online.post(
-                f"http://127.0.0.1:{opt.prefill_port}/tokenize", {"model": "kvio-online", "prompt": text}
+                f"http://{args.prefill_host}:{opt.prefill_port}/tokenize", {"model": "kvio-online", "prompt": text}
             )["tokens"][: args.prompt_tokens]
             assert len(prompt_ids) == args.prompt_tokens
         before = fetch(opt.decode_port, "/metrics")
@@ -229,28 +291,72 @@ def requests(args, opt, run, prompt_ids):
     return results, prompt_ids
 
 
+def load_hbm_golden(args):
+    golden = json.loads(args.hbm_golden.read_text())
+    config = json.loads((args.hbm_golden.parent / "config.json").read_text())
+    command = config["commands"]["decode"]
+    additional = json.loads(command[command.index("--additional-config") + 1])
+    assert config["manager_variant"] == "hbm_reference" and "--kv-transfer-config" not in command
+    assert additional["sparse_kv_offload_config"]["enabled"] is False
+    assert config["model_config_sha256"] == hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest()
+    assert config["parallel_topology"]["tensor_parallel_size"] == args.tensor_parallel_size
+    assert config["mtp_tokens"] == 3 and config["main_kv_dtype"] == "bfloat16" and config["indexer_kv_dtype"] == "bf16"
+    assert len(golden["rounds"]) == args.rounds
+    assert all(
+        len(row["output_token_ids"]) == args.output_tokens and len(row["prompt_token_ids"]) == args.prompt_tokens
+        for row in golden["rounds"]
+    )
+    return golden
+
+
 def main(args):
     args.output.mkdir(parents=True, exist_ok=False)
     metadata = json.loads((args.model / "derivation.json").read_text())
     assert metadata["layers"] == 10 and metadata["draft_layers"] == 1
     outputs = {}
-    prompt_ids = None
-    for variant in ("native",):
+    golden = load_hbm_golden(args) if args.hbm_golden else None
+    prompt_ids = golden["rounds"][0]["prompt_token_ids"] if golden else None
+    if args.compare_manager and args.hbm_reference:
+        raise ValueError("Manager performance and HBM reference are separate comparisons")
+    variants = (
+        ("legacy_manager", "storage_pool")
+        if args.compare_manager
+        else (("hbm_reference", "native") if args.hbm_reference else ("native",))
+    )
+    for variant in variants:
         opt, run, config = prepare(args, variant)
         processes = []
         try:
-            for role in ("prefill", "decode", "proxy"):
+            roles = ("decode",) if variant == "hbm_reference" else ("prefill", "decode", "proxy")
+            for role in roles:
                 processes.append(start(run / f"launch-{role}.sh", run / f"{role}.log"))
-            for port, path in (
-                (opt.prefill_port, "/health"),
-                (opt.decode_port, "/health"),
-                (opt.proxy_port, "/healthcheck"),
-            ):
-                wait_health(port, path, processes)
+            health = (
+                ((opt.decode_port, "/health"),)
+                if variant == "hbm_reference"
+                else ((opt.prefill_port, "/health"), (opt.decode_port, "/health"), (opt.proxy_port, "/healthcheck"))
+            )
+            for port, path in health:
+                wait_health(port, path, processes, [run / f"{role}.log" for role in roles])
             print(json.dumps(dict(event="model_servers_ready", variant=variant)), flush=True)
             rounds, prompt_ids = requests(args, opt, run, prompt_ids)
-            evidence = audit(run, args.rounds)
-            sampling = [json.loads(line) for line in (run / "decode/mtp-sampling-dp0.jsonl").read_text().splitlines()]
+            evidence = (
+                {"scope": "standalone_HBM"}
+                if variant == "hbm_reference"
+                else audit(run, args.rounds, args.tensor_parallel_size)
+            )
+            sampling = [
+                json.loads(line)
+                for line in (
+                    run
+                    / (
+                        "decode/mtp-sampling-dp0.jsonl"
+                        if args.tensor_parallel_size == 1
+                        else "decode/mtp-sampling-dp0-tp0.jsonl"
+                    )
+                )
+                .read_text()
+                .splitlines()
+            ]
             formal = {f"{r['response_id']}-0" for r in rounds}
             sampling = [row for row in sampling if row["external_request_id"] in formal]
             drafted = sum(row["scheduled_draft_count"] for row in sampling)
@@ -267,12 +373,39 @@ def main(args):
         finally:
             for process in reversed(processes):
                 stop(process)
+    hbm_parity = None
+    if args.hbm_reference or golden:
+        hbm = (outputs["hbm_reference"] if args.hbm_reference else golden)["rounds"]
+        remote = outputs["native"]["rounds"]
+        hbm_parity = all(a["output_token_ids"] == b["output_token_ids"] for a, b in zip(hbm, remote))
+        assert len(hbm) == len(remote) and hbm_parity, "Native remote KV differs from standalone HBM tokens"
+    comparison = None
+    if args.compare_manager:
+        old, new = (outputs[name]["rounds"] for name in variants)
+        assert len(old) == len(new) and len(old) >= 3
+        assert all(a["output_token_ids"] == b["output_token_ids"] for a, b in zip(old, new)), (
+            "Model token parity failed"
+        )
+        # Exclude the first request's compilation and cold caches in each variant.
+        old_time = statistics.median(row["wall_seconds"] for row in old[1:])
+        new_time = statistics.median(row["wall_seconds"] for row in new[1:])
+        comparison = dict(
+            token_parity=True,
+            scope="warm_P_D_request_wall_time",
+            legacy_median_seconds=old_time,
+            pool_median_seconds=new_time,
+            ratio=new_time / old_time,
+            threshold=1.05,
+        )
+        (args.output / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
+        assert new_time <= old_time * 1.05, ("Reduced model performance gate failed", comparison)
     (args.output / "summary.json").write_text(
         json.dumps(
             dict(
                 status="PASS",
                 scope="10_layer_GLM_W4A8_actual_MTP3_decode",
-                token_parity=None,
+                token_parity=True if comparison else hbm_parity,
+                comparison=comparison,
                 full_model=False,
                 results=outputs,
             ),
@@ -287,10 +420,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "output", "endpoint", "library", "kernel"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--port-base", type=int, default=8946)
+    parser.add_argument("--hccl-base", type=int, default=59100)
+    parser.add_argument("--tensor-parallel-size", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--prefill-host", default="127.0.0.1")
+    parser.add_argument("--urma-devices", default="{}")
+    parser.add_argument("--hbm-golden", type=Path)
+    parser.add_argument("--hbm-reference", action="store_true")
+    parser.add_argument("--compare-manager", type=Path)
     parser.add_argument("--prefill-device", default="0")
     parser.add_argument("--decode-device", default="1")
     parser.add_argument("--output-tokens", type=int, default=12)
     parser.add_argument("--prompt-tokens", type=int, default=2303)
     parser.add_argument("--rounds", type=int, default=2)
     arguments = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
     main(arguments)

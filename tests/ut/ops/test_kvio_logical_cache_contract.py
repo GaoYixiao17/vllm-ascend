@@ -13,8 +13,16 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def descriptors():
+    module = SimpleNamespace(
+        **run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/storage_plan.py"))
+    )
+    with patch.dict(sys.modules, {"vllm_ascend.distributed.kv_transfer.sparse_kv_offload.storage_plan": module}):
+        return run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_descriptors.py"))
+
+
 def test_group_translation_reused_only_within_its_explicit_step_cache():
-    exports = run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_descriptors.py"))
+    exports = descriptors()
     key1, key2 = [torch.empty((1, 8448, 1, 4), dtype=torch.uint8) for _ in range(2)]
     planner = exports["KVIODescriptorPlanner"]((key1, key2), max_io=4096, direct=True)
     query = torch.zeros((1, 2048), dtype=torch.int32)
@@ -79,7 +87,7 @@ def test_group_translation_reused_only_within_its_explicit_step_cache():
 
 
 def test_group_reuse_rejects_incompatible_value_page_geometry():
-    exports = run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_descriptors.py"))
+    exports = descriptors()
     key = torch.empty((1, 8448, 1, 4), dtype=torch.uint8)
     value = torch.empty((1, 8448, 1, 2), dtype=torch.uint8)
     planner = exports["KVIODescriptorPlanner"]((key, value), max_io=4096, direct=True)

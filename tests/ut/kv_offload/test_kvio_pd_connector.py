@@ -136,26 +136,18 @@ def test_kvio_allows_symmetric_tp_eager_without_prefetch_or_mtp(producer, tp):
     vc.parallel_config.tensor_parallel_size = tp
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = producer, not producer, True
-    if tp == 1:
-        connector._validate_kvio_config(vc, offload(producer))
-    else:
-        with pytest.raises(ValueError, match="TP1"):
-            connector._validate_kvio_config(vc, offload(producer))
+    connector._validate_kvio_config(vc, offload(producer))
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
-def test_kvio_native_tp1_admission_and_graph_or_transport_rejection(tp):
+def test_kvio_native_tp_admission_and_producer_graph_or_transport_rejection(tp):
     connector = object.__new__(connector_module.SfaRemoteD2HConnector)
     connector.is_producer, connector.is_consumer, connector.use_layerwise = True, False, True
     vc = config(True)
     vc.parallel_config.tensor_parallel_size = tp
-    if tp == 1:
-        connector._validate_kvio_config(vc, offload(True))
-    else:
-        with pytest.raises(ValueError, match="TP1"):
-            connector._validate_kvio_config(vc, offload(True))
+    connector._validate_kvio_config(vc, offload(True))
     vc.model_config.enforce_eager = False
-    with pytest.raises(ValueError, match="eager" if tp == 1 else "TP1"):
+    with pytest.raises(ValueError, match="eager"):
         connector._validate_kvio_config(vc, offload(True))
     connector.is_producer, connector.is_consumer = False, True
     with pytest.raises(ValueError, match="both select KVIO"):

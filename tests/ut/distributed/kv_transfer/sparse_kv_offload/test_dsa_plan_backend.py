@@ -421,5 +421,7 @@ def test_dual_prefetch_operator_probe_does_not_require_fused_attention(dtype, at
     with patch.object(torch.ops, "_C_ascend", available):
         DsaPlanBackend.validate_operators("turbo_lookup", "sfa_offload_opt", use_gather_sfa=True, cache_dtype=dtype)
         delattr(available, "dsa_kv_gather")
-        with pytest.raises(RuntimeError, match="dsa_kv_gather"):
+        DsaPlanBackend.validate_operators("turbo_lookup", use_gather_sfa=True, cache_dtype=dtype)
+        delattr(available, attention)
+        with pytest.raises(RuntimeError, match=attention):
             DsaPlanBackend.validate_operators("turbo_lookup", use_gather_sfa=True, cache_dtype=dtype)

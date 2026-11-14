@@ -116,7 +116,7 @@ class DsaPlan:
     control_offset: int = 16384
     leader_membership: torch.Tensor | None = None
     miss_ranks: torch.Tensor | None = None
-    kvio_logical_cache: dict = field(default_factory=dict)
+    storage_logical_cache: dict = field(default_factory=dict)
 
 
 class DsaPlanBackend:
@@ -163,7 +163,6 @@ class DsaPlanBackend:
         *,
         use_gather_sfa: bool = False,
         cache_dtype: str = "int8",
-        kvio_transport: bool = False,
     ) -> None:
         names = (
             ("dsa_lookup_update",)
@@ -176,7 +175,7 @@ class DsaPlanBackend:
                 if cache_dtype in ("int8", "fp8", "fp8_e4m3", "fp8_e5m2")
                 else "npu_sparse_flash_attention"
             )
-            consumers = (attention,) if kvio_transport else ("dsa_kv_gather", attention)
+            consumers = (attention,)
         else:
             consumers = (attention_backend,)
         for name in (*names, *consumers):
