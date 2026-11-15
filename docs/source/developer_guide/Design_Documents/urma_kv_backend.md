@@ -8,7 +8,8 @@ The manager selects exactly one storage backend, without an intermediate pool:
 ```text
 SparseKVOffloadManager
   -> MemFabricMappedBackend
-  -> UrmaKVBackend -> UbcRuntimeAdapter / UmcRuntimeAdapter
+  -> UrmaKVBackend -> UrmaModelStorage -> ModelTransfer
+                                     -> UbcRuntimeAdapter / UmcRuntimeAdapter
 ```
 
 The two arrows from the manager are alternatives. `storage_submission.py`
@@ -27,13 +28,16 @@ completion events, with no separate stateful storage object.
 - `UrmaKVBackend` owns the local layout binding and the imported snapshot's
   block directory. A request binds producer block IDs to decoder block IDs;
   their numerical IDs need not match.
-- In the current model path, `UrmaKVBackend.from_manager` adopts the existing
-  `NativeUrmaStorage` through `UbcRuntimeAdapter` without registering memory
-  twice. `NativeUrmaStorage` is an internal native implementation, not a third
-  selectable backend. Runtime close drains native work before unregistering.
-- Standalone `initialize` and model adoption are mutually exclusive. The model
-  path keeps its optimized logical Gather and block writeback implementation;
-  the standalone dense descriptor path is not yet the model execution path.
+- `UrmaModelStorage` owns common Gather/tail/writeback policy. Its `ModelTransfer`
+  translates logical model ranges to the common dense-slot descriptor ABI, then
+  calls the same runtime GetPutBatch/SendWait contract for UBC and UMC.
+  `native_storage.NativeUrmaStorage` is only a compatibility import of this same
+  class, not a second implementation. The manager's historical `native_storage`
+  attribute points to this common object for either runtime.
+- Standalone snapshot-directory binding and model binding remain distinct
+  lifecycle entry points, but both submit through the same runtime. Model binding
+  uses an immutable static pool covering all layers and planes. Lookup/tail block
+  generations remain manager-owned; the runtime does not allocate cache slots.
 - `UmcRuntimeAdapter` owns the registered tensor references, device descriptor
   submission, task sequence and completion interpretation. The optional
   `ub_kv_ops` and `ub_kvio_ext` dependencies are loaded only when needed.
@@ -73,6 +77,141 @@ an additional server allocation/commit contract.
 
 ## Submission and completion
 
+UBC and UMC both use companion modules for initialization and `torch.ops` for
+device submission. UBC loads `ubc_kv_ops` / `ubc_kvio_ext` and dispatches through
+`torch.ops.kvio_ubc`; UMC loads `ub_kv_ops` / `ub_kvio_ext` and dispatches through
+`torch.ops._C_ascend`. UBC's separate namespace and explicit custom-class context
+allow both libraries to coexist. Its compiled extension owns the ABI4 native
+library handle, registered tensors and queue context, and schedules launches
+through torch_npu `OpCommand`. Python no longer calls the native C API through
+ctypes. Build/install instructions are in `csrc/kvio_urma/torch_extension/README.md`.
+
+Both adapters expose the same managed interface:
+
+```python
+binding = runtime.initialize(layout, local_regions, config)
+ticket = runtime.get_put_batch(descriptors, "get", constraints=constraints)
+completion = runtime.send_wait(ticket)
+# Outside capture, at an explicit step boundary:
+completion = runtime.check_completion(completion)
+completion.wait_on()  # raises on failed completion
+```
+
+`AsuDescriptors` packs the vendor's `io_nums`, `cache_ids`, `storage_ids`,
+`cache_offsets`, `storage_offsets` and `lengths`. Model/namespace are fixed at
+initialization; the adapter supplies opcodes and owns task IDs. This is one
+Python adapter API, not binary replacement of `ub_kvio_ext` operators.
+Both adapters enforce a maximum of 16 backing MRs and 131072 descriptors.
+Provider connection settings remain internal to their initialization.
+
+`get_put_batch` returns a single-use ticket, not success. `send_wait` rejects
+foreign, stale and already consumed tickets. A batch must be paired before
+another submission; unresolved eager completion blocks workspace reuse and
+close. The convenience `submit_batch` uses this same pair and resolves status
+outside capture. Unknown submission/wait failures retain registrations and
+poison further submissions. Original provider status tensors remain available
+for diagnostics; callers consume the common `CompletionState`.
+
+UBC currently launches a native kernel that both submits SQ work and drains CQ.
+Its `send_wait` exposes that kernel's per-batch completion snapshots and stream
+dependency; it does not launch a second CQ consumer or claim independently
+overlapped submission. Task IDs advance through device tensor operations on
+Graph replay, and zero-work batches do not consume a successful task ID.
+UMC calls the actual GetPutBatch and SendWait separately. Its host status checks
+and unverified vendor completion contract still prevent Graph capture; interface
+parity does not remove that capability restriction.
+
+`RuntimeAdapter` now implements registration ownership, immutable registration
+fingerprints, MR/IO limits, stream affinity, descriptor bounds and generation
+checks, submission tickets, quarantine, replay and close for both providers.
+The provider hooks are limited to configuration/registration, address staging,
+device submission and device completion/teardown. Both `send_wait` calls leave
+nonempty work pending until the same `check_completion` boundary publishes
+success; neither permits another batch or close before that check. Completion
+ownership is checked in the common layer: foreign and already resolved pending
+handles cannot release a newer batch. A replay retains all captured completions
+until every plane has been checked, rather than releasing the workspace after
+only the first plane.
+
+The device validation expression is shared. UBC passes its status directly to
+its DMA-gated operator. UMC must inspect the status before calling its vendor
+operator until device-side failure gating is verified. This is a device-submit
+limitation, not a separate descriptor bounds policy. Unsupported Graph capture
+or replay raises explicitly and never falls back to Eager.
+
+The model path also uses this runtime. `ModelTransfer` validates and converts
+logical byte ranges into dense slots, in-block offsets and backing MR offsets on
+NPU. UBC maps slots back to tightly packed segment addresses; UMC consumes the
+slots with its configured fixed stride. Each compact UBC slot carries its actual
+block size, so a smaller V block cannot be addressed using a larger K stride.
+
+Model submission chains have one event-ordered stream owner. `submit_ordered`
+uses the same GetPutBatch/SendWait pair, merges device completion into sticky
+status and permits FIFO workspace reuse after device completion. It does not
+insert per-layer CPU completion checks into UBC Graph. The ordinary standalone
+API still requires explicit completion checks before reuse. Neither mode may
+consume another mode's unfinished batch.
+
+Model selection is `kvio_runtime="ubc"` (default) or `"umc"`, alongside
+`transfer_backend="kvio"`. UBC takes the existing endpoint/library/kernel fields.
+`kvio_runtime_config` supplies model ID, namespace and expected registration
+settings; the actual UMC connection/profile/jetty configuration remains owned by
+the installed `ub_kv_ops` configuration mechanism. UMC Graph remains explicitly
+unavailable until its vendor device-gating/completion contract is verified; this
+never causes a silent Eager fallback.
+
+Resident layers share one backing allocation before model binding, with stable
+per-layer views, plus a bounded registered ingress buffer. This keeps a 78-layer
+model and MTP within the 16-MR limit. Profile allocations are explicitly separate
+and cannot consume the real model arena. UBC's offset/size tables reserve up to
+32 bytes per model layer/block in the HBM block budget.
+
+Snapshot and P/D frame ingress publish complete blocks in batches. Unaligned
+edge fragments read an already initialized block to NPU staging, update it, then
+PUT the complete block; first writes zero-initialize the block. This common
+assembly obeys UMC's zero-offset PUT contract. Routing metadata may reach CPU at
+these request boundaries; remote payload transfer is always NPU READ/WRITE.
+Decode accepted-block eligibility and dirty publication remain the same device
+operations for both runtimes. Ingress tracking describes blocks assembled by
+this receiver, not an authoritative directory of arbitrary external writes.
+P/D retains its contiguous-frame, exclusive-block-lease and complete-prompt
+publication checks; partial updates to unknown, externally written blocks are
+not a supported ingress contract. Snapshot and token route IDs must be int32
+or int64; floating-point IDs are rejected before any remote write.
+
+The old native fused-Gather model toggle now emits a warning and does not bypass
+the common model path. Native fused operators remain available for low-level
+experiments. The added translation/validation kernels require new performance
+measurements; model-path unification alone is not a performance claim.
+
+On 2026-11-15, this interface passed real A5 UBC validation in the `test`
+container on 116.63.188.7, using physical NPU 0 and a dedicated 32 MiB remote
+Host pool on 116.63.178.251. Seeds 3/19/41 produced 24 passing checks: two-plane
+block PUT, scattered GET, actual Graph replay with per-plane IO counts 0/1/8/0,
+same-buffer Eager checks, local guards and whole-pool CRC. The run used native
+ABI4 artifacts and the shared GetPutBatch/SendWait wrapper. It establishes
+neither UMC/UBG support nor model-output equivalence. CPU coverage also verifies
+split-call ownership, failure retention and replayed task progression.
+
+The subsequent common-lifecycle refactor was revalidated with 684 CPU tests and
+24 real UBC Eager/Graph checks. It also rejects stale/foreign completion handles
+and keeps a multi-plane replay pending until every completion is checked. The
+2026-11-15 final evidence is stored under
+`runtime-unified-final-20261115` in the A5 experiment artifact directory. No
+full-model equivalence or performance conclusion follows from these checks.
+
+The completed model-path migration has 743 passing CPU contract tests. Its real
+A5 UBC checks cover nine two-layer Gather cases (Eager and Graph, 0/90/100 percent
+hits), fourteen historical-tail and accepted-block writeback cases (including
+MTP acceptance 0/1/3/4 and dynamic dirty state), and a 79-layer registration layout
+with 159 logical regions sharing two backing MRs. The latter replayed dynamic
+0/1/6/0/6 IO counts and checked payload plus untouched bytes. Tail/writeback used
+about 37 MiB peak PyTorch allocation; no model weights were loaded. Evidence is
+under `common-model-20261115`. The first atomic translation implementation failed
+Graph capture; the verified version uses separate tile-error and reduction
+kernels. UMC byte/plane contracts are CPU-tested only; full-model correctness,
+model TPOT and UMC hardware/Graph acceptance remain separate validations.
+
 Descriptors retain the GetPutBatch ABI: local MR IDs, dense remote slots, local
 byte offsets, remote byte offsets and lengths. Descriptor capacity and the
 device's valid IO count are distinct. A zero-work batch is a successful no-op.
@@ -105,10 +244,11 @@ runtime dependencies. They do not establish ASU/UBG connectivity, NPU execution,
 Graph support, timeout recovery, or model performance. Hardware acceptance must
 use a dedicated pool and matching library/operator artifacts.
 
-## Explicit integration sequence
+## Standalone integration sequence
 
-The adapter is not selected by the existing model-manager factory. A caller
-provides a validated local layout, HBM backing tensors and a committed manifest:
+The standalone directory/manifest API below is separate from the model-manager
+binding through `UrmaModelStorage` described above. A standalone caller provides
+a validated local layout, HBM backing tensors and a committed manifest:
 
 ```python
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.urma_backend import UrmaKVBackend
@@ -154,8 +294,11 @@ cross-stream access instead of inserting a global device synchronization.
 
 The caller configures the matching UMC runtime and vendor operator libraries
 before initialization. This adapter does not rewrite per-device configuration,
-guess EIDs/profiles, or search and replace vendor libraries. Preserve the backend
-and runtime references until worker exit: logical close is not native MR teardown.
+guess EIDs/profiles, or search and replace vendor libraries. Before `aiv_init`,
+the imported vendor singleton module atomically retains its runtime owner and
+registered tensors. A second owner is rejected even when `ub_is_ready` is false.
+Initialization failure and logical close do not release this reference: only
+worker exit does, because no verified unregister/quiesce API is available.
 
 ## Exercising the same backend over UBC
 

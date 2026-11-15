@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Persistent, stream-ordered A5 URMA transport. No CPU WR or mock fallback."""
 
-import ctypes
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,49 +14,12 @@ def resolve_urma_device(config, logical_device):
     mapping = getattr(config, "kvio_urma_devices", {})
     if not mapping:
         return config.kvio_urma_device
-    runtime = ctypes.CDLL("libascendcl.so")
-    physical_id = ctypes.c_int32(-1)
-    query = runtime.aclrtGetPhyDevIdByLogicDevId
-    query.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
-    query.restype = ctypes.c_int32
-    if query(logical_device, ctypes.byref(physical_id)) != 0 or physical_id.value < 0:
-        raise RuntimeError("Cannot resolve physical NPU for native URMA endpoint selection")
-    if physical_id.value not in mapping:
-        raise ValueError(f"No native URMA endpoint configured for physical NPU {physical_id.value}")
-    return mapping[physical_id.value]
+    import ubc_kv_ops
 
-
-class _Region(ctypes.Structure):
-    _fields_ = [("address", ctypes.c_uint64), ("bytes", ctypes.c_uint64)]
-
-
-class _GatherCall(ctypes.Structure):
-    """Scalar launch ABI shared with csrc/kvio_urma/gather.hpp."""
-
-    _fields_ = [
-        (name, ctypes.c_uint64)
-        for name in (
-            "params",
-            "slots",
-            "sources",
-            "logical_io",
-            "logical_error",
-            "ready_template",
-            "ready",
-            "physical_table",
-            "counters",
-            "key_mr",
-            "value_mr",
-            "key_base",
-            "value_base",
-            "key_bytes",
-            "value_bytes",
-            "logical_capacity",
-            "ready_words",
-            "table_words",
-            "control",
-        )
-    ]
+    physical_id = ubc_kv_ops.physical_device_id(logical_device)
+    if physical_id not in mapping:
+        raise ValueError(f"No native URMA endpoint configured for physical NPU {physical_id}")
+    return mapping[physical_id]
 
 
 class KVIOPrimitiveURMA(KVIODescriptorPlanner):
@@ -73,89 +35,43 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         self._event = None
         self._graph_capture_active = False
         self._graph_capture_stream = None
-        self._handle = ctypes.c_void_p()
+        self._context = None
         self._failure = None
         self._closing = False
         for field in ("kvio_urma_library", "kvio_urma_kernel", "kvio_urma_endpoint"):
             if not Path(getattr(config, field)).is_file():
                 raise ValueError(f"Native URMA requires an existing {field}")
         super().__init__(local_regions, max_io=max_io, direct=True)
-        self._library = ctypes.CDLL(config.kvio_urma_library)
-        lib = self._library
-        if not hasattr(lib, "kvio_urma_abi_version"):
-            raise RuntimeError("Native URMA library predates ABI v4; rebuild library and kernel together")
-        lib.kvio_urma_abi_version.argtypes = []
-        lib.kvio_urma_abi_version.restype = ctypes.c_uint
-        if lib.kvio_urma_abi_version() != 4:
-            raise RuntimeError("Native URMA ABI mismatch; rebuild library and kernel together")
-        P, U, S = ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t
-        E = ctypes.POINTER(ctypes.c_char)
-        lib.kvio_urma_create.argtypes = [
-            U,
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            U,
-            U,
-            ctypes.POINTER(_Region),
-            U,
-            ctypes.POINTER(P),
-            E,
-            S,
-        ]
-        lib.kvio_urma_create.restype = ctypes.c_int
-        lib.kvio_urma_bind.argtypes = [P, ctypes.POINTER(ctypes.c_uint64), U, E, S]
-        lib.kvio_urma_bind.restype = ctypes.c_int
-        lib.kvio_urma_submit.argtypes = [P, P, U, E, S]
-        lib.kvio_urma_submit.restype = ctypes.c_int
-        lib.kvio_urma_close.argtypes = [P, E, S]
-        lib.kvio_urma_close.restype = ctypes.c_int
-        lib.kvio_urma_remote_bytes.argtypes = [P]
-        lib.kvio_urma_remote_bytes.restype = ctypes.c_uint64
-        lib.kvio_urma_stats.argtypes = [P, ctypes.POINTER(ctypes.c_uint64), U]
-        lib.kvio_urma_stats.restype = ctypes.c_int
+        # The companion library registers torch.ops.kvio_ubc. No ctypes or
+        # silent fallback: kernels enter torch_npu's stream/task-queue ordering.
+        import ubc_kv_ops
+
+        self._ops = ubc_kv_ops
+        self._context = ubc_kv_ops.create_context(config.kvio_urma_library)
         self.logical_gather_enabled = getattr(config, "kvio_urma_fused_gather", False)
-        if self.logical_gather_enabled:
-            if not all(hasattr(lib, name) for name in ("kvio_urma_enable_gather", "kvio_urma_gather")):
-                raise RuntimeError("Fused Gather requires rebuilding the native library and kernel together")
-            lib.kvio_urma_enable_gather.argtypes = [P, E, S]
-            lib.kvio_urma_enable_gather.restype = ctypes.c_int
-            lib.kvio_urma_gather.argtypes = [P, P, ctypes.POINTER(_GatherCall), E, S]
-            lib.kvio_urma_gather.restype = ctypes.c_int
-        regions = (_Region * len(self.local_regions))(*[_Region(t.data_ptr(), t.numel()) for t in self.local_regions])
+        ws = self.workspace
+        self._workspace_tensors = [
+            ws.io_nums,
+            ws.mr_ids,
+            ws.mr_offsets,
+            ws.block_lengths,
+            ws.remote_offsets,
+            ws.error_code,
+            ws.wait_out,
+            self.error_latch,
+        ]
         try:
-            self._call(
-                lib.kvio_urma_create,
-                torch.npu.current_device(),
-                resolve_urma_device(config, torch.npu.current_device()).encode(),
-                config.kvio_urma_endpoint.encode(),
-                config.kvio_urma_kernel.encode(),
-                config.kvio_urma_aivs,
-                getattr(config, "kvio_urma_window", 16),
-                regions,
-                len(regions),
-                ctypes.byref(self._handle),
+            ubc_kv_ops.aiv_init(
+                self._context,
+                self.local_regions,
+                self._workspace_tensors,
+                config,
+                max_io=max_io,
+                remote_bytes=remote_bytes,
+                fused_gather=self.logical_gather_enabled,
+                urma_device=resolve_urma_device(config, torch.npu.current_device()),
             )
-            self.remote_bytes = int(lib.kvio_urma_remote_bytes(self._handle))
-            if remote_bytes > self.remote_bytes:
-                raise ValueError(
-                    f"Remote URMA segment {self.remote_bytes} bytes is smaller than KV layout {remote_bytes}"
-                )
-            ws = self.workspace
-            tensors = (
-                ws.io_nums,
-                ws.mr_ids,
-                ws.mr_offsets,
-                ws.block_lengths,
-                ws.remote_offsets,
-                ws.error_code,
-                ws.wait_out,
-                self.error_latch,
-            )
-            pointers = (ctypes.c_uint64 * len(tensors))(*(t.data_ptr() for t in tensors))
-            self._call(lib.kvio_urma_bind, self._handle, pointers, max_io)
-            if self.logical_gather_enabled:
-                self._call(lib.kvio_urma_enable_gather, self._handle)
+            self.remote_bytes = self._context.remote_bytes()
             # This fence is recorded outside capture and drained by the host.
             # ExternalEvent is a graph event; host synchronize crashes on CANN 9.1.
             self._event = torch.npu.Event()
@@ -163,9 +79,9 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             self._event.record(stream)
             self._last_stream = stream.npu_stream
         except Exception:
-            if self._handle.value:
-                self._call(lib.kvio_urma_close, self._handle)
-                self._handle = ctypes.c_void_p()
+            # Failed close retains the custom-class context and its registered
+            # tensors; the extension never silently frees unknown in-flight MRs.
+            ubc_kv_ops.aiv_destroy(self._context)
             raise
 
     def _require_open(self):
@@ -176,25 +92,7 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
     @property
     def registration_stats(self):
         self._require_open()
-        values = (ctypes.c_uint64 * 6)()
-        if self._library.kvio_urma_stats(self._handle, values, len(values)):
-            raise RuntimeError("Native URMA statistics query failed")
-        names = (
-            "logical_regions",
-            "physical_mrs",
-            "registered_bytes",
-            "queue_nominal_bytes",
-            "explicit_acl_bytes",
-            "aivs",
-        )
-        return dict(zip(names, values))
-
-    @staticmethod
-    def _call(function, *args):
-        error = ctypes.create_string_buffer(2048)
-        rc = function(*args, error, len(error))
-        if rc:
-            raise RuntimeError(f"Native URMA: {error.value.decode(errors='replace')}")
+        return self._ops.ub_get_resource_snapshot(self._context)
 
     @contextmanager
     def capture_scope(self):
@@ -259,8 +157,10 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         if self._failure is not None:
             raise RuntimeError("Native URMA context is poisoned") from self._failure
         try:
-            stream = torch.npu.current_stream(self.device)
-            self._call(self._library.kvio_urma_submit, self._handle, stream.npu_stream, int(opcode == GET_OPCODE))
+            torch.ops.kvio_ubc.npu_get_put_batch(
+                self._context, list(self.local_regions), self._workspace_tensors, opcode
+            )
+            torch.ops.kvio_ubc.npu_send_wait(self._context, list(self.local_regions), self._workspace_tensors)
         except Exception as error:
             self._failure = error
             self.workspace.error_code.fill_(-55)
@@ -345,22 +245,11 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         )
         for tensor in tensors:
             tensor.record_stream(stream)
-        call = _GatherCall(
-            0,
-            *(t.data_ptr() for t in tensors),
-            key_mr_id,
-            value_mr_id,
-            host_k,
-            host_v,
-            kb,
-            vb,
-            logical.slots.numel(),
-            ready.numel(),
-            physical_table.numel(),
-            control,
-        )
+        geometry = [key_mr_id, value_mr_id, host_k, host_v, kb, vb, control]
         try:
-            self._call(self._library.kvio_urma_gather, self._handle, stream.npu_stream, ctypes.byref(call))
+            torch.ops.kvio_ubc.npu_gather(
+                self._context, list(self.local_regions), self._workspace_tensors, list(tensors), geometry
+            )
         except Exception as error:
             self._failure = error
             self.workspace.error_code.fill_(-55)
@@ -376,6 +265,5 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
                 torch.npu.synchronize(self.device)
             # C API stops QPs before releasing registrations, and retains failed
             # cleanup ownership for explicit retry. Never reset/finalize caller ACL.
-            self._call(self._library.kvio_urma_close, self._handle)
-            self._handle = ctypes.c_void_p()
+            self._ops.aiv_destroy(self._context)
             super().close(synchronize=False)

@@ -332,7 +332,7 @@ def test_partial_native_failure_quarantines_descriptors_registration_and_reuse(a
     expected = torch.full_like(d.backings[0], SENTINEL)
     expected[first_offset : first_offset + 2 * bound.token_bytes] = payload(0, 6)[4:12]
     torch.testing.assert_close(d.backings[0], expected)
-    assert d.runtime._pending[0] is descriptors and d.backend._pending is prepared
+    assert d.runtime._pending is descriptors and d.backend._pending is prepared
     assert not d.primitive.closed and d.primitive.close_calls == 0
     for action in (
         lambda: completion.wait_on(),
@@ -516,7 +516,8 @@ def test_graph_bad_dynamic_descriptor_does_not_publish_static_success(api, monke
     p.backend.close()
 
 
-def test_runtime_capture_replays_tensor_translation_without_host_count_reads(api, monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_runtime_capture_replays_tensor_translation_without_host_count_reads(api, monkeypatch, split):
     factory = NativeFactory()
     p = build(api, factory, producer=True)
     d = build(
@@ -548,20 +549,31 @@ def test_runtime_capture_replays_tensor_translation_without_host_count_reads(api
         for name in ("item", "tolist", "cpu"):
             guard.setattr(torch.Tensor, name, forbidden)
         with graph:
-            completion = d.runtime.submit_batch(descriptors, "get", constraints=constraints)
+            if split:
+                ticket = d.runtime.get_put_batch(descriptors, "get", constraints=constraints)
+                completion = d.runtime.send_wait(ticket)
+            else:
+                completion = d.runtime.submit_batch(descriptors, "get", constraints=constraints)
     assert completion.state == api[1].CompletionState.PENDING_DEVICE
     assert not d.primitive.calls
+    previous_task = None
     for count in (0, 1, 2):
         descriptors.io_nums[0] = count
-        d.runtime.replay(graph)
+        d.runtime.replay(graph, (completion,))
         resolved = d.runtime.check_completion(completion)
         assert resolved.state == (api[1].CompletionState.NO_WORK if count == 0 else api[1].CompletionState.SUCCESS)
         assert len(d.primitive.calls[-1][1]) == count
+        if count:
+            if previous_task is not None:
+                assert resolved.task_id == previous_task + 1
+            previous_task = resolved.task_id
+        else:
+            assert resolved.task_id is None
     assert graph.replays == 3
     # Replayed address translation must also follow changed device values.
     descriptors.storage_ids[:2] = torch.tensor([5, 9])
     descriptors.io_nums[0] = 2
-    d.runtime.replay(graph)
+    d.runtime.replay(graph, (completion,))
     assert d.runtime.check_completion(completion).state == api[1].CompletionState.SUCCESS
     assert [row[2] for row in d.primitive.calls[-1][1]] == [5 * 32 + 4, 9 * 32 + 4]
     p.backend.close()
@@ -593,6 +605,14 @@ def test_graph_two_planes_share_workspace_but_keep_individual_completion_counts(
             assert completion.state == api[1].CompletionState.PENDING_DEVICE
             resolved = d.backend.check_completion(completion)
             assert resolved.state == (api[1].CompletionState.NO_WORK if count == 0 else api[1].CompletionState.SUCCESS)
+            if plane == 0:
+                assert d.runtime._pending is lease._graph
+                with pytest.raises(RuntimeError, match="check_completion"):
+                    d.runtime.get_put_batch(descriptors[0])
+                with pytest.raises(RuntimeError, match="unknown in-flight"):
+                    d.runtime.close()
+            else:
+                assert d.runtime._pending is None
             bound = next(value for value in d.backend.binding.planes if value.plane == plane)
             expected = torch.full_like(d.backings[bound.mr_id], SENTINEL)
             for source, destination in list(zip((6, 1), (3, 0)))[:count]:
@@ -606,3 +626,229 @@ def test_graph_two_planes_share_workspace_but_keep_individual_completion_counts(
     assert factory.graph.destroyed
     with pytest.raises(RuntimeError, match="reset"):
         factory.graph.replay()
+
+
+@pytest.fixture(params=["ubc", "umc"])
+def split_runtime(api, request):
+    """Run identical public lifecycle cases against both real adapter classes."""
+    layouts, contracts, ubc, _ = api
+    layout = layouts.KVLayout(1, 4, 16, 32, (layouts.PlaneLayout(0, 0, 4, 0, 0),))
+    region = torch.zeros(128, dtype=torch.uint8)
+    factory = NativeFactory()
+    calls = []
+    failure = [False]
+
+    def enqueue(*args):
+        calls.append(("get_put_batch", tuple(x.clone() for x in args)))
+        return torch.tensor([9 if failure[0] else 0], dtype=torch.int64)
+
+    def wait(*args):
+        calls.append(("send_wait", tuple(x.clone() for x in args)))
+        return torch.zeros(1, dtype=torch.int64)
+
+    if request.param == "ubc":
+        runtime = ubc.UbcRuntimeAdapter(41, 17, primitive_factory=factory, capture_checker=lambda: False)
+    else:
+        ops = SimpleNamespace(
+            ub_is_ready=lambda: False,
+            aiv_init=lambda addresses, lengths: 0,
+            ub_get_resource_snapshot=lambda: dict(rdma_read_block_size=32, rdma_write_block_size=32),
+        )
+        runtime = contracts.UmcRuntimeAdapter(
+            41,
+            17,
+            ops_module=ops,
+            tensor_ops=SimpleNamespace(npu_get_put_batch=enqueue, npu_send_wait=wait),
+            capture_checker=lambda: False,
+        )
+    runtime.initialize(layout, [region], dict(max_io=8, native_config={}))
+    descriptors = contracts.AsuDescriptors(
+        torch.tensor([1, 0]),
+        torch.tensor([0]),
+        torch.tensor([2]),
+        torch.tensor([0]),
+        torch.tensor([0]),
+        torch.tensor([16]),
+    )
+    return SimpleNamespace(
+        runtime=runtime,
+        descriptors=descriptors,
+        contracts=contracts,
+        calls=calls,
+        failure=failure,
+        factory=factory,
+        provider=request.param,
+        layout=layout,
+        region=region,
+    )
+
+
+def test_public_split_interface_is_inherited_by_both_providers(api):
+    import inspect
+
+    _, common, ubc, _ = api
+    for name in ("initialize", "get_put_batch", "send_wait", "submit_batch", "check_completion", "replay", "close"):
+        assert getattr(ubc.UbcRuntimeAdapter, name) is getattr(common.UmcRuntimeAdapter, name)
+    assert inspect.signature(ubc.UbcRuntimeAdapter.initialize) == inspect.signature(common.UmcRuntimeAdapter.initialize)
+
+
+def test_split_submit_wait_ownership_and_task_sequence(split_runtime):
+    s = split_runtime
+    runtime, batch = s.runtime, s.descriptors
+    for expected in (1, 2):
+        ticket = runtime.get_put_batch(batch, "put")
+        assert ticket.completion.state == s.contracts.CompletionState.PENDING_DEVICE
+        if s.provider == "umc":
+            assert s.calls[-1][0] == "get_put_batch"  # No implicit SendWait.
+        with pytest.raises(RuntimeError, match="SendWait"):
+            runtime.get_put_batch(batch)
+        with pytest.raises(RuntimeError, match="SendWait"):
+            runtime.check_completion(ticket.completion)
+        with pytest.raises(RuntimeError, match="unknown in-flight"):
+            runtime.close()
+        other = s.contracts.RuntimeAdapter(41, 17)
+        with pytest.raises(ValueError, match="this runtime"):
+            other.send_wait(ticket)
+        completed = runtime.send_wait(ticket)
+        with pytest.raises(RuntimeError, match="already consumed"):
+            runtime.send_wait(ticket)
+        with pytest.raises(RuntimeError, match="check_completion"):
+            runtime.get_put_batch(batch)
+        result = runtime.check_completion(completed)
+        assert result.state == s.contracts.CompletionState.SUCCESS
+        assert result.task_id == expected
+        assert result.device_task_id.item() == expected
+    runtime.close()
+
+
+def test_split_wait_uses_submitted_count_snapshot(split_runtime):
+    s = split_runtime
+    ticket = s.runtime.get_put_batch(s.descriptors)
+    s.descriptors.io_nums.zero_()
+    result = s.runtime.check_completion(s.runtime.send_wait(ticket))
+    assert result.state == s.contracts.CompletionState.SUCCESS
+    assert result._expected_io.item() == 1
+    if s.provider == "umc":
+        assert s.calls[-1][0] == "send_wait" and s.calls[-1][1][1].item() == 1
+    s.runtime.close()
+
+
+def test_split_zero_work_does_not_consume_a_successful_task(split_runtime):
+    s = split_runtime
+    s.descriptors.io_nums.zero_()
+    ticket = s.runtime.get_put_batch(s.descriptors)
+    with pytest.raises(RuntimeError, match="unknown in-flight"):
+        s.runtime.close()
+    result = s.runtime.check_completion(s.runtime.send_wait(ticket))
+    assert result.state == s.contracts.CompletionState.NO_WORK and result.task_id is None
+    assert not s.calls
+    s.descriptors.io_nums[0] = 1
+    result = s.runtime.submit_batch(s.descriptors)
+    assert result.state == s.contracts.CompletionState.SUCCESS and result.task_id == 1
+    s.runtime.close()
+
+
+def test_split_failure_retains_registration_and_disables_new_work(split_runtime):
+    s = split_runtime
+    s.failure[0] = True
+    if s.provider == "ubc":
+        s.factory.instances[0].failure = True
+    ticket = s.runtime.get_put_batch(s.descriptors, "put")
+    result = s.runtime.check_completion(s.runtime.send_wait(ticket))
+    assert result.state == s.contracts.CompletionState.FAILED_UNKNOWN_INFLIGHT
+    assert s.runtime._registered == (s.region,)
+    assert s.runtime._pending is not None
+    with pytest.raises(RuntimeError, match="poisoned"):
+        s.runtime.get_put_batch(s.descriptors)
+    with pytest.raises(RuntimeError, match="unknown in-flight"):
+        s.runtime.close()
+    with pytest.raises(RuntimeError, match="unknown"):
+        result.wait_on()
+    assert all(call[0] != "send_wait" for call in s.calls)
+
+
+@pytest.mark.parametrize("count", [True, 0, 131073])
+def test_common_initialization_io_limit(split_runtime, count):
+    s = split_runtime
+    with pytest.raises(ValueError, match="max_io"):
+        s.runtime.initialize(s.layout, [s.region], dict(max_io=count))
+    s.runtime.close()
+
+
+def test_common_initialization_mr_limit(split_runtime):
+    s = split_runtime
+    with pytest.raises(ValueError, match="16 backing MRs"):
+        s.runtime.initialize(s.layout, [torch.zeros(128, dtype=torch.uint8) for _ in range(17)])
+    s.runtime.close()
+
+
+@pytest.mark.parametrize("mutation", ["count", "mr", "slot", "offset", "put_offset", "zero_length"])
+def test_both_providers_share_device_bounds_before_submission(split_runtime, mutation):
+    s = split_runtime
+    fields = {
+        "count": (s.descriptors.io_nums, 2),
+        "mr": (s.descriptors.cache_ids, 1),
+        "slot": (s.descriptors.storage_ids, s.layout.capacity_slots),
+        "offset": (s.descriptors.cache_offsets, s.region.numel()),
+        "put_offset": (s.descriptors.storage_offsets, 1),
+        "zero_length": (s.descriptors.lengths, 0),
+    }
+    tensor, value = fields[mutation]
+    tensor[0] = value
+    capacity, vectors = s.runtime._validate_structure(s.descriptors, "put")
+    error = s.runtime._device_descriptor_error(s.descriptors, "put", capacity, vectors, None)
+    assert error.item() == (-54 if mutation == "count" else -53)
+    assert not s.calls
+    if s.provider == "ubc":
+        assert not s.factory.instances[0].calls
+    s.runtime.close()
+
+
+def test_wait_is_not_permission_to_reuse_workspace(split_runtime):
+    s = split_runtime
+    ticket = s.runtime.get_put_batch(s.descriptors, "put")
+    completion = s.runtime.send_wait(ticket)
+    assert completion.state == s.contracts.CompletionState.PENDING_DEVICE
+    assert s.runtime._pending is s.descriptors
+    with pytest.raises(RuntimeError, match="check_completion"):
+        s.runtime.get_put_batch(s.descriptors)
+    with pytest.raises(RuntimeError, match="unknown in-flight"):
+        s.runtime.close()
+    assert s.runtime.check_completion(completion).state == s.contracts.CompletionState.SUCCESS
+    assert s.runtime._pending is None
+    s.runtime.close()
+
+
+def test_graph_capability_cannot_fall_back_to_eager(split_runtime):
+    s = split_runtime
+    if s.provider == "umc":
+        graph = FakeGraph()
+        with pytest.raises(RuntimeError, match="does not support Graph"):
+            s.runtime.replay(graph)
+        assert not graph.replays and not s.calls
+    s.runtime.close()
+
+
+def test_old_completion_cannot_clear_a_new_batch(split_runtime):
+    s = split_runtime
+    old = s.runtime.send_wait(s.runtime.get_put_batch(s.descriptors))
+    s.runtime.check_completion(old)
+    current = s.runtime.send_wait(s.runtime.get_put_batch(s.descriptors))
+    with pytest.raises(ValueError, match="stale"):
+        s.runtime.check_completion(old)
+    assert s.runtime._pending is s.descriptors
+    with pytest.raises(RuntimeError, match="check_completion"):
+        s.runtime.get_put_batch(s.descriptors)
+    assert s.runtime.check_completion(current).state == s.contracts.CompletionState.SUCCESS
+    s.runtime.close()
+
+
+def test_completion_cannot_be_resolved_by_another_runtime(split_runtime):
+    s = split_runtime
+    completion = s.runtime.send_wait(s.runtime.get_put_batch(s.descriptors))
+    other = s.contracts.RuntimeAdapter(41, 17)
+    with pytest.raises(ValueError, match="this runtime"):
+        other.check_completion(completion)
+    assert s.runtime._pending is s.descriptors
+    s.runtime.check_completion(completion)
+    s.runtime.close()

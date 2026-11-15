@@ -136,7 +136,8 @@ npu_sfa_offload_c8(
     TORCH_CHECK(layout_query == "TND" && layout_kv == "PA_BSND" &&
                 query.dim() == 3 && query.size(1) <= 64 && query.size(2) == 576 &&
                 key.dim() == 4 && key.size(2) == 1 && key.size(3) == 656 &&
-                key.scalar_type() == at::kChar && key.is_contiguous() &&
+                (key.scalar_type() == at::kChar || key.scalar_type() == at::kFloat8_e4m3fn) &&
+                key.is_contiguous() &&
                 key.data_ptr() == value.data_ptr() && sparse_block_size == 1 &&
                 sparse_mode == 3 && key_quant_mode == 2 && value_quant_mode == 2 && attention_mode == 2 &&
                 quant_scale_repo_mode == 1 && tile_size == 128 && rope_head_dim == 64,

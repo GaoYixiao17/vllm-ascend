@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .asu_runtime import AsuBinding, AsuCompletion, CompletionState, RuntimeAdapter, build_registration
+from .asu_runtime import AsuCompletion, CompletionState, RuntimeAdapter
 
 
 def _native_primitive(local_regions, remote_bytes, native_config, *, max_io):
@@ -50,113 +50,85 @@ class UbcRuntimeAdapter(RuntimeAdapter):
         self._primitive = None
         self._backing_views = ()
         self._remote_base_offset = 0
-        self._closing = False
-        self._model_storage = None
 
-    @classmethod
-    def from_model_storage(cls, storage):
-        """Adopt existing native model registration without registering it twice."""
-        if storage is None:
-            raise ValueError("UBC model runtime requires native storage")
-        runtime = cls(model_id=0)
-        runtime._model_storage = storage
-        return runtime
+    def _validate_config(self, config):
+        base = config.get("remote_base_offset", 0)
+        if type(base) is not int or not 0 <= base < 1 << 63:
+            raise ValueError("UBC remote_base_offset must be a nonnegative int64")
 
-    @property
-    def model_storage(self):
-        if self._model_storage is None:
-            raise RuntimeError("UBC runtime has no model storage binding")
-        return self._model_storage
+    def _initialize_transport(self, layout, tensors, regions, device, max_io, config):
+        base = config.get("remote_base_offset", 0)
+        compact = config.get("compact_planes")
+        required_bytes = base + layout.capacity_slots * layout.remote_block_stride
+        self._slot_offsets = None
+        self._slot_sizes = None
+        if compact is not None:
+            expected, slots, offsets, sizes = 0, 0, [], []
+            for start, end, first, block in compact:
+                if (
+                    any(type(v) is not int for v in (start, end, first, block))
+                    or start != expected
+                    or first != slots
+                    or block <= 0
+                    or block > layout.remote_block_stride
+                    or end <= start
+                    or end >= 1 << 63
+                    or (end - start) % block
+                ):
+                    raise ValueError("Invalid compact UBC plane layout")
+                count = (end - start) // block
+                offsets.append(torch.arange(count, dtype=torch.int64, device=device) * block + start)
+                sizes.append(torch.full((count,), block, dtype=torch.int64, device=device))
+                expected, slots = end, slots + count
+            if slots != layout.capacity_slots:
+                raise ValueError("Compact UBC pool differs from the dense slot capacity")
+            self._slot_offsets = torch.cat(offsets)
+            self._slot_sizes = torch.cat(sizes)
+            required_bytes = base + expected
+        if required_bytes >= 1 << 63:
+            raise ValueError("UBC remote arena exceeds signed addressing")
+        native_config = config.get("native_config")
+        if isinstance(native_config, dict):
+            native_config = SimpleNamespace(**native_config)
+        views, seen = [], set()
+        for tensor in tensors:
+            storage = tensor.untyped_storage()
+            key = (storage.data_ptr(), storage.nbytes())
+            if key in seen:
+                continue
+            seen.add(key)
+            view = torch.empty(0, dtype=torch.uint8, device=device)
+            view.set_(storage, 0, (storage.nbytes(),), (1,))
+            views.append(view)
+        self._backing_views = tuple(views)
+        primitive = self._primitive_factory(
+            self._backing_views, required_bytes, native_config, max_io=1 << (max_io - 1).bit_length()
+        )
+        self._primitive = primitive
+        if type(primitive.remote_bytes) is not int or primitive.remote_bytes < required_bytes:
+            raise RuntimeError("UBC remote segment is smaller than the configured arena")
+        actual = tuple((t.data_ptr(), t.numel() * t.element_size()) for t in primitive.local_regions)
+        if actual != tuple((r.address, r.bytes) for r in regions):
+            raise RuntimeError("UBC native logical MR layout differs from binding")
+        self._remote_base_offset = base
+        return primitive.workspace.error_code
 
-    def initialize(self, layout, local_regions, config=None):
-        with self._lock:
-            if self._model_storage is not None:
-                raise RuntimeError("Model storage and descriptor registration cannot share one runtime")
-            self._require_host_boundary()
-            if self._closed or self._closing:
-                raise RuntimeError("UBC runtime is closing or closed")
-            if self._failure is not None:
-                raise RuntimeError("UBC runtime poisoned; retain registered buffers") from self._failure
-            config = dict(config or {})
-            max_io = config.get("max_io", 131072)
-            base = config.get("remote_base_offset", 0)
-            if type(max_io) is not int or not 0 < max_io <= 131072:
-                raise ValueError("UBC max_io must be a positive integer <= 131072")
-            native_capacity = 1 << (max_io - 1).bit_length()
-            if type(base) is not int or not 0 <= base < 1 << 63:
-                raise ValueError("UBC remote_base_offset must be a nonnegative int64")
-            tensors, device, stride, regions, planes = build_registration(layout, local_regions, max_regions=4096)
-            self._bind_device_stream(device)
-            required_bytes = base + layout.capacity_slots * stride
-            if required_bytes >= 1 << 63:
-                raise ValueError("UBC remote arena exceeds signed addressing")
-            fingerprint = (
-                self.model_id,
-                self.namespace,
-                str(device),
-                repr(layout),
-                regions,
-                planes,
-                max_io,
-                base,
-                repr(sorted(config.items())),
-            )
-            if self.binding is not None:
-                if fingerprint != self._fingerprint:
-                    raise RuntimeError("UBC registration layout/configuration mismatch")
-                return self.binding
-            native_config = config.get("native_config")
-            if isinstance(native_config, dict):
-                native_config = SimpleNamespace(**native_config)
-            views, seen = [], set()
-            for tensor in tensors:
-                storage = tensor.untyped_storage()
-                key = (storage.data_ptr(), storage.nbytes())
-                if key in seen:
-                    continue
-                seen.add(key)
-                view = torch.empty(0, dtype=torch.uint8, device=device)
-                view.set_(storage, 0, (storage.nbytes(),), (1,))
-                views.append(view)
-            self._registered, self._backing_views = tensors, tuple(views)
-            try:
-                primitive = self._primitive_factory(
-                    self._backing_views, required_bytes, native_config, max_io=native_capacity
-                )
-                self._primitive = primitive
-                if type(primitive.remote_bytes) is not int or primitive.remote_bytes < required_bytes:
-                    raise RuntimeError("UBC remote segment is smaller than the configured arena")
-                # Ensure the primitive did not change logical MR order or bounds.
-                actual = tuple((t.data_ptr(), t.numel() * t.element_size()) for t in primitive.local_regions)
-                if actual != tuple((r.address, r.bytes) for r in regions):
-                    raise RuntimeError("UBC native logical MR layout differs from binding")
-                self._capacity_slots = layout.capacity_slots
-                self._indices = torch.arange(max_io, dtype=torch.int64, device=device)
-                self._constraints = {}
-                self._remote_base_offset = base
-                self.binding = AsuBinding(
-                    self.model_id,
-                    self.namespace,
-                    stride,
-                    device,
-                    primitive.workspace.error_code,
-                    max_io,
-                    regions,
-                    planes,
-                )
-                self._fingerprint = fingerprint
-                return self.binding
-            except Exception as error:
-                self._failure = error
-                raise
+    def _validate_submission(self, code, direction):
+        # The native operator gates DMA using the sticky device status, in both
+        # eager execution and Graph replay. No host count/status read is needed.
+        pass
 
-    def _stage_device(self, descriptors, direction, capacity, vectors, constraints):
+    def _stage_device(self, descriptors, capacity, vectors, code):
         """Fixed-shape graph nodes; all count/routing decisions stay on device."""
         ws = self._primitive.workspace
         ids, slots, offsets, remote_offsets, lengths = vectors
         count = descriptors.io_nums[:1]
-        code = self._device_descriptor_error(descriptors, direction, capacity, vectors, constraints)
         latch = self._primitive.error_latch
+        if self._slot_sizes is not None:
+            sizes = self._slot_sizes.gather(0, slots.clamp(0, self._capacity_slots - 1))
+            active = self._indices[:capacity] < count
+            invalid = ((lengths > sizes) | (remote_offsets > sizes - lengths)) & active
+            code = torch.where(code != 0, code, torch.where(invalid.any().reshape(1), -53, 0)).to(torch.int32)
         latch.copy_(torch.where(latch != 0, latch, code))
         ws.error_code.copy_(latch)
         ws.io_nums[:1].copy_(count)
@@ -164,114 +136,71 @@ class UbcRuntimeAdapter(RuntimeAdapter):
         ws.mr_ids[:capacity].copy_(ids)
         ws.mr_offsets[:capacity].copy_(offsets)
         ws.block_lengths[:capacity].copy_(lengths)
-        ws.remote_offsets[:capacity].copy_(
-            slots * self.binding.remote_stride + remote_offsets + self._remote_base_offset
+        addresses = slots * self.binding.remote_stride
+        if self._slot_offsets is not None:
+            addresses = self._slot_offsets.gather(0, slots.clamp(0, self._capacity_slots - 1))
+        ws.remote_offsets[:capacity].copy_(addresses + remote_offsets + self._remote_base_offset)
+
+    def _submit_device(self, descriptors, direction, capacity, vectors, code):
+        primitive = self._primitive
+        with primitive.transaction():
+            self._stage_device(descriptors, capacity, vectors, code)
+            status = primitive.transfer(0x46 if direction == "get" else 0x45)
+            # These clone nodes refresh per-batch count snapshots on
+            # every replay; a later transfer may reuse the workspace.
+            completion = AsuCompletion(
+                CompletionState.PENDING_DEVICE,
+                transfer_error=status.clone(),
+                wait_error=primitive.workspace.wait_out.clone(),
+                _capture_checker=self.is_capturing,
+                device_status=primitive.error_latch,
+                dependency=StreamDependency(self.binding.device, self._stream),
+                _expected_io=descriptors.io_nums[:1].clone(),
+                device_task_id=self._task.clone(),
+            )
+            # Device nodes advance on every replay, not just capture.
+            # Empty/failed batches do not consume a successful task ID.
+            self._task.add_(((completion._expected_io > 0) & (status == 0)).to(torch.int64))
+        return completion
+
+    def _wait_device(self, submission):
+        # Native transfer already enqueues SQ submission and CQ draining in one
+        # kernel. The captured per-batch status/count snapshots and owner-stream
+        # dependency are its completion fence; no second CQ consumer is needed.
+        return submission.completion
+
+    def _device_scope(self):
+        return self._primitive.transaction()
+
+    def _device_capture_scope(self):
+        return self._primitive.capture_scope()
+
+    @property
+    def registration_stats(self):
+        return self._primitive.registration_stats
+
+    def _device_completion_error(self, completion):
+        error = completion.transfer_error.to(torch.int32)
+        return torch.where(error != 0, error, torch.where(completion.wait_error == completion._expected_io, 0, -55)).to(
+            torch.int32
         )
 
-    def submit_batch(self, descriptors, direction="get", *, constraints=None):
-        with self._lock:
-            if self._closed or self._closing:
-                raise RuntimeError("UBC runtime is closing or closed")
-            if self._failure is not None:
-                raise RuntimeError("UBC runtime poisoned; unknown in-flight DMA") from self._failure
-            if self.binding is not None:
-                self._bind_device_stream(self.binding.device)
-            capacity, vectors = self._validate_structure(descriptors, direction)
-            self._validate_constraints(constraints)
-            primitive = self._primitive
-            capturing = self.is_capturing()
-            previous_pending = self._pending
-            self._pending = (descriptors, constraints)
-            try:
-                with primitive.transaction():
-                    self._stage_device(descriptors, direction, capacity, vectors, constraints)
-                    status = primitive.transfer(0x46 if direction == "get" else 0x45)
-                    # These clone nodes refresh per-batch count snapshots on
-                    # every replay; a later transfer may reuse the workspace.
-                    completion = AsuCompletion(
-                        CompletionState.PENDING_DEVICE,
-                        transfer_error=status.clone(),
-                        wait_error=primitive.workspace.wait_out.clone(),
-                        _capture_checker=self.is_capturing,
-                        device_status=primitive.error_latch,
-                        dependency=StreamDependency(self.binding.device, self._stream),
-                        _expected_io=descriptors.io_nums[:1].clone(),
-                    )
-                if capturing:
-                    # The lease owns captured inputs; capture did not execute
-                    # DMA and must not strand a logical pending submission.
-                    self._pending = previous_pending
-                    return completion
-                return self.check_completion(completion)
-            except Exception as error:
-                self._quarantine(error)
-                return AsuCompletion(
-                    CompletionState.FAILED_UNKNOWN_INFLIGHT,
-                    error=error,
-                    _capture_checker=self.is_capturing,
-                    device_status=primitive.error_latch,
-                )
+    def _read_completion(self, completion):
+        """Provider-specific status/count interpretation at a host boundary."""
+        self._check_error(completion.device_status, "UBC sticky status")
+        self._check_error(completion.transfer_error, "UBC transfer")
+        actual, expected = completion.wait_error, completion._expected_io
+        if (
+            actual.dtype != torch.int64
+            or actual.numel() != 1
+            or expected.numel() != 1
+            or int(actual.item()) != int(expected.item())
+        ):
+            raise RuntimeError("UBC native completion count does not match submitted IO")
+        state = CompletionState.NO_WORK if int(expected.item()) == 0 else CompletionState.SUCCESS
+        task_id = int(completion.device_task_id.item()) if state == CompletionState.SUCCESS else None
+        return replace(completion, state=state, task_id=task_id)
 
-    def replay(self, graph):
-        """Replay only under the native queue owner and original stream."""
-        with self._lock:
-            self._require_host_boundary()
-            if self._closed or self._closing or self._failure is not None:
-                raise RuntimeError("UBC runtime is unavailable for replay")
-            self._bind_device_stream(self.binding.device)
-            self._pending = graph
-            try:
-                with self._primitive.transaction():
-                    graph.replay()
-            except Exception as error:
-                self._quarantine(error)
-                raise
-
-    def check_completion(self, completion):
-        """Explicit eager step boundary; never called from a captured submit."""
-        with self._lock:
-            self._require_host_boundary()
-            if completion.state != CompletionState.PENDING_DEVICE:
-                return completion
-            self._bind_device_stream(self.binding.device)
-            try:
-                self._check_error(completion.device_status, "UBC sticky status")
-                self._check_error(completion.transfer_error, "UBC transfer")
-                actual, expected = completion.wait_error, completion._expected_io
-                if (
-                    actual.dtype != torch.int64
-                    or actual.numel() != 1
-                    or expected.numel() != 1
-                    or int(actual.item()) != int(expected.item())
-                ):
-                    raise RuntimeError("UBC native completion count does not match submitted IO")
-                state = CompletionState.NO_WORK if int(expected.item()) == 0 else CompletionState.SUCCESS
-                self._pending = None
-                return replace(completion, state=state)
-            except Exception as error:
-                self._quarantine(error)
-                return replace(completion, state=CompletionState.FAILED_UNKNOWN_INFLIGHT, error=error)
-
-    def close(self):
-        """Close only drained native contexts; unknown DMA remains quarantined.
-
-        Successful close releases native QPs/MRs through the existing primitive
-        but retains adapter tensor references. Remote arena data is untouched.
-        A failed close retains its primitive for explicit cleanup retry and
-        prevents new submissions.
-        """
-        with self._lock:
-            self._require_host_boundary()
-            if self._closed:
-                return
-            if self._model_storage is not None:
-                self._closing = True
-                self._model_storage.close(unlink=False)
-                self._closed = True
-                return
-            if self._failure is not None or self._pending is not None:
-                raise RuntimeError("UBC cannot close unknown in-flight DMA; retain primitive and buffers")
-            self._closing = True
-            if self._primitive is not None:
-                self._primitive.close()
-            self._closed = True
+    def _close_transport(self):
+        if self._primitive is not None:
+            self._primitive.close()

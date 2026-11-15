@@ -263,7 +263,8 @@ def test_factory_returns_exactly_one_concrete_backend(environment, native):
     assert type(backend) is expected
     assert not hasattr(backend, "ready_plan")
     if native:
-        assert backend.runtime.model_storage is storage
+        assert backend.model_storage is storage
+        assert backend.runtime is None  # Model policy does not masquerade as a runtime.
         assert backend.binding is None  # Native model registration was adopted, not repeated.
 
 
@@ -272,8 +273,8 @@ def test_model_binding_rejects_descriptor_reinitialization(environment):
     backend = e["UrmaKVBackend"].from_manager(manager)
     with pytest.raises(RuntimeError, match="immutable"):
         backend.initialize(None, ())
-    with pytest.raises(RuntimeError, match="cannot share"):
-        backend.runtime.initialize(None, ())
+    assert backend.runtime is None
+    assert not hasattr(e["UbcRuntimeAdapter"], "from_model_storage")
 
 
 def test_mapped_close_drains_and_rejects_submissions(environment):

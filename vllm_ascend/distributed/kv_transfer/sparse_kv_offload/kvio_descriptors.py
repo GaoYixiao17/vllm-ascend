@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.storage_plan import prepare_logical_plan
+from .storage_plan import prepare_logical_plan
 
 GET_OPCODE = 0x46
 # Semantic operation selectors; the native kernel encodes hardware opcodes.

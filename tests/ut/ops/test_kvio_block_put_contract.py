@@ -185,3 +185,64 @@ def test_clean_complete_block_is_not_written_again():
     assert data[-1].io_nums.tolist() == [0, 0]
     assert data[-1].error_code.item() == 0
     assert data[4].tolist() == [1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("count", [0, 1, 255, 256, 257, 4096, 5056])
+@pytest.mark.parametrize("record_io", [False, True])
+def test_full_model_commit_uses_bounded_vectors_and_exact_counters(count, record_io):
+    module = writeback()
+    capacity = 5056
+    # Nontrivial destination order catches chunk-relative indexing mistakes.
+    states = torch.arange(capacity, dtype=torch.int64).flip(0) * 2 + 1
+    snapshot = torch.stack((states, torch.zeros_like(states), torch.zeros_like(states)), dim=1)
+    dirty = torch.ones(2 * capacity + 1, dtype=torch.int32)
+    lengths = torch.arange(capacity, dtype=torch.int64) * 17 + 83968
+    workspace = SimpleNamespace(io_nums=torch.tensor([count, 0]), mr_ids=torch.empty(capacity), block_lengths=lengths)
+    latch = torch.zeros(1, dtype=torch.int32)
+    counters = torch.tensor([7, 11, 13], dtype=torch.int64)
+    original_arange = CPU.arange
+    widths = []
+
+    def bounded_arange(start, stop):
+        widths.append(stop - start)
+        assert stop - start <= 256, "full-model commit must not allocate an 8192-lane vector"
+        return original_arange(start, stop)
+
+    CPU.arange = staticmethod(bounded_arange)
+    try:
+        module.commit_writeback(snapshot, dirty, workspace, latch, counters, record_io=record_io)
+    finally:
+        CPU.arange = staticmethod(original_arange)
+    expected = torch.ones_like(dirty)
+    expected[states[:count]] = 0
+    assert torch.equal(dirty, expected)
+    assert len(widths) == (count + 255) // 256
+    assert counters.tolist() == ([8, 11 + count, 13 + int(lengths[:count].sum())] if record_io else [7, 11, 13])
+
+
+@pytest.mark.parametrize("failure_index", [0, 255, 256, 5055])
+def test_full_model_validation_failure_keeps_every_chunk_dirty(failure_index):
+    module = writeback()
+    capacity, page = 5056, 128
+    # One plane, 2528 pools, two parity states each. All tags and host routes
+    # are initially valid; a mismatch anywhere must prevent all publication.
+    states = torch.arange(capacity, dtype=torch.int64)
+    snapshot = torch.stack((states, torch.ones_like(states), states % 2), dim=1)
+    tags = torch.ones(capacity, dtype=torch.int32)
+    tags[failure_index] = 2
+    dirty = torch.ones(capacity, dtype=torch.int32)
+    valid = torch.ones(capacity, page, dtype=torch.uint8)
+    host = torch.tensor([[0, 1]], dtype=torch.int64).repeat(capacity // 2, 1)
+    workspace = SimpleNamespace(
+        io_nums=torch.tensor([capacity, 0]),
+        mr_ids=torch.empty(capacity),
+        block_lengths=torch.full((capacity,), 83968, dtype=torch.int64),
+        error_code=torch.zeros(1, dtype=torch.int32),
+    )
+    latch = torch.zeros(1, dtype=torch.int32)
+    counters = torch.zeros(3, dtype=torch.int64)
+    module.validate_writeback(snapshot, tags, valid, dirty, host, workspace, latch, capacity // 2, page)
+    assert latch.item() == -53
+    module.commit_writeback(snapshot, dirty, workspace, latch, counters)
+    assert bool((dirty == 1).all())
+    assert counters.tolist() == [1, 0, 0]

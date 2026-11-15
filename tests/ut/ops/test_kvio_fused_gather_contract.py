@@ -2,7 +2,6 @@
 """CPU checks for launch ABI, native kernel logic and backend dispatch."""
 
 import ast
-import ctypes
 import shutil
 import subprocess
 import sys
@@ -10,28 +9,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import regex as re
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGE = ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload"
 
 
-def gather_call_type():
-    path = PACKAGE / "kvio_urma.py"
-    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "_GatherCall")
-    ns = dict(ctypes=ctypes)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), ns)
-    return ns["_GatherCall"]
-
-
-def test_python_and_native_scalar_launch_layout_match():
-    declaration = (ROOT / "csrc/kvio_urma/gather.hpp").read_text().split("struct GatherCall {", 1)[1].split("};", 1)[0]
-    names = [name.strip() for group in re.findall(r"uint64_t\s+([^;]+);", declaration) for name in group.split(",")]
-    call = gather_call_type()
-    assert [name for name, _ in call._fields_] == names
-    assert ctypes.sizeof(call) == 19 * 8
-    assert all(getattr(call, name).offset == index * 8 for index, name in enumerate(names))
+def test_gather_abi_is_owned_by_the_companion_library():
+    source = (ROOT / "csrc/kvio_urma/torch_extension/binding.cpp").read_text()
+    assert '#include "../gather.hpp"' in source
+    wrapper = (PACKAGE / "kvio_urma.py").read_text()
+    assert "ctypes" not in ast.dump(ast.parse(wrapper))
+    assert "torch.ops.kvio_ubc.npu_gather" in wrapper
 
 
 @pytest.mark.parametrize("source", ["gather_test.cpp", "gather_kernel_test.cpp", "endpoint_test.cpp"])
@@ -65,10 +54,10 @@ def test_native_gather_with_cpu_address_and_queue_oracles(tmp_path, source):
 
 
 @pytest.mark.parametrize("fused", [False, True])
-def test_backend_fused_dispatch_skips_bind_and_separate_finalize(fused):
-    path = PACKAGE / "native_storage.py"
+def test_model_gather_always_uses_shared_plan_transfer_and_finalize(fused):
+    path = PACKAGE / "model_storage.py"
     cls = next(
-        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NativeUrmaStorage"
+        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "UrmaModelStorage"
     )
     node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "gather")
     node.decorator_list = []
@@ -121,7 +110,7 @@ def test_backend_fused_dispatch_skips_bind_and_separate_finalize(fused):
     )
     key = torch.empty((1, 4096, 1, 4), dtype=torch.uint8)
     assert ns["gather"](owner, "layer", plan, membership, key, key, 128, consumer_plan=ready) is ready
-    assert calls == (["logical_gather"] if fused else ["bind", "transfer_and_finish", "finalize"])
+    assert calls == ["bind", "transfer_and_finish", "finalize"]
 
 
 @pytest.mark.parametrize("submit_error", [False, True])
@@ -133,8 +122,6 @@ def test_logical_submit_keeps_device_pointers_and_poisoned_failure(monkeypatch, 
     node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "gather_logical")
     ns = dict(
         torch=torch,
-        ctypes=ctypes,
-        _GatherCall=gather_call_type(),
         __package__="vllm_ascend.distributed.kv_transfer.sparse_kv_offload",
     )
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), ns)
@@ -157,23 +144,17 @@ def test_logical_submit_keeps_device_pointers_and_poisoned_failure(monkeypatch, 
     observed = []
     failure = RuntimeError("native enqueue failed")
 
-    def submit(function, handle, actual_stream, pointer):
-        assert function == "native_gather" and handle == "context" and actual_stream == 123
-        call = pointer._obj
-        observed.append(call)
-        assert call.slots == logical.slots.data_ptr() and call.sources == logical.sources.data_ptr()
-        assert call.logical_io == logical.io_nums.data_ptr() and call.logical_error == logical.error_code.data_ptr()
-        assert call.ready_template == logical.ready.data_ptr() and call.ready == ready.data_ptr()
-        assert (call.key_mr, call.value_mr, call.key_base, call.value_base) == (3, 7, 2**40, 2**41)
-        assert (call.key_bytes, call.value_bytes, call.logical_capacity, call.ready_words, call.table_words) == (
-            4,
-            2,
-            2048,
-            2096,
-            32,
-        )
+    def submit(context, regions, workspace, tensors, geometry):
+        assert context == "context" and regions == [] and workspace == []
+        observed.append((tensors, geometry))
+        assert tensors[0] is logical.slots and tensors[1] is logical.sources
+        assert tensors[2] is logical.io_nums and tensors[3] is logical.error_code
+        assert tensors[4] is logical.ready and tensors[5] is ready
+        assert geometry == [3, 7, 2**40, 2**41, 4, 2, 2080]
         if submit_error:
             raise failure
+
+    monkeypatch.setattr(torch.ops, "kvio_ubc", SimpleNamespace(npu_gather=submit))
 
     owner = SimpleNamespace(
         _require_open=lambda: None,
@@ -181,9 +162,9 @@ def test_logical_submit_keeps_device_pointers_and_poisoned_failure(monkeypatch, 
         _failure=None,
         device=torch.device("cpu"),
         _validate_plan=lambda *args: (2**40, 2**41, 32, 4, 2),
-        _call=submit,
-        _library=SimpleNamespace(kvio_urma_gather="native_gather"),
-        _handle="context",
+        _context="context",
+        local_regions=(),
+        _workspace_tensors=[],
         workspace=SimpleNamespace(error_code=torch.zeros(1, dtype=torch.int32)),
     )
     table = torch.ones((1, 32), dtype=torch.int32)

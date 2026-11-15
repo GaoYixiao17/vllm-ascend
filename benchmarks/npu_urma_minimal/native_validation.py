@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real A5 -> Host DRAM transport tests. TCP is setup/verification only.
 
-Performance scope is host submit + two native kernels + stream completion;
+Performance scope is host submit + provider kernels/checks + stream completion;
 descriptor construction, payload reset and verification are outside timing.
 The historical adapter is confined to this benchmark and is never a backend mode.
 """
@@ -30,7 +30,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_descriptors impo
     PUT_OPCODE,
     create_workspace,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_urma import KVIOPrimitiveURMA, _Region
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_urma import KVIOPrimitiveURMA
 
 IO_COUNT = 4096
 IO_BYTES = 576
@@ -42,6 +42,12 @@ CAPACITY = 8192
 
 def emit(**record):
     print(json.dumps(record), flush=True)
+
+
+class _Region(ctypes.Structure):
+    """Raw ABI record only for historical artifacts and registration fault probes."""
+
+    _fields_ = [("address", ctypes.c_uint64), ("bytes", ctypes.c_uint64)]
 
 
 class Peer:
@@ -241,13 +247,19 @@ def benchmark(args, peer):
             return
         descriptors(primitive, IO_COUNT)
         stream = torch.npu.current_stream()
-        library = primitive.library if args.historical else primitive._library
-        handle = primitive.handle if args.historical else primitive._handle
-        raw_stream = stream.npu_stream
 
         def submit_native(opcode, target_stream=None):
-            # Identical C API invocation on both artifacts, outside Python backend wrappers.
-            call(library.kvio_urma_submit, handle, target_stream or raw_stream, int(opcode == GET_OPCODE))
+            if args.historical:
+                call(
+                    primitive.library.kvio_urma_submit,
+                    primitive.handle,
+                    target_stream or stream.npu_stream,
+                    int(opcode == GET_OPCODE),
+                )
+            else:
+                # Current transport includes its torch dispatcher and device
+                # completion checks; it is not a raw-C-API-only timing scope.
+                primitive.transfer(opcode)
 
         samples = max(args.iterations, math.ceil(16384 * args.aivs / IO_COUNT) + 8)
         for direction, opcode in (("WRITE", PUT_OPCODE), ("READ", GET_OPCODE)):
@@ -359,10 +371,27 @@ def reject_cross_allocation(args):
     ]
     base, size = ctypes.c_void_p(), ctypes.c_size_t()
     assert acl.aclrtMemGetAddressRange(tensor.data_ptr(), ctypes.byref(base), ctypes.byref(size)) == 0
-    # Obtain signatures from a fully closed valid primitive.
-    probe = KVIOPrimitiveURMA((tensor,), REMOTE_BYTES, config(args), max_io=CAPACITY)
-    lib = probe._library
-    probe.close()
+    # This isolated fault probe intentionally passes an impossible extent to
+    # the raw registration API. Production submissions use the companion ops.
+    lib = ctypes.CDLL(args.library)
+    P, U, S = ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t
+    E = ctypes.POINTER(ctypes.c_char)
+    lib.kvio_urma_create.argtypes = [
+        U,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        U,
+        U,
+        ctypes.POINTER(_Region),
+        U,
+        ctypes.POINTER(P),
+        E,
+        S,
+    ]
+    lib.kvio_urma_create.restype = ctypes.c_int
+    lib.kvio_urma_close.argtypes = [P, E, S]
+    lib.kvio_urma_close.restype = ctypes.c_int
     handle = ctypes.c_void_p()
     regions = (_Region * 1)(_Region(base.value + size.value - GUARD_BYTES, 2 * GUARD_BYTES))
     error = ctypes.create_string_buffer(2048)
@@ -396,7 +425,7 @@ def lifecycle(args, peer):
         parent = torch.full((2 * PAGE_BYTES + 2 * GUARD_BYTES,), 0xA5, dtype=torch.uint8, device="npu")
         regions = tuple(parent[GUARD_BYTES + i * PAGE_BYTES : GUARD_BYTES + (i + 1) * PAGE_BYTES] for i in range(2))
         primitive = KVIOPrimitiveURMA(regions, REMOTE_BYTES, config(args), max_io=CAPACITY)
-        original_call = primitive._call
+        original_ops = primitive._ops
         stats = primitive.registration_stats
         assert stats["logical_regions"] == 2 and stats["physical_mrs"] == 1, stats
         del regions, parent
@@ -445,7 +474,7 @@ def lifecycle(args, peer):
             def fail_close(*unused):
                 raise RuntimeError("injected close-call failure")
 
-            primitive._call = fail_close
+            primitive._ops = SimpleNamespace(aiv_destroy=fail_close)
             try:
                 primitive.close(synchronize=False)
             except RuntimeError as error:
@@ -458,9 +487,9 @@ def lifecycle(args, peer):
                 assert "closing" in str(error)
             else:
                 raise AssertionError("closing context accepted work")
-            primitive._call = original_call
+            primitive._ops = original_ops
         finally:
-            primitive._call = original_call
+            primitive._ops = original_ops
             primitive.close()
             primitive.close()
         del primitive

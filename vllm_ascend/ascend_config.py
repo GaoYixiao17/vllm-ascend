@@ -1479,6 +1479,9 @@ class SparseKVOffloadConfig:
     enabled: bool = False
     # MemFabric remains default; KVIO selects an native URMA transport.
     transfer_backend: Literal["memfabric", "kvio"] = "memfabric"
+    # One model path; the runtime owns registration, addressing and device IO.
+    kvio_runtime: Literal["ubc", "umc"] = "ubc"
+    kvio_runtime_config: dict = dataclasses.field(default_factory=dict)
     # Native A5 URMA: live token-none endpoint export and matching built artifacts.
     kvio_urma_endpoint: str = ""
     kvio_urma_library: str = ""
@@ -1527,16 +1530,21 @@ class SparseKVOffloadConfig:
     @model_validator(mode="after")
     def _validate_values(self):
         if self.transfer_backend == "kvio":
-            if not all((self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)):
+            if self.kvio_runtime == "ubc" and not all(
+                (self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)
+            ):
                 raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
-            if any(key < 0 or not value or "\0" in value for key, value in self.kvio_urma_devices.items()):
-                raise ValueError("Native KVIO device map requires nonnegative physical IDs and nonempty endpoint names")
-            if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
-                raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
-            if not 1 <= self.kvio_urma_window <= 16:
-                raise ValueError("Native KVIO in-flight window must be in [1, 16]")
+            if self.kvio_runtime == "ubc":
+                if any(key < 0 or not value or "\0" in value for key, value in self.kvio_urma_devices.items()):
+                    raise ValueError(
+                        "Native KVIO device map requires nonnegative physical IDs and nonempty endpoint names"
+                    )
+                if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
+                    raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
+                if not 1 <= self.kvio_urma_window <= 16:
+                    raise ValueError("Native KVIO in-flight window must be in [1, 16]")
             if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
-                raise ValueError("Native KVIO initially requires prefetch disabled")
+                raise ValueError("KVIO model currently requires prefetch disabled")
             if self.lookup_backend != "turbo_lookup":
                 raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
             if self.keep_device_kv_cache:

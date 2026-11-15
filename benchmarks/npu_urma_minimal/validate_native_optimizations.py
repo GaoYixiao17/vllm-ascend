@@ -322,7 +322,8 @@ def overlap(fixture):
         c0.record()
         graph.replay()
         c1.record()
-    original = fixture.backend.primitive._call
+    method = "gather_logical" if fixture.backend.primitive.logical_gather_enabled else "transfer"
+    original = getattr(fixture.backend.primitive, method)
 
     def timed_transfer(*args, **kwargs):
         g0.record()
@@ -330,14 +331,14 @@ def overlap(fixture):
         g1.record()
         return result
 
-    fixture.backend.primitive._call = timed_transfer
+    setattr(fixture.backend.primitive, method, timed_transfer)
     try:
         _, completed = manager.gather_kv_async(fixture.names[0], plan, plan.membership, consumer_plan=fixture.ready[0])
         torch.npu.current_stream().wait_event(completed)
         torch.npu.current_stream().wait_event(c1)
         torch.npu.synchronize()
     finally:
-        fixture.backend.primitive._call = original
+        setattr(fixture.backend.primitive, method, original)
     fixture.check(plan, layers=1)
     torch.testing.assert_close(out.cpu(), torch.full((256, 256), 256, dtype=torch.float16))
     intervals = {

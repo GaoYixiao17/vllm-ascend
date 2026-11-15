@@ -3,7 +3,7 @@
 This backend connects the existing KVIO device descriptor planner, demand
 Gather, historical tail-prefix initialization, and accepted-page writeback to
 real A5 AIV single-sided access to remote Host DRAM. It does not call NIDS,
-GetPutBatch/SendWait, CPU payload WR APIs, or the mock payload-copy kernel.
+the vendor UMC GetPutBatch/SendWait, CPU payload WR APIs, or the mock payload-copy kernel.
 The existing planner class is reused only to generate its device descriptor ABI.
 
 ## Supported initial scope
@@ -20,8 +20,10 @@ The existing planner class is reused only to generate its device descriptor ABI.
 The real A5 transport contract has passed four-row MTP descriptor and accepted
 writeback tests, including zero IO, TopK 2048 and speculative-page guards. This
 does not establish successful model generation or draft acceptance. The reduced
-GLM MTP model experiment is separate. Graph, multi-rank native transport,
-prefetch, full model Decode and model performance are not validated.
+GLM MTP model experiment is separate. Dedicated single-card Eager/Graph checks,
+including the companion library and fused Gather, are recorded in
+`torch_extension/README.md`. Those transport checks do not establish prefetch,
+full-model Decode correctness or model performance.
 Admission checks reject unsupported combinations.
 KVIO uses native URMA only. Legacy `kvio_mock` configurations are rejected.
 
@@ -43,8 +45,13 @@ A metadata label cannot convert an RTP endpoint into a supported CTP endpoint.
 
 ## Memory and stream ownership
 
-`runtime.cpp` exposes a C API loaded by `kvio_urma.py`, without a PyTorch C++ ABI
-dependency. The worker owns its RA context, remote imports, per-AIV QP/CQs,
+`runtime.cpp` exposes an internal C API without a PyTorch C++ ABI dependency.
+Python now calls the separately built [UBC companion library](torch_extension/README.md):
+`ubc_kv_ops` owns initialization and `ubc_kvio_ext` registers
+`torch.ops.kvio_ubc.npu_get_put_batch/npu_send_wait/npu_gather`.
+The companion extension depends on the target PyTorch/torch_npu ABI and uses
+`OpCommand` to enqueue native launches on the current NPU stream. There is no
+Python ctypes transport fallback. The worker owns its RA context, remote imports, per-AIV QP/CQs,
 NPU queue state, immutable GET/PUT argument blocks and descriptor registrations.
 Initialization and binding happen once. Submit only launches kernels onto the
 current PyTorch NPU stream; it does not read device descriptor counts on CPU,
@@ -338,10 +345,12 @@ not included in this integration.
 
 ## Experimental fused logical Gather
 
-`sparse_kv_offload_config.kvio_urma_fused_gather` defaults to `false`. Setting
-it to `true` requires rebuilding both the native library and kernel from this
-tree. The library enables the new entry points before capture; existing ABI4
-descriptor GET/PUT entry points and their SQ/CQ pipeline remain available.
+This section describes the low-level `KVIOPrimitiveURMA` experiment. Its fused
+entry points require matching native library and kernel builds. The unified
+model path now always submits through `ModelTransfer` and the common runtime;
+setting the legacy `kvio_urma_fused_gather` model option emits a warning and does
+not bypass that path. Existing ABI4 descriptor GET/PUT entry points and their
+SQ/CQ pipeline remain available.
 
 The fused path launches logical READ followed by a single completion publisher,
 instead of bind, transfer, finish and Triton finalize. READ derives each WQE
@@ -354,9 +363,10 @@ the two launches needed to publish ready routes and errors.
 IO counts, slots and sources stay device-resident and refresh on graph replay;
 scalar layer geometry and buffer addresses are captured as launch arguments.
 
-With this option, contiguous FP16/BF16/FP32 attention output uses one out-of-place
-copy/mask kernel. This preserves NaN-safe failure clearing and avoids a separate
-zero tensor. Other layouts/dtypes retain the existing Torch fallback.
+The associated low-level attention guard can handle contiguous FP16/BF16/FP32
+output with one out-of-place copy/mask kernel. The common model path retains its
+NaN-safe output guard; low-level fused measurements do not establish the new
+common model path's performance.
 
 The native operator, storage pool and model validation tools accept
 `--fused-gather`. Run identical hit/miss fixtures with and without this flag,

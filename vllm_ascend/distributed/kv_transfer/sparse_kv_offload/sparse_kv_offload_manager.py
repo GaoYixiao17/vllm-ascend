@@ -117,6 +117,8 @@ def _sparse_kv_ops():
 def allocate_kv_offload_topk_buffer_pair(
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
+    *,
+    model_allocation: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     decode_width = 1
     if vllm_config.speculative_config is not None:
@@ -144,7 +146,17 @@ def allocate_kv_offload_topk_buffer_pair(
     topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * cache_dtype.itemsize
     # NOTE make sure to allocate k+v together and split them after allocate.
     # Refer to the comment in empty_aligned_int8_cpu_tensors for reason.
-    topk_buffer_raw = torch.empty([topk_buffer_k_size_bytes + topk_buffer_v_size_bytes], dtype=torch.int8, device="npu")
+    size = topk_buffer_k_size_bytes + topk_buffer_v_size_bytes
+    manager = _SPARSE_KV_OFFLOAD_MANAGER
+    if (
+        model_allocation
+        and sparse_kv_offload_config.transfer_backend == "kvio"
+        and manager is not None
+        and manager.vllm_config is vllm_config
+    ):
+        topk_buffer_raw = manager.allocate_resident_backing(size)
+    else:
+        topk_buffer_raw = torch.empty(size, dtype=torch.int8, device="npu")
     topk_buffer_k = (
         topk_buffer_raw[:topk_buffer_k_size_bytes]
         .view(cache_dtype)
@@ -168,7 +180,8 @@ def allocate_kv_offload_topk_profile_buffers(
         raise RuntimeError("Sparse KV offload profile did not find any host-resident SFA KV cache layers.")
 
     buffers = [
-        allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
+        allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config, model_allocation=False)
+        for _ in range(num_offload_layers)
     ]
     if sparse_kv_offload_config.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
         names = [name for name, spec in kv_cache_spec.items() if getattr(spec, "store_on_host", False)]
@@ -352,18 +365,28 @@ def plan_sparse_kv_offload_memory(
     available_device_memory_bytes: int,
     dram_limit_bytes: int,
     keep_device_kv_cache: bool,
+    sparse_kv_offload_config: SparseKVOffloadConfig | None = None,
 ) -> SparseKVOffloadMemoryBudget:
     """Bound sparse KV offload blocks by NPU, DRAM, and active demand."""
     host_specs, device_specs = _split_host_device_kv_specs(kv_cache_spec)
     host_page_size_bytes = sum(spec.page_size_bytes for spec in host_specs)
     device_page_size_bytes = sum(spec.page_size_bytes for spec in device_specs)
+    # The upstream planner divides returned bytes by the original KV specs.
     total_page_size_bytes = host_page_size_bytes + device_page_size_bytes
+    # Compact UBC addressing retains offset and size for every remote plane
+    # block. Reserve both MLA planes (packed C8 uses only one) before profiling
+    # turns the remaining HBM into the final number of model blocks.
+    if (
+        getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "kvio"
+        and getattr(sparse_kv_offload_config, "kvio_runtime", "ubc") == "ubc"
+    ):
+        device_page_size_bytes += len(host_specs) * 2 * 2 * torch.int64.itemsize
 
     host_alignment_reserve_bytes = len(host_specs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
     usable_dram_bytes = max(dram_limit_bytes - host_alignment_reserve_bytes, 0)
     dram_limit_blocks = usable_dram_bytes // host_page_size_bytes
 
-    npu_page_size_bytes = total_page_size_bytes if keep_device_kv_cache else device_page_size_bytes
+    npu_page_size_bytes = device_page_size_bytes + (host_page_size_bytes if keep_device_kv_cache else 0)
     npu_limit_blocks = max(available_device_memory_bytes, 0) // npu_page_size_bytes
 
     max_blocks_per_request = max(
@@ -622,6 +645,9 @@ class SparseKVOffloadManager:
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
         self.native_storage = None
+        self._resident_arena = None
+        self._resident_arena_stride = 0
+        self._resident_arena_used = 0
         self.storage_backend = None
         self.transfer_backend = getattr(sparse_kv_offload_config, "transfer_backend", "memfabric")
         self.indexshare_prefetch = None
@@ -939,6 +965,29 @@ class SparseKVOffloadManager:
             self.k_caches_cpu.clear()
             self.v_caches_cpu.clear()
 
+    def allocate_resident_backing(self, size):
+        """Stable per-layer views of one MR, allocated before model binding."""
+        if size <= 0:
+            raise ValueError("Resident cache allocation must be nonempty")
+        if self._resident_arena is None:
+            layers = {
+                name
+                for group in self.kv_cache_config.kv_cache_groups
+                for name in group.layer_names
+                if "indexer" not in name
+            }
+            if not layers:
+                raise ValueError("No model layers available for the resident MR")
+            self._resident_arena_stride = size
+            self._resident_arena = torch.empty(len(layers) * size, dtype=torch.int8, device="npu")
+        if size != self._resident_arena_stride:
+            raise ValueError("Packed model resident cache requires uniform layer geometry")
+        start = self._resident_arena_used
+        if start + size > self._resident_arena.numel():
+            raise ValueError("Resident allocations exceed the configured model layers")
+        self._resident_arena_used += size
+        return self._resident_arena[start : start + size]
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -1030,7 +1079,7 @@ class SparseKVOffloadManager:
         self.gvas_v_bases: list[int] = []
         self.cpu_block_lens: list[tuple[int, int]] = []
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
-            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.model_storage import UrmaModelStorage
 
             if self.tp_size > 1:
                 # Broadcast geometry, never a process-local Host pointer. Each
@@ -1053,7 +1102,7 @@ class SparseKVOffloadManager:
                     self.v_caches_cpu = [
                         torch.empty(row[1], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_v)
                     ]
-            self.native_storage = NativeUrmaStorage(
+            self.native_storage = UrmaModelStorage(
                 self.offload_layer_names,
                 self.topk_buffers_k,
                 self.topk_buffers_v,

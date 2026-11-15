@@ -530,9 +530,9 @@ at::Tensor sfa_offload_meta(
                 "sfa_offload expects TND query and paged KV");
     TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= query.sym_size(0)),
                 "output_tokens must cover all TND query rows");
-    const bool packed = kv_cache.scalar_type() == at::kChar;
+    const bool packed = kv_cache.scalar_type() == at::kChar || kv_cache.scalar_type() == at::kFloat8_e4m3fn;
     TORCH_CHECK(packed || kv_cache.scalar_type() == at::kHalf || kv_cache.scalar_type() == at::kBFloat16,
-                "sfa_offload supports packed C8, FP16 and BF16 KV");
+                "sfa_offload supports packed INT8/FP8 E4M3FN, FP16 and BF16 KV");
     TORCH_CHECK((query.scalar_type() == at::kHalf || query.scalar_type() == at::kBFloat16) &&
                 host_kv_cache.scalar_type() == kv_cache.scalar_type(),
                 "sfa_offload requires FP16/BF16 query and matching Host KV dtype");

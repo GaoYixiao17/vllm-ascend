@@ -976,6 +976,7 @@ class TestNPUWorker(TestBase):
             available_device_memory_bytes=8192,
             dram_limit_bytes=4 * GiB_bytes,
             keep_device_kv_cache=True,
+            sparse_kv_offload_config=sparse_config,
         )
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")

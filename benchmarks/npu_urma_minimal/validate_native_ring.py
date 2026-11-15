@@ -10,13 +10,14 @@ import torch
 import torch_npu  # noqa: F401
 from native_validation import (
     CAPACITY,
+    GET_OPCODE,
     GUARD_BYTES,
     IO_BYTES,
     IO_COUNT,
     PAGE_BYTES,
+    PUT_OPCODE,
     REMOTE_BYTES,
     Peer,
-    call,
     check_completion,
     config,
     descriptors,
@@ -48,7 +49,7 @@ def main(args):
                     local[:, GUARD_BYTES : GUARD_BYTES + IO_BYTES].copy_(torch.from_numpy(payload))
                 descriptors(primitive, count)
                 stream.synchronize()
-                call(primitive._library.kvio_urma_submit, primitive._handle, stream.npu_stream, int(read))
+                primitive.transfer(GET_OPCODE if read else PUT_OPCODE)
                 stream.synchronize()
                 check_completion(primitive, count)
                 expected = np.full((IO_COUNT, PAGE_BYTES), 0xA5, dtype=np.uint8)
@@ -74,7 +75,7 @@ def main(args):
             stream.synchronize()
             batches = (16384 * args.aivs + IO_COUNT - 1) // IO_COUNT + 3
             for _ in range(batches):
-                call(primitive._library.kvio_urma_submit, primitive._handle, stream.npu_stream, int(read))
+                primitive.transfer(GET_OPCODE if read else PUT_OPCODE)
             stream.synchronize()
             check_completion(primitive, IO_COUNT)
             expected[:, GUARD_BYTES : GUARD_BYTES + IO_BYTES] = payload

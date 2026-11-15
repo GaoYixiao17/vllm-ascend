@@ -158,17 +158,27 @@ def _commit_writeback(
     BLOCK: tl.constexpr,
     RECORD_IO: tl.constexpr,
 ):
-    index = tl.arange(0, BLOCK)
     count = tl.load(io_nums)
-    active = (index < count) & (index < CAPACITY)
     success = tl.load(error_latch) == 0
-    state = tl.load(snapshot + index * 3, active, other=0)
-    size = tl.load(lengths + index, active, other=0)
-    tl.store(dirty + state, 0, active & success)
+    total_bytes = tl.full((), 0, tl.int64)
+    # Full-model writeback can contain thousands of states. Keep the live
+    # vector bounded instead of rounding the entire batch to an 8192-lane UB
+    # allocation. One owner accumulates counters; validation and TP agreement
+    # have already completed before this kernel may publish any clean state.
+    if success:
+        pending = tl.minimum(tl.maximum(count, 0), CAPACITY)
+        for chunk in range(tl.cdiv(pending, BLOCK)):
+            index = chunk * BLOCK + tl.arange(0, BLOCK)
+            active = index < pending
+            state = tl.load(snapshot + index * 3, active, other=0)
+            tl.store(dirty + state, 0, active)
+            if RECORD_IO:
+                size = tl.load(lengths + index, active, other=0)
+                total_bytes += tl.sum(size, 0)
     if RECORD_IO:
         tl.store(counters, tl.load(counters) + 1)
         tl.store(counters + 1, tl.load(counters + 1) + tl.where(success, count, 0))
-        tl.store(counters + 2, tl.load(counters + 2) + tl.where(success, tl.sum(size, 0), 0))
+        tl.store(counters + 2, tl.load(counters + 2) + total_bytes)
 
 
 def plan_writeback(
@@ -245,7 +255,7 @@ def validate_writeback(snapshot, tags, valid, dirty, host_blocks, workspace, err
 def commit_writeback(snapshot, dirty, workspace, error_latch, counters, *, record_io=True):
     """Publish local dirty state after the caller's complete group error check."""
     capacity = min(snapshot.shape[0], workspace.mr_ids.numel())
-    block = triton.next_power_of_2(capacity)
+    block = min(256, triton.next_power_of_2(capacity))
     _commit_writeback[(1,)](
         snapshot,
         dirty,

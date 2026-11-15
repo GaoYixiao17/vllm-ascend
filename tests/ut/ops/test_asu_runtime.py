@@ -332,3 +332,77 @@ def test_failure_diagnostic_write_cannot_mask_initiating_exception():
     error = RuntimeError("original transfer failure")
     obj._quarantine(error)
     assert obj._failure is error
+
+
+def test_umc_rejects_ubc_byte_base_instead_of_silently_addressing_another_pool():
+    ops = Ops()
+    obj = runtime.UmcRuntimeAdapter(17, ops_module=ops, tensor_ops=TensorOps(), capture_checker=lambda: False)
+    with pytest.raises(ValueError, match="remote_base_offset"):
+        obj.initialize(layout(), [torch.empty(128)], dict(remote_base_offset=4096))
+    assert not ops.registrations
+
+
+@pytest.mark.parametrize("failure", [None, "return_code", "exception"])
+def test_vendor_module_pins_registration_through_close_or_failed_init_and_gc(failure, monkeypatch):
+    import gc
+    import weakref
+    from types import ModuleType
+
+    ops = ModuleType("test_umc_persistent_singleton")
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+    calls = []
+    ops.ub_is_ready = lambda: False  # Failed/logically closed vendor state may report false.
+    ops.ub_get_resource_snapshot = lambda: dict(rdma_read_block_size=16, rdma_write_block_size=16)
+
+    def initialize(addresses, sizes):
+        calls.append((addresses, sizes))
+        # The lifetime anchor must exist before native MR publication can begin.
+        assert ops._vllm_ascend_umc_registration_owner._registered
+        if failure == "exception":
+            raise RuntimeError("partial native registration")
+        return 7 if failure == "return_code" else 0
+
+    ops.aiv_init = initialize
+    obj = runtime.UmcRuntimeAdapter(17, ops_module=ops, tensor_ops=TensorOps(), capture_checker=lambda: False)
+    region = torch.empty(128, dtype=torch.uint8)
+    owner_ref, region_ref = weakref.ref(obj), weakref.ref(region)
+    if failure is None:
+        binding = obj.initialize(layout(), [region])
+        # Reusing exactly the same owner/config is idempotent before close.
+        assert obj.initialize(layout(), [region]) is binding
+        obj.close()
+    else:
+        with pytest.raises(RuntimeError, match="failed|partial"):
+            obj.initialize(layout(), [region])
+        with pytest.raises(RuntimeError, match="poisoned"):
+            obj.initialize(layout(), [region])
+    del obj, region
+    gc.collect()
+    assert owner_ref() is ops._vllm_ascend_umc_registration_owner
+    assert region_ref() is owner_ref()._registered[0]
+    assert len(calls) == 1
+    replacement = runtime.UmcRuntimeAdapter(17, ops_module=ops, tensor_ops=TensorOps(), capture_checker=lambda: False)
+    with pytest.raises(RuntimeError, match="owned by another adapter"):
+        replacement.initialize(layout(), [torch.empty(128, dtype=torch.uint8)])
+    assert len(calls) == 1
+    assert ops._vllm_ascend_umc_registration_owner is owner_ref()
+
+
+def test_atomic_module_claim_rejects_competing_owner_before_native_init():
+    ops = Ops()
+    first = runtime.UmcRuntimeAdapter(17, ops_module=ops, tensor_ops=TensorOps(), capture_checker=lambda: False)
+    second = runtime.UmcRuntimeAdapter(18, ops_module=ops, tensor_ops=TensorOps(), capture_checker=lambda: False)
+    first_region, second_region = torch.empty(128, dtype=torch.uint8), torch.empty(128, dtype=torch.uint8)
+
+    # Simulate the second owner claiming between the first owner's early check
+    # and its final setdefault, without relying on nondeterministic threads.
+    def readiness():
+        ops._vllm_ascend_umc_registration_owner = second
+        second._registered = (second_region,)
+        return False
+
+    ops.ub_is_ready = readiness
+    with pytest.raises(RuntimeError, match="owned by another adapter"):
+        first.initialize(layout(), [first_region])
+    assert ops._vllm_ascend_umc_registration_owner is second
+    assert not ops.registrations

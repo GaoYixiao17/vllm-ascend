@@ -47,7 +47,7 @@ inline at::Tensor sfa_offload(
                 "sfa_offload requires contiguous mapped Host KV of the cache dtype");
     TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.size(0) == query.size(0),
                 "sfa_offload TopK must have shape [query_rows, topk]");
-    if (kv_cache.scalar_type() == at::kChar) {
+    if (kv_cache.scalar_type() == at::kChar || kv_cache.scalar_type() == at::kFloat8_e4m3fn) {
         TORCH_CHECK(!query_rope.has_value() && (compact || resident_indices) && resident_seq_lengths,
                     "packed C8 requires combined query and resident slot metadata");
         auto key = kv_cache.unsqueeze(2);
@@ -61,7 +61,7 @@ inline at::Tensor sfa_offload(
             membership_control_offset, output_tokens));
     }
     TORCH_CHECK(kv_cache.scalar_type() == at::kHalf || kv_cache.scalar_type() == at::kBFloat16,
-                "sfa_offload supports packed C8, FP16 and BF16 KV");
+                "sfa_offload supports packed INT8/FP8 E4M3FN, FP16 and BF16 KV");
     TORCH_CHECK(query_rope && kv_cache_rope && host_kv_cache_rope,
                 "C16 requires separate query and KV RoPE tensors");
     TORCH_CHECK(query.scalar_type() == kv_cache.scalar_type() &&

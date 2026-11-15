@@ -69,7 +69,7 @@ _GROUP_ERROR = -55
 class UrmaKVBackend:
     """Remote KV operations with a model binding or a standalone descriptor binding.
 
-    ``from_manager`` adopts native model storage through the UBC runtime. The
+    ``from_manager`` owns model scheduling independently of a runtime adapter. The
     standalone ``initialize`` path owns a dense snapshot directory and supports
     either runtime adapter. These bindings are exclusive and cannot be mixed.
 
@@ -83,6 +83,7 @@ class UrmaKVBackend:
     def __init__(self, runtime=None, *, stream_getter=None):
         self.runtime = runtime
         self.manager = None
+        self.model_storage = None
         self.binding = None
         self.layout = None
         self.directory = None
@@ -108,10 +109,10 @@ class UrmaKVBackend:
     @classmethod
     def from_manager(cls, manager):
         """Bind model scheduling to the same public URMA backend."""
-        from .ubc_runtime import UbcRuntimeAdapter
-
-        runtime = UbcRuntimeAdapter.from_model_storage(manager.native_storage)
-        backend = cls(runtime=runtime)
+        if manager.native_storage is None:
+            raise ValueError("URMA model backend requires storage")
+        backend = cls()
+        backend.model_storage = manager.native_storage
         backend.manager = manager
         backend._pending_blocks = False
         return backend
@@ -137,7 +138,7 @@ class UrmaKVBackend:
     def gather_plan(self, plan, layer_name, membership, ready_plan, purpose):
         manager = self._require_model()
         layer_index = manager._get_offload_layer_id(layer_name)
-        return self.runtime.model_storage.gather(
+        return self.model_storage.gather(
             layer_name,
             plan,
             membership,
@@ -150,7 +151,7 @@ class UrmaKVBackend:
 
     def prepare_tail_pages(self, layer_name, metadata):
         manager = self._require_model()
-        self.runtime.model_storage.prepare_native_tail_pages(layer_name, metadata, manager)
+        self.model_storage.prepare_tail_pages(layer_name, metadata, manager)
 
     def put_blocks(self, common, sampled):
         manager = self._require_model()
@@ -169,17 +170,17 @@ class UrmaKVBackend:
             manager.block_size,
         )
         if manager.tp_size == 1:
-            self.runtime.model_storage.writeback_completed_blocks(*arguments)
+            self.model_storage.writeback_completed_blocks(*arguments)
         else:
-            self.runtime.model_storage.submit_writeback(*arguments, write=manager.tp_rank == 0)
-            self.runtime.model_storage.validate_writeback(
+            self.model_storage.submit_writeback(*arguments, write=manager.tp_rank == 0)
+            self.model_storage.validate_writeback(
                 manager.tail_tags, manager.tail_valid, manager.tail_dirty, manager.tail_host_blocks
             )
 
     def commit_blocks(self):
         manager = self._require_model()
         if manager.tp_size > 1 and self._pending_blocks:
-            self.runtime.model_storage.finalize_writeback(manager.tail_dirty, record_io=manager.tp_rank == 0)
+            self.model_storage.finalize_writeback(manager.tail_dirty, record_io=manager.tp_rank == 0)
             self._pending_blocks = False
             return True
         return False
@@ -189,11 +190,11 @@ class UrmaKVBackend:
         if manager.tp_size == 1:
             if error is not None:
                 raise error
-            self.runtime.model_storage.check_step()
+            self.model_storage.check_step()
             return
         code = 0
         try:
-            code = self.runtime.model_storage.error_code()
+            code = self.model_storage.error_code()
         except Exception as exc:
             error = error or exc
         local = (code or (_GROUP_ERROR if error is not None else 0), str(error) if error is not None else None)
@@ -202,13 +203,14 @@ class UrmaKVBackend:
         failed = next((status for status in statuses if status[0]), None)
         if failed is not None:
             try:
-                self.runtime.model_storage.publish_group_error(failed[0])
+                self.model_storage.publish_group_error(failed[0])
             finally:
                 raise RuntimeError(f"KV storage TP{manager.tp_size} failed: {statuses}; rebuild the engine")
 
     @property
     def graph_supported(self):
-        return bool(getattr(self.runtime, "supports_graph", False))
+        owner = self.model_storage if self.manager is not None else self.runtime
+        return bool(getattr(owner, "supports_graph", False))
 
     def _current_stream(self, device):
         if self._stream_getter is not None:
@@ -216,13 +218,15 @@ class UrmaKVBackend:
         return torch.npu.current_stream(device) if device.type == "npu" else None
 
     def _require_host_boundary(self):
-        if self.runtime is not None and self.runtime.is_capturing():
+        if (self.runtime is not None and self.runtime.is_capturing()) or (
+            self.manager is not None and torch.npu.is_current_stream_capturing()
+        ):
             raise RuntimeError("ASU control operations must run outside Graph capture")
 
     def _require_idle(self, *, allow_capture=False, allow_pending=False):
         if not allow_capture:
             self._require_host_boundary()
-        elif self.runtime.is_capturing() and not self.graph_supported:
+        elif self.runtime is not None and self.runtime.is_capturing() and not self.graph_supported:
             raise RuntimeError("ASU runtime does not support Graph capture")
         if self._closed:
             raise RuntimeError("ASU backend is closed")
@@ -501,7 +505,7 @@ class UrmaKVBackend:
             if lease.directory is not self.directory or lease.revision != self.directory.revision:
                 raise RuntimeError("ASU graph has a stale directory lease; prepare and capture again")
             try:
-                self.runtime.replay(lease._graph)
+                self.runtime.replay(lease._graph, lease.completions)
             except Exception as error:
                 self._submission_error = error
                 self._pending = lease
@@ -558,7 +562,7 @@ class UrmaKVBackend:
                 # Keep ownership on failure so close can be retried.
                 self._require_host_boundary()
                 self._closing = True
-                self.runtime.close()
+                self.model_storage.close(unlink=False)
                 self._closed = True
                 return
             self._require_idle()
