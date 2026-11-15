@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""KVIO's shared workspace joins every prefetch caller, including failed launches."""
+"""Native model Gather preserves its caller stream and input lifetimes."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offl
 
 @pytest.mark.parametrize("purpose", ["demand", "hidden_state", "indexshare"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, failed):
+def test_model_gather_stays_on_caller_and_keeps_inputs_alive(purpose, failed):
     order = []
 
     class Stream:
@@ -55,7 +55,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
 
     @contextmanager
     def on_stream(stream):
-        assert stream is transfer
+        assert stream is caller
         order.append("enter")
         yield
         order.append("exit")
@@ -69,10 +69,11 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
                 manager.gather_kv("layer", plan, member, consumer_plan=private, purpose=purpose)
         else:
             assert manager.gather_kv("layer", plan, member, consumer_plan=private, purpose=purpose) is private
-    assert order[:3] == [f"{purpose}:record", "kvio:wait:" + purpose + ":event", "enter"]
-    assert order[-2:] == ["kvio:record", f"{purpose}:wait:kvio:event"]
+    assert order[:2] == ["enter", "gather"]
+    assert order[-2:] == [f"{purpose}:record", f"{purpose}:wait:{purpose}:event"]
+    assert not any("kvio" in event for event in order)
     for tensor in tensors:
-        tensor.record_stream.assert_called_once_with(transfer)
+        tensor.record_stream.assert_called_once_with(caller)
     manager.native_storage.gather.assert_called_once_with(
         "layer",
         plan,

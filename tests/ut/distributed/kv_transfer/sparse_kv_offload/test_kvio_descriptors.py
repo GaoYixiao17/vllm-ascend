@@ -17,10 +17,10 @@ def test_workspace_rejects_invalid_descriptor_capacity(capacity):
         create_workspace("cpu", capacity)
 
 
-def test_missing_urma_config_cannot_allocate_a_local_remote_pool():
+def test_missing_runtime_config_cannot_allocate_a_local_remote_pool():
     key = torch.empty(1, 8, 1, 4)
     value = torch.empty(1, 8, 1, 2)
-    with pytest.raises(ValueError, match="requires native URMA configuration"):
+    with pytest.raises(ValueError, match="requires a runtime configuration"):
         NativeUrmaStorage(["layer"], [key], [value], [key], [value], 1)
 
 

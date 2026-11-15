@@ -18,7 +18,10 @@ def descriptors():
         **run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/storage_plan.py"))
     )
     with patch.dict(sys.modules, {"vllm_ascend.distributed.kv_transfer.sparse_kv_offload.storage_plan": module}):
-        return run_path(str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_descriptors.py"))
+        return run_path(
+            str(ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_descriptors.py"),
+            run_name="vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_descriptors",
+        )
 
 
 def test_group_translation_reused_only_within_its_explicit_step_cache():

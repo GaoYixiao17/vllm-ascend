@@ -6,6 +6,9 @@ real A5 AIV single-sided access to remote Host DRAM. It does not call NIDS,
 the vendor UMC GetPutBatch/SendWait, CPU payload WR APIs, or the mock payload-copy kernel.
 The existing planner class is reused only to generate its device descriptor ABI.
 
+Architecture and the 2026-11-15 validation scope are summarized in the
+[KVIO architecture and UBC validation record](../../docs/source/developer_guide/Design_Documents/kvio_ubc_architecture_and_validation.md).
+
 ## Supported initial scope
 
 - Ascend950DT / CANN 9.1.0, UB_CTP, one dedicated live token-none Host segment.

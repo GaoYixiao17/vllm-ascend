@@ -54,7 +54,7 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
 
     @contextmanager
     def on_stream(stream):
-        assert stream is transfer
+        assert stream is caller
         yield
 
     manager.native_storage.check_step.side_effect = check
@@ -69,11 +69,11 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
                 manager.writeback_completed_blocks(SimpleNamespace(num_decodes=2), sampled)
         else:
             manager.writeback_completed_blocks(SimpleNamespace(num_decodes=2), sampled)
-    assert order[:4] == [("check", 1), ("caller", "record"), ("kvio", "wait", "caller"), ("put",)]
-    assert order[4:6] == [("kvio", "record"), ("caller", "wait", "kvio")]
+    assert order[:4] == [("check", 1), ("put",), ("caller", "record"), ("caller", "wait", "caller")]
+    assert not any(event[0] == "kvio" for event in order)
     assert checks == (1 if failure == "submission" else 2)
     assert manager.tail_writeback_done == (None if failure else "caller")
-    sampled.record_stream.assert_called_once_with(transfer)
+    sampled.record_stream.assert_called_once_with(caller)
     direct_copy.assert_not_called()
     manager.native_storage.writeback_completed_blocks.assert_called_once_with(
         manager.tail_tags,
