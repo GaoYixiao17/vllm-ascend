@@ -795,7 +795,7 @@ def install_online_audit(role, directory):
                 data_parallel_size=getattr(parallel, "data_parallel_size", 1),
             )
             manager = getattr(self, "offload_manager", None)
-            backend = getattr(manager, "kvio_backend", None)
+            backend = getattr(manager, "native_storage", None)
             if manager is not None and hasattr(manager, "_benchmark_prefetch_launches"):
                 audit["prefetch_audit"] = snapshot_prefetch(manager)
             if backend is not None:

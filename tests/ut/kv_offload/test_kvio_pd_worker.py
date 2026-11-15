@@ -119,7 +119,7 @@ def peers(request):
             destination[name][1] if len(destination[name]) > 1 else destination[name][0][..., :0],
         )
     )
-    manager = SimpleNamespace(offload_layer_names=NAMES, kvio_backend=backend)
+    manager = SimpleNamespace(offload_layer_names=NAMES, native_storage=backend)
     with (
         patch.object(module, "get_ip", return_value="127.0.0.1"),
         patch.object(module, "get_sparse_kv_offload_manager", return_value=manager),

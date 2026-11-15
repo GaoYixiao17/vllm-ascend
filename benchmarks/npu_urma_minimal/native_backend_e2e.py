@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Small real-Host-DRAM Gather/accepted-tail integration test (no model weights)."""
+
 import argparse
 import json
 import socket
@@ -10,7 +11,8 @@ from unittest.mock import patch
 
 import torch
 import torch_npu  # noqa: F401
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
 
 def exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_offsets, pages, page):
@@ -41,9 +43,10 @@ def exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_
     index = torch.arange(pages * page * 3, dtype=torch.int32).remainder(61).to(torch.int8)
     index = index.reshape(pages, page, 1, 3).to("npu")
     destination_index = torch.zeros_like(index)
-    manager = SimpleNamespace(offload_layer_names=[name], kvio_backend=backend)
-    with patch.object(pd, "get_ip", return_value="127.0.0.1"), patch.object(
-        pd, "get_sparse_kv_offload_manager", return_value=manager
+    manager = SimpleNamespace(offload_layer_names=[name], native_storage=backend)
+    with (
+        patch.object(pd, "get_ip", return_value="127.0.0.1"),
+        patch.object(pd, "get_sparse_kv_offload_manager", return_value=manager),
     ):
         consumer = pd.KVIOPDConsumerWorker(config, True, layout)
         producer = pd.KVIOPDProducerWorker(config, layout, "prefill")
@@ -148,7 +151,7 @@ def run(args):
                 remote_offset.append(offset)
                 expected_remote[offset : offset + size] = raw.numpy().tobytes()
                 offset += size
-            backend = KVIOBackend(
+            backend = NativeUrmaStorage(
                 ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1, native_config=config
             )
             try:

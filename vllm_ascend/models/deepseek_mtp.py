@@ -61,6 +61,9 @@ class AscendDeepSeekMTP(DeepSeekMTP):
             orig_to_new_prefix={"rot.": f"model.layers.{self.config.num_hidden_layers}.rot."},
         )
         loaded_weights = super().load_weights(weights_mapper.apply(weights))
+        # The loader maps a checkpoint's MTP-layer embedding to this shared
+        # parameter name. Module existence alone does not prove it was loaded.
+        self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_weights
         self._maybe_set_own_lm_head(loaded_weights)
         return loaded_weights
 

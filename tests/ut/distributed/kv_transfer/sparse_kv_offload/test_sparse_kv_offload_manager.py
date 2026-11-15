@@ -64,8 +64,8 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         manager = object.__new__(SparseKVOffloadManager)
         backend = MagicMock()
         backend.check_step.side_effect = RuntimeError("KVIO context is poisoned")
-        manager.kvio_backend = backend
-        manager.storage_pool = SimpleNamespace(check_step=backend.check_step)
+        manager.native_storage = backend
+        manager.storage_backend = SimpleNamespace(check_step=backend.check_step)
         manager.tp_size = 1
         # No tail state is initialized: failure must be checked before
         # generating or submitting accepted-page PUT descriptors.

@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import SparseKVOffloadManager
 
 CONTROL = 2080
@@ -34,9 +34,9 @@ class _SmallGraphCase:
         self.keys = [torch.zeros((POOLS, STRIDE, widths[0]), dtype=dtype, device="npu") for _ in self.names]
         self.values = [torch.zeros((POOLS, STRIDE, widths[1]), dtype=dtype, device="npu") for _ in self.names]
         hosts = [[torch.zeros((HOST_PAGES, PAGE, width), dtype=dtype) for _ in self.names] for width in widths]
-        self.backend = KVIOBackend(self.names, self.keys, self.values, *hosts, max_rows=ROWS)
+        self.backend = NativeUrmaStorage(self.names, self.keys, self.values, *hosts, max_rows=ROWS)
         self.manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-        self.manager.kvio_backend = self.backend
+        self.manager.native_storage = self.backend
         self.manager.kvio_stream = torch.npu.Stream()
         self.manager.offload_layer_names = self.names
         self.manager.layer_name_to_offload_id = {name: index for index, name in enumerate(self.names)}

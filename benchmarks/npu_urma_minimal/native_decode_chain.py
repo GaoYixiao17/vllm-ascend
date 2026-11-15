@@ -17,7 +17,7 @@ from native_validation import REMOTE_BYTES, Peer, config, emit
 
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import SparseKVOffloadManager
 from vllm_ascend.ops.triton.sparse_offload_plan import resident_plan_inputs
 from vllm_ascend.utils import enable_custom_op
@@ -90,7 +90,7 @@ def run_layout(args, peer, packed):
     host = [
         [torch.empty((TOKENS // PAGE, PAGE, 1, width), dtype=dtype, device="meta") for width in widths] for _ in names
     ]
-    backend = KVIOBackend(
+    backend = NativeUrmaStorage(
         names,
         [p[0] for p in local],
         [p[1] for p in local],

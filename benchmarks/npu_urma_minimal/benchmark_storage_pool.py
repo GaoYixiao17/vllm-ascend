@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Paired legacy-manager/new-pool Lookup + two-layer URMA Gather timing.
+"""Paired legacy-manager/direct-backend Lookup + two-layer URMA Gather timing.
 
 Reset and byte verification are outside timing. The supplied baseline source
 must be the original manager; both variants use identical transport artifacts.
@@ -31,6 +31,11 @@ def main(a):
     tree = ast.parse(source)
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SparseKVOffloadManager")
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("gather_kv", "_submit_kvio_gather")]
+    # Adapt the historical field name without altering baseline submission logic.
+    for method in methods:
+        for node in ast.walk(method):
+            if isinstance(node, ast.Attribute) and node.attr == "kvio_backend":
+                node.attr = "native_storage"
     namespace = dict(torch=torch, torch_npu=torch_npu)
     module = ast.Module(
         body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *methods],
@@ -39,9 +44,9 @@ def main(a):
     exec(compile(ast.fix_missing_locations(module), str(a.baseline), "exec"), namespace)
     f = Fixture(a)
     managers = {}
-    for variant in ("legacy", "storage_pool"):
+    for variant in ("legacy", "storage_backend"):
         m = object.__new__(SparseKVOffloadManager)
-        m.kvio_backend, m.storage_pool, m.kvio_stream = f.backend, None, torch.npu.Stream()
+        m.native_storage, m.storage_backend, m.kvio_stream = f.backend, None, torch.npu.Stream()
         m.topk_buffers_k, m.topk_buffers_v = f.keys, f.values
         m.max_num_topk_rows, m.lookup_backend, m.block_size = f.rows, "turbo_lookup", PAGE
         m._get_offload_layer_id = f.names.index
@@ -49,13 +54,13 @@ def main(a):
             for name in ("gather_kv", "_submit_kvio_gather"):
                 setattr(m, name, MethodType(namespace[name], m))
         else:
-            m._get_storage_pool()
+            m._get_storage_backend()
         managers[variant] = m
     records = []
     try:
         for rate in (0.0, 0.9, 1.0):
             for repeat in range(2):
-                order = ("legacy", "storage_pool") if repeat == 0 else ("storage_pool", "legacy")
+                order = ("legacy", "storage_backend") if repeat == 0 else ("storage_backend", "legacy")
                 for variant in order:
                     m = managers[variant]
                     samples, host_samples = [], []
@@ -99,6 +104,7 @@ def main(a):
             baseline_sha256=hashlib.sha256(source.encode()).hexdigest(),
             aivs=a.aivs,
             window=a.window,
+            fused_gather=a.fused_gather,
             warmup=a.warmup,
             records=records,
             status="PASS",
@@ -116,6 +122,7 @@ if __name__ == "__main__":
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--rows", type=int, default=4)
     p.add_argument("--aivs", type=int, default=64)
+    p.add_argument("--fused-gather", action="store_true", help="Use experimental two-launch logical URMA Gather")
     p.add_argument("--window", type=int, default=16)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--samples", type=int, default=20)

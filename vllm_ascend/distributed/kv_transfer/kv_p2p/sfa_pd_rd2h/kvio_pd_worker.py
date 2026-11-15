@@ -286,7 +286,7 @@ class KVIOPDConsumerWorker(_ParallelWorker):
             if self._receiver is not None:
                 raise RuntimeError("KVIO P/D caches are already registered")
             self.offload_manager = get_sparse_kv_offload_manager()
-            backend = getattr(self.offload_manager, "kvio_backend", None)
+            backend = getattr(self.offload_manager, "native_storage", None)
             if backend is None:
                 raise RuntimeError("KVIO P/D consumer requires a registered KVIO backend")
             main = {name: backend.remote_caches(name) for name in self.offload_manager.offload_layer_names}
@@ -703,7 +703,7 @@ class KVIOPDConsumerWorker(_ParallelWorker):
             self._cancel({state.internal_id for state in self._requests.values()})
         if self._receiver is not None:
             self._receiver.stop()
-        native = getattr(getattr(getattr(self, "offload_manager", None), "kvio_backend", None), "native", False)
+        native = getattr(getattr(getattr(self, "offload_manager", None), "native_storage", None), "native", False)
         if self.tp_size > 1 or native:
             with self._lock:
                 if not self._backend_closed:
@@ -711,7 +711,7 @@ class KVIOPDConsumerWorker(_ParallelWorker):
                     # Shutdown must not wait for another TP rank to exit.
                     self._components.clear()
                     manager = getattr(self, "offload_manager", None)
-                    close = getattr(manager, "close_storage_pool", None)
+                    close = getattr(manager, "close_storage_backend", None)
                     if close is not None:
                         close()
                     self._backend_closed = True

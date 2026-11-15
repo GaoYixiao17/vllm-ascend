@@ -47,13 +47,13 @@ def main(a):
     try:
         for backend in ("urma", "memfabric") if a.backend == "both" else (a.backend,):
             m = object.__new__(SparseKVOffloadManager)
-            m.kvio_backend = f.backend if backend == "urma" else None
-            m.storage_pool, m.kvio_stream = None, torch.npu.Stream()
+            m.native_storage = f.backend if backend == "urma" else None
+            m.storage_backend, m.kvio_stream = None, torch.npu.Stream()
             m.topk_buffers_k, m.topk_buffers_v = f.keys, f.values
             m.max_num_topk_rows, m.lookup_backend, m.block_size, m.tp_size = f.rows, "turbo_lookup", PAGE, 1
             m._get_offload_layer_id = f.names.index
             m.get_fused_overlap_cpu_kv_inputs = lambda name: mapped[f.names.index(name)]
-            pool = m._get_storage_pool()
+            pool = m._get_storage_backend()
             pools.append(pool)
 
             def run(m=m):
@@ -152,5 +152,6 @@ if __name__ == "__main__":
     p.add_argument("--backend", choices=("both", "urma", "memfabric"), default="both")
     p.add_argument("--rows", type=int, default=4)
     p.add_argument("--aivs", type=int, default=2)
+    p.add_argument("--fused-gather", action="store_true", help="Use experimental two-launch logical URMA Gather")
     p.add_argument("--window", type=int, default=16)
     main(p.parse_args())

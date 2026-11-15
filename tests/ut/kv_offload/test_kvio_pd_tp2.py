@@ -106,7 +106,7 @@ def peers(request):
             destinations[0][name][1] if len(destinations[0][name]) > 1 else destinations[0][name][0][..., :0],
         )
     )
-    manager = SimpleNamespace(offload_layer_names=NAMES, kvio_backend=backend)
+    manager = SimpleNamespace(offload_layer_names=NAMES, native_storage=backend)
     groups = [_Group(size), _Group(size)]
     producers, consumers = [], []
     with (
@@ -417,12 +417,12 @@ def test_tp2_shutdown_stops_receiver_before_releasing_views_and_closes_once(shut
         events.append("close")
 
     worker._receiver = SimpleNamespace(stop=Mock(side_effect=stop))
-    worker.offload_manager = SimpleNamespace(close_storage_pool=Mock(side_effect=close))
+    worker.offload_manager = SimpleNamespace(close_storage_backend=Mock(side_effect=close))
     worker.shutdown()
     # Receiver.stop is itself idempotent; backend cleanup must execute only once.
     worker._receiver.stop.side_effect = None
     worker.shutdown()
-    worker.offload_manager.close_storage_pool.assert_called_once_with()
+    worker.offload_manager.close_storage_backend.assert_called_once_with()
     assert events == ["stop", "close"]
 
 
@@ -430,7 +430,7 @@ def test_tp2_shutdown_propagates_backend_failure_and_allows_retry(shutdown_worke
     worker = shutdown_worker
     worker._receiver = SimpleNamespace(stop=Mock())
     close = Mock(side_effect=[BufferError("borrowed mapping view"), None])
-    worker.offload_manager = SimpleNamespace(close_storage_pool=close)
+    worker.offload_manager = SimpleNamespace(close_storage_backend=close)
     with pytest.raises(BufferError, match="borrowed mapping view"):
         worker.shutdown()
     assert not worker._backend_closed
@@ -442,14 +442,14 @@ def test_tp2_shutdown_propagates_backend_failure_and_allows_retry(shutdown_worke
 def test_tp2_shutdown_preserves_mapping_when_receiver_cannot_stop(shutdown_worker):
     worker = shutdown_worker
     worker._receiver = SimpleNamespace(stop=Mock(side_effect=[RuntimeError("receiver still copying"), None]))
-    worker.offload_manager = SimpleNamespace(close_storage_pool=Mock())
+    worker.offload_manager = SimpleNamespace(close_storage_backend=Mock())
     with pytest.raises(RuntimeError, match="receiver still copying"):
         worker.shutdown()
     assert worker._components
-    worker.offload_manager.close_storage_pool.assert_not_called()
+    worker.offload_manager.close_storage_backend.assert_not_called()
     worker.shutdown()
     assert not worker._components
-    worker.offload_manager.close_storage_pool.assert_called_once_with()
+    worker.offload_manager.close_storage_backend.assert_called_once_with()
 
 
 @pytest.mark.parametrize("manager", [None, SimpleNamespace()])
@@ -465,8 +465,8 @@ def test_tp1_shutdown_retains_existing_backend_ownership(shutdown_worker):
     worker = shutdown_worker
     worker.tp_size = 1
     worker._receiver = SimpleNamespace(stop=Mock())
-    worker.offload_manager = SimpleNamespace(close_storage_pool=Mock())
+    worker.offload_manager = SimpleNamespace(close_storage_backend=Mock())
     worker.shutdown()
     worker._receiver.stop.assert_called_once_with()
     assert worker._components
-    worker.offload_manager.close_storage_pool.assert_not_called()
+    worker.offload_manager.close_storage_backend.assert_not_called()

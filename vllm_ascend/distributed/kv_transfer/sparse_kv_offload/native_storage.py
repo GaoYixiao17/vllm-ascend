@@ -55,7 +55,7 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
         rows
         * (
             TOPK * 2 * torch.int64.itemsize
-            + 2096 * torch.int16.itemsize
+            + (_COMPACT_PLAN_CONTROL + _PLAN_HEADER_WORDS) * torch.int16.itemsize
             + 4 * (torch.int64.itemsize + torch.int32.itemsize)
         )
         + 20
@@ -68,8 +68,7 @@ def estimate_workspace_bytes(rows: int, layers: int, pools: int) -> int:
 def _serialize_native(function):
     @wraps(function)
     def wrapped(self, *args, **kwargs):
-        scope = self.primitive.transaction()
-        with scope:
+        with self.primitive.transaction():
             try:
                 return function(self, *args, **kwargs)
             except Exception:
@@ -90,7 +89,7 @@ class _LayerStorage:
     value_mr_id: int
 
 
-class KVIOBackend:
+class NativeUrmaStorage:
     """Own stable local MR IDs and one serial Gather workspace per worker."""
 
     def __init__(
@@ -274,6 +273,10 @@ class KVIOBackend:
         check_step still rejects the complete failed forward on the host.
         """
         self._require_open()
+        if getattr(self.primitive, "logical_gather_enabled", False):
+            from vllm_ascend.ops.triton.kvio_graph import guard_attention_output
+
+            return guard_attention_output(output, self.error_latch)
         return torch.where(self.error_latch.view(()) == 0, output, torch.zeros_like(output))
 
     def host_metadata(self, layer_name: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -348,7 +351,7 @@ class KVIOBackend:
             raise ValueError("KVIO consumer plan must not alias membership")
         purpose_index = _GATHER_PURPOSES.index(purpose)
         counters = self.device_counters if purpose_index == 0 else self.prefetch_counters[purpose_index - 1]
-        self.primitive.plan(
+        arguments = (
             plan.topk,
             membership,
             plan.common_inputs.stable_prefix_lens,
@@ -361,11 +364,17 @@ class KVIOBackend:
             page_size,
             plan.control_offset,
             _GATHER_CORES,
+        )
+        options = dict(
             key_mr_id=layer.key_mr_id,
             value_mr_id=layer.value_mr_id,
             miss_ranks=getattr(plan, "miss_ranks", None),
             logical_cache=getattr(plan, "storage_logical_cache", None),
         )
+        if getattr(self.primitive, "logical_gather_enabled", False):
+            self.primitive.gather_logical(*arguments, **options, physical_table=plan.block_table, counters=counters)
+            return ready
+        self.primitive.plan(*arguments, **options)
         if not self.primitive.direct:
             self._latch_submission_error()
         self.primitive.transfer()

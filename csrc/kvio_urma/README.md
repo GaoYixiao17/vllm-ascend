@@ -25,6 +25,22 @@ prefetch, full model Decode and model performance are not validated.
 Admission checks reject unsupported combinations.
 KVIO uses native URMA only. Legacy `kvio_mock` configurations are rejected.
 
+### CTP endpoint admission
+
+The native queue/wire implementation is CTP-only. Initialization requires a
+local CTP-capable priority; it never falls back to RTP. The imported transport
+type remains ABI4's value 1, checked against the SDK's `URMA_CTP` enum at build.
+New single-peer endpoint files should explicitly include `transport: UB_CTP`
+and may include `tp_type: 1`. These declarations must agree. Explicit RTP,
+unknown/empty declarations and duplicate fields are rejected before RA/QP
+creation. This is the existing limited exporter format, not a general YAML parser.
+
+Older files containing only `cluster.protocol: UB_PROTO` (or no transport
+declaration) retain the CTP default and log `endpoint_protocol=legacy-default`.
+That preserves existing ABI behavior; opaque exported keys do not attest to the
+peer protocol. Verify the exporter actually uses CTP before adding a declaration.
+A metadata label cannot convert an RTP endpoint into a supported CTP endpoint.
+
 ## Memory and stream ownership
 
 `runtime.cpp` exposes a C API loaded by `kvio_urma.py`, without a PyTorch C++ ABI
@@ -52,6 +68,68 @@ and streams using a lock and stream events. Caller cache tensors and workspaces
 stay alive until device drain and QP teardown. Native close never calls
 aclInit/aclFinalize/aclrtResetDevice on the caller's ACL runtime. A failed close
 retains ownership for an explicit retry.
+
+A device polling timeout (`-55`) poisons the context but does not cancel posted
+WQEs. Kernel/stream completion alone does not establish that the NIC has stopped
+accessing the registered buffers. Close drains the device, destroys every local
+QP, then unregisters memory. QP destruction failure preserves registrations for
+retry. The remaining acceptance requirement is to establish, for the deployed
+SDK/provider, that successful `RaCtxQpDestroy` quiesces all outstanding DMA before
+returning. Until then, timeout recovery is not proven safe for buffer reuse.
+
+### Timeout acceptance without network disruption
+
+Run after the model experiments have released the reserved device, in a separate
+client process with its own RA/QPs, dedicated Host exporter, and small disposable
+MRs. Do not inject into the model's process, borrowed RA service, endpoint, or
+remote segment. Keep production library/kernel artifacts unchanged. Do not reset
+a device, stop an HCCP service, modify a route/port, or kill/unregister the exporter.
+Pausing the exporter process does not reliably stall RNIC-serviced memory access.
+
+The bounded, non-network experiment can validate software timeout handling:
+
+1. In separate test artifacts, preserve the real CQ address and direct only the
+   test kernel's CQ polling address to retained scratch memory containing an
+   explicitly not-ready owner phase. Issue a bounded batch through the actual
+   QP/SQ. Observe `-55`, a sticky failure, and sanitized ready routes. Do not use
+   an invalid address, alter live CQ contents, or alter the real provider mapping.
+   Correct scratch owner phases are required across ring wrap; zero-filled CQ
+   memory is not universally a not-ready fixture.
+2. Inspect/drain the real CQ with a separate bounded test-only verifier, keeping
+   all MR buffers, real queues, scratch CQ and the exporter alive. Account for
+   every issued WQE and check CQ error status. A software producer/consumer gap
+   against the scratch CQ is not evidence of outstanding hardware DMA. If real
+   completions cannot be accounted for, stop with resources retained; do not
+   unregister/reuse memory or force process exit to turn the run into a PASS.
+3. After all issued WQEs have real successful completions, verify normal close
+   order. A process-local test interposer may reject one `RaCtxQpDestroy` call
+   without invoking the provider; check that MR unregister is not reached and a
+   retry succeeds. This tests ownership/error handling after a drained timeout,
+   not cancellation of outstanding DMA. Repeat READ/WRITE, ring wrap and 1/64 AIV.
+
+A small poll budget against the real CQ is another possible software-timeout
+test, but may never time out on a healthy link. Neither method creates a real
+link failure. No existing acceptance script performs the scratch-CQ fault; this
+recipe requires isolated test artifacts, not a production fault-injection switch.
+
+For the separate outstanding-DMA teardown acceptance, first obtain the deployed
+SDK/provider contract for successful `RaCtxQpDestroy`: does it stop both local
+DMA and already-issued remote accesses before return, and what retry/cancel
+procedure applies after timeout? An explicitly supported, context-scoped fault
+or cancellation API would allow testing without modifying shared networking.
+Until that contract exists, keep **real disconnect/outstanding-DMA quiesce and
+safe buffer reuse after timeout pending**. Do not run production close through
+MR unregister while DMA ownership is unknown. Retain the process and exporter
+allocations until all real WQEs complete or a documented recovery establishes
+quiescence; an OS process kill is not a demonstrated substitute.
+
+Once the contract authorizes outstanding-work teardown, use retained buffers
+and a test interposer that stops before MR unregister to observe canaries after
+QP destruction. Check READ destinations and WRITE targets at stated intervals,
+record actual CQ/SQ state, SDK/provider versions, destroy results and MR teardown
+order. A quiet finite observation window only establishes "no late mutation
+observed"; it cannot prove the provider guarantee or justify freeing an unknown
+DMA target. Confirm HCCL coexistence separately after the isolated case passes.
 
 KV buffers are registered directly. `aclrtMemGetAddressRange` identifies each
 underlying allocation, and the worker registers that complete allocation with
@@ -237,10 +315,12 @@ These are synthetic eager KV/attention-chain checks. They do not run a model
 scheduler, real weights, token generation, multi-rank communication or Graph,
 and do not establish full GLM Decode correctness or TPOT.
 
-## Shared storage pool integration
+## Shared storage backend integration
 
-The manager and prefetch scheduler submit Gather and block PUT through a shared
-`KVStoragePool`. URMA and mapped MemFabric retain separate data movement kernels.
+The manager and prefetch scheduler submit Gather and block PUT directly through
+`UrmaKVBackend` or `MemFabricMappedBackend`. Shared submission functions preserve
+stream ordering and tensor lifetime without a separate storage pool object.
+URMA and mapped MemFabric retain separate data movement kernels.
 The default MemFabric fused attention path remains available; explicit
 `attention_backend="gather_sfa"` selects mapped Gather plus resident SFA.
 
@@ -255,3 +335,32 @@ polling kernel. CPU contracts and controller preparation are regression checks,
 not evidence of full-model or serial TP8 Prefill/Decode acceptance. Local
 Prefill registration and offline checkpoint/resume remain experimental and are
 not included in this integration.
+
+## Experimental fused logical Gather
+
+`sparse_kv_offload_config.kvio_urma_fused_gather` defaults to `false`. Setting
+it to `true` requires rebuilding both the native library and kernel from this
+tree. The library enables the new entry points before capture; existing ABI4
+descriptor GET/PUT entry points and their SQ/CQ pipeline remain available.
+
+The fused path launches logical READ followed by a single completion publisher,
+instead of bind, transfer, finish and Triton finalize. READ derives each WQE
+address directly from the shared logical slot/source plan. The publisher joins
+all transfer AIVs through the stream launch dependency, copies ready routes,
+merges sticky errors, updates counters and invalidates failed routes. It never
+uses a spin barrier between AIV blocks. Ready buffers require 32-byte alignment.
+Zero-IO plans skip queue initialization and status scans, while still executing
+the two launches needed to publish ready routes and errors.
+IO counts, slots and sources stay device-resident and refresh on graph replay;
+scalar layer geometry and buffer addresses are captured as launch arguments.
+
+With this option, contiguous FP16/BF16/FP32 attention output uses one out-of-place
+copy/mask kernel. This preserves NaN-safe failure clearing and avoids a separate
+zero tensor. Other layouts/dtypes retain the existing Torch fallback.
+
+The native operator, storage pool and model validation tools accept
+`--fused-gather`. Run identical hit/miss fixtures with and without this flag,
+using matching artifacts, before enabling it in a model. CPU queue emulation
+checks logic only; it does not establish device cache ordering, Graph replay,
+cross-machine correctness or a latency improvement. Those remain hardware
+acceptance requirements, and the option stays disabled by default.

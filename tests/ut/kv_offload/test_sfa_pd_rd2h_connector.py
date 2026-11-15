@@ -1453,6 +1453,6 @@ def test_consumer_shutdown_stops_receiver_before_storage_drain():
     worker = object.__new__(SFAPDRD2HConsumerWorker)
     order = []
     worker._mf_read_thread = SimpleNamespace(stop=lambda: order.append("receiver_stopped"))
-    worker.offload_manager = SimpleNamespace(close_storage_pool=lambda: order.append("storage_drained"))
+    worker.offload_manager = SimpleNamespace(close_storage_backend=lambda: order.append("storage_drained"))
     worker.shutdown()
     assert order == ["receiver_stopped", "storage_drained"]

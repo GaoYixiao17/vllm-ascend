@@ -32,7 +32,7 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
     manager.lookup_backend, manager.max_num_topk_rows = "turbo_lookup", 4
     manager.topk_buffers_k, manager.topk_buffers_v = [torch.empty(1)], [torch.empty(0)]
     manager.kvio_stream = transfer
-    manager.kvio_backend = MagicMock()
+    manager.native_storage = MagicMock()
     manager.tp_size, manager.block_size = 1, 128
     manager.tail_writeback_done = None
     for name in ("tags", "valid", "dirty", "request_pools", "host_blocks", "confirmed"):
@@ -57,8 +57,8 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
         assert stream is transfer
         yield
 
-    manager.kvio_backend.check_step.side_effect = check
-    manager.kvio_backend.writeback_completed_blocks.side_effect = put
+    manager.native_storage.check_step.side_effect = check
+    manager.native_storage.writeback_completed_blocks.side_effect = put
     with (
         patch.object(module.torch_npu.npu, "current_stream", return_value=caller),
         patch.object(module.torch_npu.npu, "stream", side_effect=on_stream),
@@ -75,7 +75,7 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
     assert manager.tail_writeback_done == (None if failure else "caller")
     sampled.record_stream.assert_called_once_with(transfer)
     direct_copy.assert_not_called()
-    manager.kvio_backend.writeback_completed_blocks.assert_called_once_with(
+    manager.native_storage.writeback_completed_blocks.assert_called_once_with(
         manager.tail_tags,
         manager.tail_valid,
         manager.tail_dirty,
@@ -90,7 +90,7 @@ def test_accepted_put_joins_shared_stream_and_rejects_before_publication(failure
 
 def test_memfabric_accepted_tail_keeps_existing_copy_and_visibility_join():
     manager = object.__new__(module.SparseKVOffloadManager)
-    manager.kvio_backend = None
+    manager.native_storage = None
     manager.tp_size, manager.tp_rank, manager.block_size = 2, 0, 128
     manager.tp_group, manager.tail_visibility = MagicMock(), object()
     for name in ("addresses", "tags", "valid", "dirty", "request_pools", "host_blocks", "confirmed"):

@@ -17,7 +17,7 @@
   [manager](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py)、
   [prefetch](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py)、
   [Lookup](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_plan_backend.py)、
-  [KVIO backend](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_backend.py)。
+  [KVIO backend](../../../vllm_ascend/distributed/kv_transfer/sparse_kv_offload/native_storage.py)。
 - API 依据：[官方 npugraph_ex 多流说明](https://github.com/Ascend/torchair/blob/master/docs/zh/npugraph_ex/advanced/multi_stream.md)。
   本轮不混用 GE 图内 stream API，不增加控核配置。
 
@@ -396,7 +396,7 @@ flowchart LR
 
 | 状态 | 内容 | 文件 |
 | --- | --- | --- |
-| 已实现 | caller-private ready、三类设备计数，额外计数常驻内存 32 B | `kvio_backend.py` |
+| 已实现 | caller-private ready、三类设备计数，额外计数常驻内存 32 B | `native_storage.py` |
 | 已实现 | KVIO 分支初始化两类预取；统一串行 Gather，finally 回传完成事件 | `sparse_kv_offload_manager.py` |
 | 已实现 | 预取分支经 manager 提交，保留独立输出与既有事件 | `dsa_prefetch.py` |
 | 已实现 | leader demand 补读、follower 直接消费已完成私有 ready | `sfa_kv_offload.py` |

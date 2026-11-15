@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_operator.h"
 #include "transport.hpp"
+#define KVIO_GATHER_INLINE __aicore__ inline
+#include "gather.hpp"
 #include "wire.hpp"
 using namespace AscendC;
 using namespace native_urma;
@@ -8,22 +10,36 @@ using namespace minimal_urma;
 __aicore__ inline void flush(__gm__ uint32_t* pointer) {
   GlobalTensor<uint32_t> gm;
   gm.SetGlobalBuffer(pointer, 1);
-  DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
-                           DcciDst::CACHELINE_OUT>(gm);
+  DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(gm);
 }
-extern "C" __global__ __aicore__ void kvio_urma_transfer_v4(GM_ADDR params) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  auto p = reinterpret_cast<__gm__ const Params*>(params);
+template <bool Logical>
+__aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather) {
   const uint32_t lane = GetBlockIdx();
   if (lane >= p->lanes) return;
-  auto error = reinterpret_cast<__gm__ int32_t*>(p->error);
-  auto latch = reinterpret_cast<__gm__ const int32_t*>(p->latch);
-  auto count = reinterpret_cast<__gm__ const int64_t*>(p->count);
   auto q = reinterpret_cast<__gm__ Queue*>(p->queues) + lane;
-  const int64_t n = count[0];
+  auto error =
+      Logical ? reinterpret_cast<__gm__ int32_t*>(&q->reserved[0]) : reinterpret_cast<__gm__ int32_t*>(p->error);
+  auto latch = reinterpret_cast<__gm__ const int32_t*>(p->latch);
+  auto count = reinterpret_cast<__gm__ const int64_t*>(Logical ? gather.logical_io : p->count);
+  int64_t n = count[0];
+  if constexpr (Logical) {
+    // An all-hit plan has no queue work. Completion publishes its routes and
+    // checks logical/sticky errors without scanning stale per-lane status.
+    if (!n && !count[1] && !*latch &&
+        !*reinterpret_cast<__gm__ const int32_t*>(gather.logical_error) &&
+        p->window && p->window <= kMaxWindow) return;
+    // Status and sequence share a line. Refresh it before a partial status
+    // write so a reassigned physical AIV cannot write back an old sequence.
+    flush(reinterpret_cast<__gm__ uint32_t*>(q));
+    const uint64_t planes = gather.value_bytes ? 2 : 1;
+    *error = gather_plan_error(gather, n, count[1], *reinterpret_cast<__gm__ const int32_t*>(gather.logical_error),
+                               *latch, p->capacity);
+    flush(reinterpret_cast<__gm__ uint32_t*>(error));
+    if (*error || *latch) return;
+    n *= planes;
+  }
   if (*error || *latch) return;
-  if (n < 0 || uint64_t(n) > p->capacity || count[1] || !p->window ||
-      p->window > kMaxWindow) {
+  if (n < 0 || uint64_t(n) > p->capacity || count[1] || !p->window || p->window > kMaxWindow) {
     *error = -54;
     flush(reinterpret_cast<__gm__ uint32_t*>(error));
     return;
@@ -53,8 +69,26 @@ extern "C" __global__ __aicore__ void kvio_urma_transfer_v4(GM_ADDR params) {
     // request still asks for a CQE. A normal block PUT occupies one WQE;
     // only oversized snapshot uploads are split at the WRITE size limit.
     while (posted < p->window && index < uint64_t(n)) {
-      const int64_t mr = ids[index], offset = offsets[index];
-      const int64_t bytes = lengths[index], remote = remotes[index];
+      int64_t mr, offset, bytes, remote;
+      if constexpr (Logical) {
+        const uint32_t item = gather.value_bytes ? index / 2 : index;
+        auto slots = reinterpret_cast<__gm__ const int64_t*>(gather.slots);
+        auto sources = reinterpret_cast<__gm__ const int64_t*>(gather.sources);
+        const auto descriptor = gather_descriptor(gather, index, slots[item], sources[item]);
+        if (descriptor.error) {
+          *error = descriptor.error;
+          break;
+        }
+        mr = descriptor.mr;
+        offset = descriptor.offset;
+        bytes = descriptor.bytes;
+        remote = descriptor.remote;
+      } else {
+        mr = ids[index];
+        offset = offsets[index];
+        bytes = lengths[index];
+        remote = remotes[index];
+      }
       if (mr < 0 || uint64_t(mr) >= p->region_count || offset < 0 ||
           remote < 0 || bytes <= 0 || uint64_t(bytes) > regions[mr].bytes ||
           uint64_t(offset) > regions[mr].bytes - uint64_t(bytes) ||
@@ -138,6 +172,10 @@ extern "C" __global__ __aicore__ void kvio_urma_transfer_v4(GM_ADDR params) {
   flush(reinterpret_cast<__gm__ uint32_t*>(q));
   flush(reinterpret_cast<__gm__ uint32_t*>(error));
 }
+extern "C" __global__ __aicore__ void kvio_urma_transfer_v4(GM_ADDR params) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  transfer<false>(reinterpret_cast<__gm__ const Params*>(params), GatherCall{});
+}
 extern "C" __global__ __aicore__ void kvio_urma_finish_v4(GM_ADDR params) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   if (GetBlockIdx()) return;
@@ -155,3 +193,102 @@ extern "C" __global__ __aicore__ void kvio_urma_finish_v4(GM_ADDR params) {
   flush(reinterpret_cast<__gm__ uint32_t*>(error));
   flush(reinterpret_cast<__gm__ uint32_t*>(wait));
 }
+
+// Scalar launch arguments are copied by rtKernelLaunch at capture time. Unlike
+// a mutable Host->device parameter buffer, they need no extra device launch and
+// cannot be overwritten by another layer before a captured replay consumes them.
+#define GATHER_ARGUMENTS                                                                                    \
+  uint64_t params, uint64_t slots, uint64_t sources, uint64_t logical_io, uint64_t logical_error,           \
+      uint64_t ready_template, uint64_t ready, uint64_t physical_table, uint64_t counters, uint64_t key_mr, \
+      uint64_t value_mr, uint64_t key_base, uint64_t value_base, uint64_t key_bytes, uint64_t value_bytes,  \
+      uint64_t logical_capacity, uint64_t ready_words, uint64_t table_words, uint64_t control
+#define GATHER_VALUES                                                                                         \
+  params, slots, sources, logical_io, logical_error, ready_template, ready, physical_table, counters, key_mr, \
+      value_mr, key_base, value_base, key_bytes, value_bytes, logical_capacity, ready_words, table_words, control
+
+extern "C" __global__ __aicore__ void kvio_urma_gather_v1(GATHER_ARGUMENTS) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const GatherCall gather{GATHER_VALUES};
+  transfer<true>(reinterpret_cast<__gm__ const Params*>(params), gather);
+}
+
+extern "C" __global__ __aicore__ void kvio_urma_finish_gather_v1(GATHER_ARGUMENTS) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  const auto p = reinterpret_cast<__gm__ const Params*>(params);
+  const auto queues = reinterpret_cast<__gm__ const Queue*>(p->queues);
+  auto latch = reinterpret_cast<__gm__ int32_t*>(p->latch);
+  auto batch_error = reinterpret_cast<__gm__ int32_t*>(p->error);
+  auto wait = reinterpret_cast<__gm__ int64_t*>(p->wait);
+  auto io = reinterpret_cast<__gm__ int64_t*>(p->count);
+  const auto logical_count = reinterpret_cast<__gm__ const int64_t*>(logical_io);
+  const uint64_t planes = value_bytes ? 2 : 1;
+  const int64_t n = logical_count[0];
+  const GatherCall gather{GATHER_VALUES};
+  const bool valid_count = n >= 0 && uint64_t(n) <= logical_capacity;
+  const int64_t total = valid_count ? n * planes : 0;
+  const int64_t submitted = uint64_t(total) > p->capacity ? p->capacity : total;
+  flush(reinterpret_cast<__gm__ uint32_t*>(latch));
+  int32_t error = gather_plan_error(
+      gather, n, logical_count[1],
+      *reinterpret_cast<__gm__ const int32_t*>(logical_error), *latch, p->capacity);
+  if (!error && (!p->window || p->window > kMaxWindow)) error = -54;
+  // The launch dependency retires all transfer AIVs. No spin barrier is used;
+  // all-hit plans need neither queue initialization nor a completion scan.
+  for (uint32_t lane = 0; n > 0 && lane < p->lanes && !error; ++lane) {
+    flush(reinterpret_cast<__gm__ uint32_t*>(p->queues + uint64_t(lane) * sizeof(Queue)));
+    error = int32_t(queues[lane].reserved[0]);
+  }
+  if (GetBlockIdx() == 0) {
+    *latch = error;
+    *batch_error = error;
+    *wait = error ? -1 : submitted;
+    io[0] = submitted;
+    io[1] = total - submitted;
+    auto totals = reinterpret_cast<__gm__ int64_t*>(counters);
+    totals[0] += 1;
+    totals[1] += error ? 0 : submitted;
+    flush(reinterpret_cast<__gm__ uint32_t*>(latch));
+    flush(reinterpret_cast<__gm__ uint32_t*>(batch_error));
+    flush(reinterpret_cast<__gm__ uint32_t*>(wait));
+    flush(reinterpret_cast<__gm__ uint32_t*>(io));
+    flush(reinterpret_cast<__gm__ uint32_t*>(totals));
+  }
+  constexpr uint32_t block = 256;
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> scratch;
+  pipe.InitBuffer(scratch, block * sizeof(int16_t));
+  auto buffer = scratch.Get<int16_t>();
+  const uint64_t words_total = error && table_words > ready_words ? table_words : ready_words;
+  for (uint64_t offset = uint64_t(GetBlockIdx()) * block; offset < words_total;
+       offset += uint64_t(GetBlockNum()) * block) {
+    if (offset < ready_words) {
+      const uint32_t words = ready_words - offset < block ? ready_words - offset : block;
+      GlobalTensor<int16_t> src, dst;
+      src.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(ready_template) + offset, words);
+      dst.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(ready) + offset, words);
+      DataCopy(buffer, src, words);
+      PipeBarrier<PIPE_ALL>();
+      if (error) {
+        for (uint32_t i = 0; i < words; ++i) {
+          const uint64_t column = (offset + i) % (control + 16);
+          if (column >= control - 2048 && column < control) buffer.SetValue(i, 0);
+          if (column == control + 4) buffer.SetValue(i, -1);
+        }
+      // Publish scalar UB edits before MTE3 copies the sanitized routes to GM.
+      PipeBarrier<PIPE_ALL>();
+      }
+      DataCopy(dst, buffer, words);
+      PipeBarrier<PIPE_ALL>();
+    }
+    if (error && offset < table_words) {
+      // Error cleanup is deliberately scalar; the successful path does no table
+      // work and must preserve the current physical routes byte for byte.
+      auto table = reinterpret_cast<__gm__ int32_t*>(physical_table);
+      const uint32_t words = table_words - offset < block ? table_words - offset : block;
+      for (uint32_t i = 0; i < words; ++i) table[offset + i] = 0;
+      for (uint32_t i = 0; i < words; i += 16) flush(reinterpret_cast<__gm__ uint32_t*>(table + offset + i));
+    }
+  }
+}
+#undef GATHER_ARGUMENTS
+#undef GATHER_VALUES

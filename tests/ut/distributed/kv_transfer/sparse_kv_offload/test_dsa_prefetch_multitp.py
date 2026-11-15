@@ -104,7 +104,9 @@ def test_hidden_capture_joins_only_streams_forked_before_failure(failure):
         set_npu_payload_ready=MagicMock(),
         npu_capture_needs_reset=False,
     )
-    predictor.manager = SimpleNamespace(npu_width=1, plan_backend=backend, kvio_backend=object(), gather_kv=MagicMock())
+    predictor.manager = SimpleNamespace(
+        npu_width=1, plan_backend=backend, native_storage=object(), gather_kv=MagicMock()
+    )
     metadata = SimpleNamespace(
         num_prefills=0,
         num_decode_tokens=1,

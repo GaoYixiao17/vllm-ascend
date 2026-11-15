@@ -31,6 +31,35 @@ class _Region(ctypes.Structure):
     _fields_ = [("address", ctypes.c_uint64), ("bytes", ctypes.c_uint64)]
 
 
+class _GatherCall(ctypes.Structure):
+    """Scalar launch ABI shared with csrc/kvio_urma/gather.hpp."""
+
+    _fields_ = [
+        (name, ctypes.c_uint64)
+        for name in (
+            "params",
+            "slots",
+            "sources",
+            "logical_io",
+            "logical_error",
+            "ready_template",
+            "ready",
+            "physical_table",
+            "counters",
+            "key_mr",
+            "value_mr",
+            "key_base",
+            "value_base",
+            "key_bytes",
+            "value_bytes",
+            "logical_capacity",
+            "ready_words",
+            "table_words",
+            "control",
+        )
+    ]
+
+
 class KVIOPrimitiveURMA(KVIODescriptorPlanner):
     """Own persistent URMA queues and a transport-independent descriptor planner."""
 
@@ -42,6 +71,8 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             raise RuntimeError("Native URMA initialization must run outside graph capture")
         self._lock = threading.RLock()
         self._event = None
+        self._graph_capture_active = False
+        self._graph_capture_stream = None
         self._handle = ctypes.c_void_p()
         self._failure = None
         self._closing = False
@@ -83,6 +114,14 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         lib.kvio_urma_remote_bytes.restype = ctypes.c_uint64
         lib.kvio_urma_stats.argtypes = [P, ctypes.POINTER(ctypes.c_uint64), U]
         lib.kvio_urma_stats.restype = ctypes.c_int
+        self.logical_gather_enabled = getattr(config, "kvio_urma_fused_gather", False)
+        if self.logical_gather_enabled:
+            if not all(hasattr(lib, name) for name in ("kvio_urma_enable_gather", "kvio_urma_gather")):
+                raise RuntimeError("Fused Gather requires rebuilding the native library and kernel together")
+            lib.kvio_urma_enable_gather.argtypes = [P, E, S]
+            lib.kvio_urma_enable_gather.restype = ctypes.c_int
+            lib.kvio_urma_gather.argtypes = [P, P, ctypes.POINTER(_GatherCall), E, S]
+            lib.kvio_urma_gather.restype = ctypes.c_int
         regions = (_Region * len(self.local_regions))(*[_Region(t.data_ptr(), t.numel()) for t in self.local_regions])
         try:
             self._call(
@@ -115,7 +154,11 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             )
             pointers = (ctypes.c_uint64 * len(tensors))(*(t.data_ptr() for t in tensors))
             self._call(lib.kvio_urma_bind, self._handle, pointers, max_io)
-            self._event = torch.npu.ExternalEvent()
+            if self.logical_gather_enabled:
+                self._call(lib.kvio_urma_enable_gather, self._handle)
+            # This fence is recorded outside capture and drained by the host.
+            # ExternalEvent is a graph event; host synchronize crashes on CANN 9.1.
+            self._event = torch.npu.Event()
             stream = torch.npu.current_stream(self.device)
             self._event.record(stream)
             self._last_stream = stream.npu_stream
@@ -154,6 +197,27 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             raise RuntimeError(f"Native URMA: {error.value.decode(errors='replace')}")
 
     @contextmanager
+    def capture_scope(self):
+        """Drain earlier submissions before recording a single-owner model graph.
+
+        Replay must use ``transaction`` so ingress and tail PUT cannot reuse
+        the queue/workspace before the model graph's native work completes.
+        """
+        with self._lock:
+            self._require_open()
+            if torch.npu.is_current_stream_capturing() or self._graph_capture_active:
+                raise RuntimeError("Native URMA capture scope must begin outside capture")
+            if self._event is not None:
+                self._event.synchronize()
+            self._graph_capture_active = True
+            self._graph_capture_stream = None
+            try:
+                yield
+            finally:
+                self._graph_capture_active = False
+                self._graph_capture_stream = None
+
+    @contextmanager
     def transaction(self):
         """Serialize descriptor producers and native consumers across streams."""
         with self._lock:
@@ -163,8 +227,13 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             stream = torch.npu.current_stream(self.device)
             stream_id = stream.npu_stream
             capturing = torch.npu.is_current_stream_capturing()
-            if capturing and self._last_stream != stream_id:
-                raise RuntimeError("Warm up native URMA on the capture stream before capturing")
+            if capturing:
+                if self._graph_capture_active:
+                    if self._graph_capture_stream not in (None, stream_id):
+                        raise RuntimeError("Native URMA model graph requires one submission stream")
+                    self._graph_capture_stream = stream_id
+                elif self._last_stream != stream_id:
+                    raise RuntimeError("Warm up native URMA on the capture stream before capturing")
             if not capturing and self._event is not None and self._last_stream != stream_id:
                 stream.wait_event(self._event)
             try:
@@ -197,6 +266,105 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             self.workspace.error_code.fill_(-55)
             raise
         return self.workspace.error_code
+
+    def gather_logical(
+        self,
+        query,
+        membership,
+        prefix,
+        table,
+        key,
+        value,
+        host_key,
+        host_value,
+        ready,
+        page_size,
+        control,
+        cores,
+        *,
+        key_mr_id,
+        value_mr_id,
+        miss_ranks,
+        logical_cache,
+        physical_table,
+        counters,
+    ):
+        """Read logical misses and publish completion in two device launches."""
+        from .storage_plan import prepare_logical_plan
+
+        self._require_open()
+        if not self.logical_gather_enabled:
+            raise RuntimeError("Fused logical Gather is disabled")
+        if self._failure is not None:
+            raise RuntimeError("Native URMA context is poisoned") from self._failure
+        host_k, host_v, pages, kb, vb = self._validate_plan(
+            query,
+            membership,
+            prefix,
+            table,
+            key,
+            value,
+            host_key,
+            host_value,
+            ready,
+            page_size,
+            control,
+            cores,
+            key_mr_id,
+            value_mr_id,
+        )
+        if (
+            physical_table.dtype != torch.int32
+            or counters.dtype != torch.int64
+            or counters.numel() != 2
+            or any(t.device != self.device or not t.is_contiguous() for t in (physical_table, counters))
+        ):
+            raise ValueError("Fused Gather requires an int32 route table and two int64 counters on its NPU")
+        logical = prepare_logical_plan(
+            query,
+            membership,
+            prefix,
+            table,
+            miss_ranks,
+            page_size,
+            key.numel() * key.element_size() // kb,
+            pages,
+            control,
+            logical_cache,
+        )
+        stream = torch.npu.current_stream(self.device)
+        tensors = (
+            logical.slots,
+            logical.sources,
+            logical.io_nums,
+            logical.error_code,
+            logical.ready,
+            ready,
+            physical_table,
+            counters,
+        )
+        for tensor in tensors:
+            tensor.record_stream(stream)
+        call = _GatherCall(
+            0,
+            *(t.data_ptr() for t in tensors),
+            key_mr_id,
+            value_mr_id,
+            host_k,
+            host_v,
+            kb,
+            vb,
+            logical.slots.numel(),
+            ready.numel(),
+            physical_table.numel(),
+            control,
+        )
+        try:
+            self._call(self._library.kvio_urma_gather, self._handle, stream.npu_stream, ctypes.byref(call))
+        except Exception as error:
+            self._failure = error
+            self.workspace.error_code.fill_(-55)
+            raise
 
     def close(self, *, synchronize=True):
         if self._closed:

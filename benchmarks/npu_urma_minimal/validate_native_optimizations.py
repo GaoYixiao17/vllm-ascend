@@ -15,14 +15,14 @@ import torch
 import torch_npu  # noqa: F401
 import vllm_ascend.vllm_ascend_C  # noqa: F401
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import SparseKVOffloadManager
 
 PAGE, TOPK, KB, VB = 128, 2048, 576, 64
 
 
 class Fixture:
-    def __init__(self, args):
+    def __init__(self, args, *, native=True):
         self.args, self.rows = args, args.rows
         q = self.rows
         self.tokens = max(4096, q * TOPK)
@@ -67,21 +67,26 @@ class Fixture:
             kvio_urma_library=args.library,
             kvio_urma_kernel=args.kernel,
             kvio_urma_device=getattr(args, "urma_device", "udmac0d1e2"),
+            kvio_urma_devices=getattr(args, "device_map", {}),
             kvio_urma_aivs=args.aivs,
             kvio_urma_window=args.window,
+            kvio_urma_fused_gather=getattr(args, "fused_gather", False),
         )
-        self.backend = KVIOBackend(
-            self.names,
-            self.keys,
-            self.values,
-            [x[0] for x in geometry],
-            [x[1] for x in geometry],
-            q,
-            native_config=config,
-        )
-        for name, planes in zip(self.names, self.source_npu):
-            self.backend.upload_snapshot(name, *planes)
-        self.backend.check_step()
+        self.backend = None
+        if native:
+            self.backend = NativeUrmaStorage(
+                self.names,
+                self.keys,
+                self.values,
+                [x[0] for x in geometry],
+                [x[1] for x in geometry],
+                q,
+                native_config=config,
+            )
+            if getattr(args, "initialize_remote", True):
+                for name, planes in zip(self.names, self.source_npu):
+                    self.backend.upload_snapshot(name, *planes)
+            self.backend.check_step()
         self.ready = [torch.empty((q, 1, 2096), device="npu", dtype=torch.int16) for _ in self.names]
         self.graphs = []
 
@@ -143,7 +148,7 @@ class Fixture:
             miss_ranks=result[3],
             block_table=self.physical,
             control_offset=2080,
-            kvio_logical_cache={},
+            storage_logical_cache={},
             common_inputs=SimpleNamespace(stable_prefix_lens=prefix, full_kv_block_table=table),
         )
 
@@ -158,7 +163,7 @@ class Fixture:
         count = int((plan.membership[..., 32:2080].cpu() < 0).sum()) * 2
         ws = self.backend.primitive.workspace
         assert int(ws.wait_out.cpu()[0]) == count == int(ws.io_nums.cpu()[0])
-        assert len(plan.kvio_logical_cache) == 1, "same group recomputed its logical translation"
+        assert len(plan.storage_logical_cache) == 1, "same group recomputed its logical translation"
         for layer in range(layers):
             codes = self.ready[layer][..., 32:2080].cpu().long().view(self.rows, TOPK)
             assert bool((codes > 0).all())
@@ -176,7 +181,8 @@ class Fixture:
         for graph in self.graphs:
             graph.reset()
         self.graphs.clear()
-        self.backend.close()
+        if self.backend is not None:
+            self.backend.close()
 
 
 def graph_and_group(fixture):
@@ -199,7 +205,7 @@ def graph_and_group(fixture):
     before = fixture.backend.stats["gather_calls"]
     graph = torch.npu.NPUGraph()
     fixture.graphs.append(graph)
-    with torch.npu.graph(graph, stream=stream):
+    with fixture.backend.primitive.capture_scope(), torch.npu.graph(graph, stream=stream):
         captured = fixture.lookup()
         fixture.gather(captured)
     assert fixture.backend.stats["gather_calls"] == before, "native work escaped capture"
@@ -225,9 +231,12 @@ def graph_and_group(fixture):
 
 def make_manager(fixture, stream):
     manager = object.__new__(SparseKVOffloadManager)
-    manager.kvio_backend, manager.kvio_stream = fixture.backend, stream
+    manager.native_storage, manager.kvio_stream = fixture.backend, stream
     manager.topk_buffers_k, manager.topk_buffers_v = fixture.keys, fixture.values
     manager.block_size = PAGE
+    manager.max_num_topk_rows = fixture.rows
+    manager.lookup_backend = "turbo_lookup"
+    manager.storage_backend = None
     manager._get_offload_layer_id = lambda name: fixture.names.index(name)
     return manager
 
@@ -313,7 +322,7 @@ def overlap(fixture):
         c0.record()
         graph.replay()
         c1.record()
-    original = fixture.backend.primitive.transfer
+    original = fixture.backend.primitive._call
 
     def timed_transfer(*args, **kwargs):
         g0.record()
@@ -321,14 +330,14 @@ def overlap(fixture):
         g1.record()
         return result
 
-    fixture.backend.primitive.transfer = timed_transfer
+    fixture.backend.primitive._call = timed_transfer
     try:
         _, completed = manager.gather_kv_async(fixture.names[0], plan, plan.membership, consumer_plan=fixture.ready[0])
         torch.npu.current_stream().wait_event(completed)
         torch.npu.current_stream().wait_event(c1)
         torch.npu.synchronize()
     finally:
-        fixture.backend.primitive.transfer = original
+        fixture.backend.primitive._call = original
     fixture.check(plan, layers=1)
     torch.testing.assert_close(out.cpu(), torch.full((256, 256), 256, dtype=torch.float16))
     intervals = {
@@ -409,5 +418,6 @@ if __name__ == "__main__":
     p.add_argument("--rows", type=int, choices=(1, 4), default=4)
     p.add_argument("--urma-device", default="udmac0d1e2", help="Local NPU-side RA endpoint; topology-dependent")
     p.add_argument("--aivs", type=int, default=2)
+    p.add_argument("--fused-gather", action="store_true", help="Use experimental two-launch logical URMA Gather")
     p.add_argument("--window", type=int, choices=(1, 2, 4, 8, 16), default=16)
     main(p.parse_args())

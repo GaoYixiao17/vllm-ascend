@@ -14,7 +14,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import dsa_prefetch as module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager as manager_module
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import DsaAttentionInputs
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import estimate_workspace_bytes
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import estimate_workspace_bytes
 from vllm_ascend.utils import AscendDeviceType
 
 
@@ -103,7 +103,7 @@ def test_partial_capture_joins_auxiliary_work_before_scope_exit(kvio):
     context = SimpleNamespace(capturing=True)
     gather = MagicMock()
     if kvio:
-        manager.kvio_backend = object()
+        manager.native_storage = object()
         manager.gather_kv = gather
     with (
         patch.object(manager, "gather_kv", gather),
@@ -129,7 +129,7 @@ def test_interrupted_group_copy_is_registered_for_pool_reuse(failed_copy, kvio):
     manager, plan = inputs("turbo_lookup")
     gather = MagicMock(side_effect=[object()] * failed_copy + [RuntimeError("interrupted")])
     if kvio:
-        manager.kvio_backend = object()
+        manager.native_storage = object()
         manager.gather_kv = gather
     context = SimpleNamespace(capturing=True)
     with (
@@ -174,7 +174,7 @@ def test_prefetch_does_not_require_transport_specific_gather():
 def test_kvio_followers_use_manager_on_prefetch_stream_without_native_gather():
     manager, plan = inputs("turbo_lookup")
     plan.common_inputs = DsaAttentionInputs(*(torch.empty(4) for _ in range(6)))
-    manager.kvio_backend = object()
+    manager.native_storage = object()
     plan.membership.fill_(-7)
     active = []
     destinations = []
@@ -230,7 +230,7 @@ def test_kvio_hidden_only_transfer_publishes_completion_on_its_stream():
     predictor = object.__new__(module.DsaHiddenStatePrefetch)
     manager, plan = inputs("turbo_lookup", 1)
     plan.common_inputs = DsaAttentionInputs(*(torch.empty(4) for _ in range(6)))
-    manager.kvio_backend = object()
+    manager.native_storage = object()
     manager.indexshare_prefetch = None
     manager.plan_backend.set_npu_payload_ready = MagicMock()
     predictor.manager = manager
@@ -473,7 +473,7 @@ def test_prediction_uses_history_only_and_one_miss_gather_without_maintain(inter
         topk_buffers_v=[torch.empty(0)],
     )
     if kvio:
-        predictor.manager.kvio_backend = object()
+        predictor.manager.native_storage = object()
         predictor.manager.gather_kv = MagicMock()
     context = SimpleNamespace(capturing=False, attn_metadata={"target": metadata})
     candidates = torch.arange(8).view(2, 1, 4)
@@ -615,7 +615,7 @@ def test_leader_gather_uses_private_ready_storage_and_formal_plan(size, predicte
     )
     private = torch.ones_like(plan.membership) if predicted else plan.membership
     if kvio:
-        manager.kvio_backend = object()
+        manager.native_storage = object()
         manager.gather_kv = MagicMock()
     with (
         patch.object(module.torch_npu.npu, "Stream"),

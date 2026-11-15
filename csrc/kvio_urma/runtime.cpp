@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -18,8 +17,11 @@
 #include <vector>
 
 #include "allocation_registry.hpp"
+#include "endpoint.hpp"
 #include "transport.hpp"
+#include "gather.hpp"
 using namespace native_urma;
+static_assert(uint32_t(URMA_CTP) == kCtpTransportType, "unsupported native CTP transport ABI");
 static void check_call(int rc, const char* call) {
   if (rc)
     throw std::runtime_error(std::string(call) + " rc=" + std::to_string(rc));
@@ -52,6 +54,8 @@ struct NativeContext {
   void *queue_memory = nullptr, *region_memory = nullptr, *args[2]{};
   rtBinHandle bin = nullptr;
   int transfer_stub = 0, finish_stub = 0;
+  int gather_stub = 0, finish_gather_stub = 0;
+  bool gather_enabled = false;
   std::vector<char> image;
   std::vector<Resources> queues;
   Params base{};
@@ -193,14 +197,9 @@ struct NativeContext {
     qa.ub.flag.bs.shareJfr = 1;
     qa.ub.jfsFlag.bs.errorSuspend = 1;
     qa.ub.extMode.sqebbNum = 4096;
-    bool ctp = false;
-    for (unsigned i = 0; i < MAX_PRIORITY_CNT; ++i)
-      if (caps.ub.priorityInfo[i].tpType.bs.ctp) {
-        qa.ub.priority = i;
-        ctp = true;
-        break;
-      }
-    require(ctp, "CTP priority unavailable");
+    qa.ub.priority = select_ctp_priority(MAX_PRIORITY_CNT, [&](unsigned i) {
+      return caps.ub.priorityInfo[i].tpType.bs.ctp;
+    });
     queues.resize(lanes);
     std::vector<Queue> states;
     for (auto& q : queues) {
@@ -228,31 +227,14 @@ struct NativeContext {
     }
     return states;
   }
-  void import_peer(const char* endpoint) {
-    std::ifstream file(endpoint);
-    require(bool(file), "cannot open native endpoint file");
-    std::map<std::string, std::string> values;
-    std::string line, section;
-    while (std::getline(file, line)) {
-      auto begin = line.find_first_not_of(" -\t");
-      if (begin == std::string::npos) continue;
-      auto colon = line.find(':', begin);
-      if (colon == std::string::npos) continue;
-      auto key = line.substr(begin, colon - begin),
-           value = line.substr(colon + 1);
-      auto v = value.find_first_not_of(" \t\r");
-      value = v == std::string::npos ? "" : value.substr(v);
-      if (key == "qp_key" || key == "mem_key") section = key;
-      if (key == "size" || key == "value") key = section + "." + key;
-      values[key] = value;
-    }
+  void import_peer(const EndpointValues& values) {
     QpImportInfoT peer{};
     peer.in.key.size = std::stoul(values.at("qp_key.size"));
     require(peer.in.key.size == 32, "wrong native QP key ABI");
     unhex(values.at("qp_key.value"), peer.in.key.value, 64);
     peer.in.ub.mode = JETTY_IMPORT_MODE_NORMAL;
     peer.in.ub.type = TARGET_TYPE_JETTY;
-    peer.in.ub.tpType = 1;
+    peer.in.ub.tpType = kCtpTransportType;
     URMA_CALL(RaCtxQpImport(ctx, &peer, &remote_qp));
     MrImportInfoT mem{};
     mem.in.key.size = std::stoul(values.at("mem_key.size"));
@@ -366,9 +348,14 @@ struct NativeContext {
             "invalid registration count");
     base.lanes = lanes;
     base.region_count = region_count;
+    std::ifstream file(endpoint);
+    require(bool(file), "cannot open native endpoint file");
+    const auto peer = read_ctp_endpoint(file);
+    std::fprintf(stderr, "Native URMA transport=UB_CTP endpoint_protocol=%s\n",
+                 validate_ctp_endpoint(peer) ? "declared" : "legacy-default");
     initialize_context(name);
     const auto states = create_queues();
-    import_peer(endpoint);
+    import_peer(peer);
     register_regions(regions, region_count);
     upload_metadata(states, regions, region_count);
     load_kernel(kernel);
@@ -444,6 +431,56 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
                              nullptr, stream));
     URMA_CALL(rtKernelLaunch(&c->finish_stub, 1, args, sizeof(args), nullptr,
                              stream));
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, length, e.what());
+    return -1;
+  }
+}
+extern "C" int kvio_urma_enable_gather(void* opaque, char* error, size_t length) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(!c->closing, "native context is closing");
+    if (!c->gather_enabled) {
+      URMA_CALL(rtFunctionRegister(c->bin, &c->gather_stub, "kvio_urma_gather_v1", "kvio_urma_gather_v1", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->finish_gather_stub, "kvio_urma_finish_gather_v1",
+                                   "kvio_urma_finish_gather_v1", 0));
+      c->gather_enabled = true;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, length, e.what());
+    return -1;
+  }
+}
+
+extern "C" int kvio_urma_gather(void* opaque, void* stream, const GatherCall* call, char* error, size_t length) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(!c->closing && c->gather_enabled && stream && call && c->args[1], "logical gather is not initialized");
+    int32_t device = -1;
+    URMA_CALL(aclrtGetDevice(&device));
+    require(device == int32_t(c->device), "native context device changed");
+    GatherCall args = *call;
+    args.params = reinterpret_cast<uint64_t>(c->args[1]);
+    require(args.slots && args.sources && args.logical_io && args.logical_error && args.ready_template && args.ready &&
+                args.physical_table && args.counters,
+            "logical gather requires live device buffers");
+    require(args.control == 2080 || args.control == 16384, "invalid logical gather control layout");
+    require(args.ready_words && args.ready_words % (args.control + 16) == 0 && args.ready_words % 16 == 0 &&
+                args.table_words && args.ready_words <= UINT32_MAX && args.table_words <= UINT32_MAX &&
+                args.logical_capacity == args.ready_words / (args.control + 16) * 2048,
+            "invalid logical gather shape");
+    require(!(args.ready % 32) && !(args.ready_template % 32),
+            "logical gather ready buffers require 32-byte alignment");
+    require(args.key_bytes && args.key_bytes <= INT64_MAX && args.value_bytes <= INT64_MAX &&
+                args.key_mr < c->base.region_count && (!args.value_bytes || args.value_mr < c->base.region_count) &&
+                args.key_base <= INT64_MAX && args.value_base <= INT64_MAX,
+            "invalid logical gather registration geometry");
+    URMA_CALL(rtKernelLaunch(&c->gather_stub, c->lanes, &args, sizeof(args), nullptr, stream));
+    // One publisher avoids replicated status scans and any intra-kernel global
+    // barrier. Its strided copy loop also handles larger ready/table buffers.
+    URMA_CALL(rtKernelLaunch(&c->finish_gather_stub, 1, &args, sizeof(args), nullptr, stream));
     return 0;
   } catch (const std::exception& e) {
     message(error, length, e.what());

@@ -5,6 +5,12 @@ from dataclasses import dataclass
 
 import torch
 
+_TOPK = 2048
+_COMPACT_CONTROL = 2080
+_FULL_CONTROL = 16384
+_HEADER_WORDS = 16
+_SEGMENTS_PER_ROW = 4
+
 
 @dataclass
 class LogicalKVPlan:
@@ -18,16 +24,17 @@ class LogicalKVPlan:
 
 
 def prepare_logical_plan(query, membership, prefix, table, ranks, page_size, hot, host_pages, control, cache=None):
-    if query.ndim != 2 or query.shape[1] != 2048 or query.dtype != torch.int32 or query.shape[0] <= 0:
+    """Validate and translate KV locations; cache belongs to one Lookup step/group."""
+    if query.ndim != 2 or query.shape[1] != _TOPK or query.dtype != torch.int32 or query.shape[0] <= 0:
         raise ValueError("Storage plan requires nonempty int32 TopK rows")
     rows = query.shape[0]
-    if control not in (2080, 16384) or min(page_size, hot, host_pages) <= 0:
+    if control not in (_COMPACT_CONTROL, _FULL_CONTROL) or min(page_size, hot, host_pages) <= 0:
         raise ValueError("Storage plan geometry is invalid")
     if (
         membership.ndim not in (2, 3)
         or membership.shape[0] != rows
-        or membership.shape[-1] != control + 16
-        or membership.numel() != rows * (control + 16)
+        or membership.shape[-1] != control + _HEADER_WORDS
+        or membership.numel() != rows * (control + _HEADER_WORDS)
         or membership.dtype != torch.int16
     ):
         raise ValueError("Storage membership geometry is invalid")
@@ -37,7 +44,7 @@ def prepare_logical_plan(query, membership, prefix, table, ranks, page_size, hot
         raise ValueError("Storage page table geometry is invalid")
     tensors = (query, membership, prefix, table)
     if ranks is not None:
-        if ranks.shape != query.shape or ranks.dtype != torch.int32 or control != 2080:
+        if ranks.shape != query.shape or ranks.dtype != torch.int32 or control != _COMPACT_CONTROL:
             raise ValueError("Storage miss export requires matching compact ranks")
         tensors += (ranks,)
     if any(t.device != query.device or not t.is_contiguous() for t in tensors):
@@ -49,7 +56,7 @@ def prepare_logical_plan(query, membership, prefix, table, ranks, page_size, hot
         prefix.data_ptr(),
         table.data_ptr(),
         ranks.data_ptr() if ranks is not None else None,
-        query.shape[0],
+        rows,
         page_size,
         control,
         hot,
@@ -60,16 +67,15 @@ def prepare_logical_plan(query, membership, prefix, table, ranks, page_size, hot
     if logical is None:
         from vllm_ascend.ops.triton.kvio_logical_plan import translate
 
-        rows = query.shape[0]
         opt = dict(dtype=torch.int64, device=query.device)
         logical = LogicalKVPlan(
-            torch.empty(rows * 2048, **opt),
-            torch.empty(rows * 2048, **opt),
-            torch.empty(2, **opt),
-            torch.empty(1, dtype=torch.int32, device=query.device),
-            torch.empty_like(membership),
-            torch.empty(rows * 4, **opt),
-            torch.empty(rows * 4, dtype=torch.int32, device=query.device),
+            slots=torch.empty(rows * _TOPK, **opt),
+            sources=torch.empty(rows * _TOPK, **opt),
+            io_nums=torch.empty(2, **opt),
+            error_code=torch.empty(1, dtype=torch.int32, device=query.device),
+            ready=torch.empty_like(membership),
+            counts=torch.empty(rows * _SEGMENTS_PER_ROW, **opt),
+            errors=torch.empty(rows * _SEGMENTS_PER_ROW, dtype=torch.int32, device=query.device),
         )
         translate(logical, ranks, query, membership, prefix, table, page_size, hot, host_pages, control)
         if cache is not None:

@@ -14,7 +14,7 @@ import torch
 import torch_npu  # noqa: F401
 from native_validation import REMOTE_BYTES, Peer, config, emit
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
 PAGE, TOKENS, STRIDE, TOPK, ROWS = 128, 1024, 8448, 2048, 4
 
@@ -27,7 +27,7 @@ def run_layout(args, peer, packed):
     for plane, width in enumerate(widths):
         raw = ((torch.arange(TOKENS * width * dtype.itemsize) * 17 + plane * 31) % 251).to(torch.uint8)
         source.append(raw.view(dtype).reshape(TOKENS // PAGE, PAGE, 1, width))
-    backend = KVIOBackend(
+    backend = NativeUrmaStorage(
         ["layer"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], ROWS, native_config=config(args)
     )
     backend.configure_writeback(1, PAGE)

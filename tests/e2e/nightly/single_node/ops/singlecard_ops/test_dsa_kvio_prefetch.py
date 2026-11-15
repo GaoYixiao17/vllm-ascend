@@ -24,7 +24,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import (
     DsaIndexSharePrefetch,
     _PendingPrediction,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import SparseKVOffloadManager
 from vllm_ascend.ops.triton.sparse_offload_plan import resident_plan_inputs
 from vllm_ascend.utils import enable_custom_op
@@ -46,7 +46,7 @@ class _PrefetchCase:
         self.values = [torch.zeros((1, self.stride, self.vw), dtype=self.dtype, device="npu") for _ in NAMES]
         host_keys = [torch.zeros((len(REMOTE_PAGES), PAGE, self.kw), dtype=self.dtype) for _ in NAMES]
         host_values = [torch.zeros((len(REMOTE_PAGES), PAGE, self.vw), dtype=self.dtype) for _ in NAMES]
-        self.backend = KVIOBackend(list(NAMES), self.keys, self.values, host_keys, host_values, max_rows=rows)
+        self.backend = NativeUrmaStorage(list(NAMES), self.keys, self.values, host_keys, host_values, max_rows=rows)
         model = SimpleNamespace(
             max_model_len=2048,
             hf_text_config=SimpleNamespace(
@@ -77,7 +77,7 @@ class _PrefetchCase:
         self.manager.offload_layer_names = list(NAMES)
         self.manager.layer_name_to_offload_id = {name: index for index, name in enumerate(NAMES)}
         self.manager.topk_buffers_k, self.manager.topk_buffers_v = self.keys, self.values
-        self.manager.kvio_backend, self.manager.plan_backend = self.backend, self.planner
+        self.manager.native_storage, self.manager.plan_backend = self.backend, self.planner
         self.manager.kvio_stream = torch.npu.Stream()
         self.manager.sparse_kv_offload_config = SimpleNamespace(use_gather_sfa=True)
         self.followers = DsaIndexSharePrefetch(self.manager)

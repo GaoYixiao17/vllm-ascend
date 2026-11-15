@@ -1488,6 +1488,9 @@ class SparseKVOffloadConfig:
     kvio_urma_devices: dict[int, str] = dataclasses.field(default_factory=dict)
     kvio_urma_aivs: int = 64
     kvio_urma_window: int = 16
+    # Experimental two-launch logical Gather; requires matching native binaries.
+    # Disabled until device/Graph/model acceptance of the fused kernels passes.
+    kvio_urma_fused_gather: bool = False
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
     # Select the attention consumer; dual prefetch also requires Gather + SFA.

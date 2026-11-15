@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Repeat real native tail-prefix admission across reusable request pools."""
+
 import argparse
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ import torch
 import torch_npu  # noqa: F401
 from native_validation import config
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
 
 def run(args, packed):
@@ -21,7 +22,9 @@ def run(args, packed):
         raw = ((torch.arange(8 * page * width * dtype.itemsize) * 17 + plane * 29) % 251).to(torch.uint8)
         source.append(raw.view(dtype).reshape(8, page, 1, width))
     name = "layer"
-    backend = KVIOBackend([name], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 8, native_config=config(args))
+    backend = NativeUrmaStorage(
+        [name], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 8, native_config=config(args)
+    )
     shape = (2, 1, pools, 2)
     owner = SimpleNamespace(
         _get_offload_layer_id=lambda _: 0,

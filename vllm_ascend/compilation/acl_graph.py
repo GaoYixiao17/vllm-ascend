@@ -53,6 +53,22 @@ def _super_kernel_scope(scope: str, enabled: bool):
 
 
 @contextmanager
+def _native_kvio_graph_scope(*, capture=False):
+    """Keep native KV queue ownership around model capture and actual replay."""
+    config = get_ascend_config().sparse_kv_offload_config
+    if not config.enabled or config.transfer_backend != "kvio":
+        yield
+        return
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+        get_sparse_kv_offload_manager,
+    )
+
+    primitive = get_sparse_kv_offload_manager().native_storage.primitive
+    with primitive.capture_scope() if capture else primitive.transaction():
+        yield
+
+
+@contextmanager
 def _capture_finalizer_scope(forward_context):
     """Join deferred auxiliary work inside the graph, after model compute."""
     previous = getattr(forward_context, "_graph_capture_finalizers", None)
@@ -213,6 +229,7 @@ class ACLGraphWrapper:
             aclgraph = UpdatableGraph()
 
             with ExitStack() as stack:
+                stack.enter_context(_native_kvio_graph_scope(capture=True))
                 if self.aclgraph_options.gc_disable:
                     # during every model forward for piecewise aclgraph
                     # mode, we will capture many pieces of aclgraphs
@@ -319,10 +336,11 @@ class ACLGraphWrapper:
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
-        if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
-            self._updatable_graph_replay(forward_context, entry.aclgraph)
-        else:
-            entry.aclgraph.replay()
+        with _native_kvio_graph_scope():
+            if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
+                self._updatable_graph_replay(forward_context, entry.aclgraph)
+            else:
+                entry.aclgraph.replay()
         return entry.output
 
     def _updatable_graph_replay(

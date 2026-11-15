@@ -239,7 +239,7 @@ def _peer(pipe, producer, packed, device):
             SfaPDConsumerMetadata,
             SfaPDProducerMetadata,
         )
-        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
         caches = _cache(packed, 0, device)
         backend = None
@@ -249,14 +249,14 @@ def _peer(pipe, producer, packed, device):
             values = [torch.zeros((1, HOT, vw), dtype=dtype, device=device) for _ in NAMES]
             hosts_k = [torch.zeros((BLOCKS, PAGE, kw), dtype=dtype) for _ in NAMES]
             hosts_v = [torch.zeros((BLOCKS, PAGE, vw), dtype=dtype) for _ in NAMES]
-            backend = KVIOBackend(NAMES, keys, values, hosts_k, hosts_v, max_rows=1)
+            backend = NativeUrmaStorage(NAMES, keys, values, hosts_k, hosts_v, max_rows=1)
             for name in NAMES:
                 caches[name] = tuple(t for t in backend.remote_caches(name) if t.numel())
             for name, tensors in caches.items():
                 if "indexer" in name:
                     for tensor in tensors:
                         tensor.zero_()
-        manager = SimpleNamespace(offload_layer_names=NAMES, kvio_backend=backend)
+        manager = SimpleNamespace(offload_layer_names=NAMES, native_storage=backend)
         connector = _connector(producer, manager)
         with patch.object(kvio_pd_worker, "get_sparse_kv_offload_manager", return_value=manager):
             connector.register_kv_caches(caches)

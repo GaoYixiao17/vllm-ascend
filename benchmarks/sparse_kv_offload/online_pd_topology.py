@@ -100,6 +100,8 @@ def _observe_native_replay(graph_cls, active_forward, forward_context):
 
 def _observe_tp_forward(cls, destination, *, graph_cls=None, forward_context=None, prefetch_stats=None):
     """Observe actual completed forwards on every rank, without device readback."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
     original = cls.execute_model
     active_forward = ContextVar("kvio_benchmark_tp_forward", default=None)
     if graph_cls is not None:
@@ -161,7 +163,7 @@ def install_tp_execution_audit(directory, *, native_replay=False, prefetch=False
             )
 
             def snapshots(runner):
-                return get_sparse_kv_offload_manager().kvio_backend.stats
+                return get_sparse_kv_offload_manager().native_storage.stats
 
         if native_replay:
             # Lazy worker-only imports; the CLI and CPU evidence validators do

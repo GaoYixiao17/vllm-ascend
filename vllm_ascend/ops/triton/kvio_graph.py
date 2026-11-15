@@ -2,9 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Graph-safe error publication and counters for one serial KVIO context."""
 
+import torch
 from vllm.triton_utils import tl, triton
 
 _BLOCK_WORDS = 256
+
+
+@triton.jit
+def _guard_attention_output(source, destination, error, N: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(source + index, index < N, other=0)
+    # Select zero, never multiply by zero: failed SFA may contain NaNs/Infs.
+    tl.store(destination + index, tl.where(tl.load(error) == 0, value, 0), index < N)
+
+
+def guard_attention_output(output, error_latch):
+    """Preserve the non-aliasing output contract with one copy/mask launch."""
+    if not output.is_contiguous() or output.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return torch.where(error_latch.view(()) == 0, output, torch.zeros_like(output))
+    guarded = torch.empty_like(output)
+    if output.numel():
+        _guard_attention_output[(triton.cdiv(output.numel(), _BLOCK_WORDS),)](
+            output, guarded, error_latch, output.numel(), _BLOCK_WORDS
+        )
+    return guarded
 
 
 @triton.jit

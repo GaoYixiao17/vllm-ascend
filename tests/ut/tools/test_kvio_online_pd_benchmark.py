@@ -1432,7 +1432,7 @@ def test_decode_worker_audit_records_actual_shared_store_backing_identity(runner
                 parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_size=1, tensor_parallel_size=2)
             )
             self.offload_manager = SimpleNamespace(
-                kvio_backend=SimpleNamespace(
+                native_storage=SimpleNamespace(
                     stats={"get_descriptors": 1}, shared_store=SimpleNamespace(audit_identity=identity)
                 )
             )
@@ -1460,7 +1460,7 @@ def test_tp_forward_observer_requires_both_roles_and_every_actual_rank(runner, o
     identifier, result = "cmpl-tp2-0-12345678", object()
     for role in ("prefill", "decode"):
         destination = tmp_path / role
-        destination.mkdir()
+        assert not destination.exists()
 
         class Runner:
             def execute_model(self, scheduler_output):

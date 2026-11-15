@@ -47,6 +47,9 @@ OFFLOAD_V_CACHE_CPU_INDEX = 3
 OFFLOAD_TOPK_BUFFER_K_INDEX = 4
 OFFLOAD_TOPK_BUFFER_V_INDEX = 5
 
+_COMPACT_READY_WIDTH = 2096
+_FULL_READY_WIDTH = 16400
+
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
 FSA_SELECTION_MEMBERSHIP_MAP_INT16_COUNT = 16376
@@ -204,7 +207,7 @@ def allocate_kv_offload_topk_profile_buffers(
             )
         )
         if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "kvio":
-            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import estimate_workspace_bytes
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import estimate_workspace_bytes
 
             # Reserve fixed descriptors/ready/MR metadata during profiling.
             # The remote segment itself is variable-sized and charged once
@@ -618,8 +621,8 @@ class SparseKVOffloadManager:
         self.topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
-        self.kvio_backend = None
-        self.storage_pool = None
+        self.native_storage = None
+        self.storage_backend = None
         self.transfer_backend = getattr(sparse_kv_offload_config, "transfer_backend", "memfabric")
         self.indexshare_prefetch = None
         self.hidden_state_prefetch = None
@@ -885,27 +888,36 @@ class SparseKVOffloadManager:
             )
         return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
 
-    def _get_storage_pool(self):
-        if getattr(self, "storage_pool", None) is None:
-            from .kv_storage_pool import create_storage_pool
+    def _get_storage_backend(self):
+        if getattr(self, "storage_backend", None) is None:
+            from .storage_submission import create_backend
 
-            self.storage_pool = create_storage_pool(self)
-        return self.storage_pool
+            # Allocate stable workspace before Graph capture and backend registration.
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Storage backend must be initialized before Graph capture")
+            width = _COMPACT_READY_WIDTH if self.lookup_backend == "turbo_lookup" else _FULL_READY_WIDTH
+            ready = torch.empty(
+                (self.max_num_topk_rows, 1, width), dtype=torch.int16, device=self.topk_buffers_k[0].device
+            )
+            backend = create_backend(self)
+            self.storage_ready_plan = ready
+            self.storage_backend = backend
+        return self.storage_backend
 
     def gather_kv(self, layer_name, plan, membership, *, consumer_plan=None, purpose="demand"):
-        pool = self._get_storage_pool()
-        ready = pool.ready_plan[: membership.shape[0]] if consumer_plan is None else consumer_plan
-        result = pool.gather_async(plan, layer_name, membership, ready, purpose=purpose)
+        backend = self._get_storage_backend()
+        ready = self.storage_ready_plan[: membership.shape[0]] if consumer_plan is None else consumer_plan
+        result = backend.gather_async(plan, layer_name, membership, ready, purpose=purpose)
         return result.wait_on(torch_npu.npu.current_stream())
 
     def gather_kv_async(self, layer_name, plan, membership, *, consumer_plan, purpose="demand"):
         if consumer_plan is None:
             raise ValueError("Async Gather requires a private consumer plan")
-        result = self._get_storage_pool().gather_async(plan, layer_name, membership, consumer_plan, purpose=purpose)
+        result = self._get_storage_backend().gather_async(plan, layer_name, membership, consumer_plan, purpose=purpose)
         return result.ready_plan, result.completed
 
     def _initialize_npu_prefetch(self) -> None:
-        self._get_storage_pool()
+        self._get_storage_backend()
         if self.sparse_kv_offload_config.prefetch_indexshare_kv:
             from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
 
@@ -916,14 +928,14 @@ class SparseKVOffloadManager:
             self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
             self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
 
-    def close_storage_pool(self) -> None:
+    def close_storage_backend(self) -> None:
         """Drain device submissions before releasing registered storage views."""
-        pool = getattr(self, "storage_pool", None)
-        if pool is not None:
-            pool.close()
-        elif self.kvio_backend is not None:
-            self.kvio_backend.close(unlink=False)
-        if self.kvio_backend is not None:
+        backend = getattr(self, "storage_backend", None)
+        if backend is not None:
+            backend.close()
+        elif self.native_storage is not None:
+            self.native_storage.close(unlink=False)
+        if self.native_storage is not None:
             self.k_caches_cpu.clear()
             self.v_caches_cpu.clear()
 
@@ -1018,7 +1030,7 @@ class SparseKVOffloadManager:
         self.gvas_v_bases: list[int] = []
         self.cpu_block_lens: list[tuple[int, int]] = []
         if getattr(self, "transfer_backend", "memfabric") == "kvio":
-            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
             if self.tp_size > 1:
                 # Broadcast geometry, never a process-local Host pointer. Each
@@ -1041,7 +1053,7 @@ class SparseKVOffloadManager:
                     self.v_caches_cpu = [
                         torch.empty(row[1], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_v)
                     ]
-            self.kvio_backend = KVIOBackend(
+            self.native_storage = NativeUrmaStorage(
                 self.offload_layer_names,
                 self.topk_buffers_k,
                 self.topk_buffers_v,
@@ -1052,10 +1064,10 @@ class SparseKVOffloadManager:
             )
             self.kvio_stream = torch_npu.npu.Stream()
             for layer_name in self.offload_layer_names:
-                remote_k, remote_v = self.kvio_backend.remote_caches(layer_name)
+                remote_k, remote_v = self.native_storage.remote_caches(layer_name)
                 # Tail bookkeeping uses this rank's device address: TP1 HBM
                 # or the independently registered TP-shared Host mapping.
-                addresses = tuple(self.kvio_backend.remote_address(layer_name, plane) for plane in (0, 1))
+                addresses = tuple(self.native_storage.remote_address(layer_name, plane) for plane in (0, 1))
                 self.gvas_k_bases.append(addresses[0])
                 self.gvas_v_bases.append(addresses[1])
                 self.cpu_block_lens.append(
@@ -1063,7 +1075,7 @@ class SparseKVOffloadManager:
                 )
             logger.info(
                 "KVIO cold segment: %.3f GiB, storage=%s.",
-                self.kvio_backend.remote_pool_bytes / (1 << 30),
+                self.native_storage.remote_pool_bytes / (1 << 30),
                 "remote URMA Host DRAM",
             )
             self._initialize_npu_lookup_states(device)
@@ -1374,29 +1386,29 @@ class SparseKVOffloadManager:
         )
         self.tail_visibility = torch.zeros(1, device=device)
         self.tail_writeback_done = None
-        if getattr(self, "kvio_backend", None) is not None:
-            self.kvio_backend.configure_writeback(self.npu_pool_capacity, self.block_size)
+        if getattr(self, "native_storage", None) is not None:
+            self.native_storage.configure_writeback(self.npu_pool_capacity, self.block_size)
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
-        self._get_storage_pool().prepare_tail_pages(layer_name, metadata)
+        self._get_storage_backend().prepare_tail_pages(layer_name, metadata)
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
-        pool = self._get_storage_pool()
-        pool.check_step()
+        backend = self._get_storage_backend()
+        backend.check_step()
         error = None
         try:
-            result = pool.put_blocks_async(common, sampled_token_ids)
+            result = backend.put_blocks_async(common, sampled_token_ids)
             result.wait_on(torch_npu.npu.current_stream())
         except Exception as exc:
             error = exc
-        pool.check_step(error)
+        backend.check_step(error)
         error, committed = None, False
         try:
-            committed = pool.commit_blocks()
+            committed = backend.commit_blocks()
         except Exception as exc:
             error = exc
         if committed or error is not None:
-            pool.check_step(error)
+            backend.check_step(error)
         if self.tp_size > 1:
             self.tp_group.all_reduce(self.tail_visibility)
         self.tail_writeback_done = torch_npu.npu.current_stream().record_event()
@@ -1546,7 +1558,7 @@ class SparseKVOffloadManager:
         has_prefill: bool = False,
         capturing: bool = False,
     ) -> None:
-        if getattr(self, "kvio_backend", None) is not None:
+        if getattr(self, "native_storage", None) is not None:
             raise RuntimeError("Native KVIO uses accepted tail-page writeback; local prefill is unsupported")
         if has_prefill and self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             if k_cache_npu is None or v_cache_npu is None:

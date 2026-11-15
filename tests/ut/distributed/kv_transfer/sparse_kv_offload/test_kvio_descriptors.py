@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Descriptor contracts independent of a CPU or mock payload transport."""
+
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_backend import KVIOBackend
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.kvio_descriptors import (
     KVIODescriptorPlanner,
     create_workspace,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
 
 
 @pytest.mark.parametrize("capacity", [0, -1, 3])
@@ -20,7 +21,7 @@ def test_missing_urma_config_cannot_allocate_a_local_remote_pool():
     key = torch.empty(1, 8, 1, 4)
     value = torch.empty(1, 8, 1, 2)
     with pytest.raises(ValueError, match="requires native URMA configuration"):
-        KVIOBackend(["layer"], [key], [value], [key], [value], 1)
+        NativeUrmaStorage(["layer"], [key], [value], [key], [value], 1)
 
 
 def test_descriptor_geometry_uses_byte_widths_and_registered_regions():

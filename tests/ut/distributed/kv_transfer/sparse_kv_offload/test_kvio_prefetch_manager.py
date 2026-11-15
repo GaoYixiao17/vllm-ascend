@@ -43,7 +43,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
     manager.kvio_stream = transfer
     manager._get_offload_layer_id = lambda _: 0
     manager.topk_buffers_k, manager.topk_buffers_v, manager.block_size = [torch.empty(1)], [torch.empty(0)], 128
-    manager.kvio_backend = MagicMock()
+    manager.native_storage = MagicMock()
 
     def gather(*args, **kwargs):
         order.append("gather")
@@ -51,7 +51,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
             raise RuntimeError("submission interrupted after plan launch")
         return private
 
-    manager.kvio_backend.gather.side_effect = gather
+    manager.native_storage.gather.side_effect = gather
 
     @contextmanager
     def on_stream(stream):
@@ -73,7 +73,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
     assert order[-2:] == ["kvio:record", f"{purpose}:wait:kvio:event"]
     for tensor in tensors:
         tensor.record_stream.assert_called_once_with(transfer)
-    manager.kvio_backend.gather.assert_called_once_with(
+    manager.native_storage.gather.assert_called_once_with(
         "layer",
         plan,
         member,
@@ -89,7 +89,7 @@ def test_shared_workspace_joins_each_caller_and_keeps_inputs_alive(purpose, fail
 @pytest.mark.parametrize("hidden,followers", [(False, False), (True, False), (False, True), (True, True)])
 def test_both_storage_backends_initialize_the_requested_prefetch(backend, hidden, followers):
     manager = object.__new__(module.SparseKVOffloadManager)
-    manager.storage_pool = MagicMock()
+    manager.storage_backend = MagicMock()
     manager.transfer_backend = backend
     manager.sparse_kv_offload_config = SimpleNamespace(
         prefetch_indexshare_kv=followers, enable_prefetch_with_hidden_states=hidden

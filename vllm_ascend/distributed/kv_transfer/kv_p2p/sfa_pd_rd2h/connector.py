@@ -3,8 +3,9 @@
 """PD-disaggregated SFA Remote D2H KV-transfer connector.
 
 This connector is dedicated to decode offload. MemFabric pulls Prefill KV into
-Decode's CPU pinned offload pool. KVIO mock sends live Prefill bytes into
-Decode's remote mock segment. Both paths place indexer KV in HBM and use
+Decode's CPU pinned offload pool. KVIO sends live Prefill bytes through bounded
+TCP ingress and stages them into Decode's real remote URMA segment. Both paths
+place indexer KV in HBM and use
 :class:`SparseKVOffloadManager` for sparse resident-cache loads.
 """
 
