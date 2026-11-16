@@ -20,6 +20,7 @@ TARGETS = {
     "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker",
     "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler",
+    "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker",
 }
 
 
@@ -65,6 +66,129 @@ def patch(module):
 
         cls.get_num_new_matched_tokens = match
         return
+    if module.__name__.endswith(".kvio_pd_worker"):
+        # kvio backend: snapshot bytes go through native URMA PUT into the remote
+        # Host DRAM pool; local CPU pools are metadata-only and must not be written.
+        import torch
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.kvio_pd_worker import (
+            get_external_request_id,
+        )
+
+        cls = module.KVIOPDConsumerWorker
+        register = cls.register_kv_caches
+        start = cls.start_load_kv
+
+        def record_kvio(self, event, **fields):
+            fields.update(
+                event=event,
+                time=time.time(),
+                pid=os.getpid(),
+                dp=self.vllm_config.parallel_config.data_parallel_rank,
+            )
+            with (LOG_ROOT / f"restore.pid{os.getpid()}.jsonl").open("a") as stream:
+                stream.write(json.dumps(fields) + "\n")
+
+        def wrapped_register_kvio(self, kv_caches):
+            register(self, kv_caches)
+            summary = json.loads((ROOT / "capture_summary.json").read_text())
+            assert summary["status"] == "captured_rank_consistency_passed"
+            manifest = json.loads((SNAPSHOT / "manifest.json").read_text())
+            assert manifest["tp_rank"] == 0
+            by_name = {layer["layer"]: layer for layer in manifest["layers"]}
+            names = list(self.offload_manager.offload_layer_names)
+            assert all(name in by_name for name in names), [n for n in names if n not in by_name]
+            ordered = dict(manifest, layers=[by_name[name] for name in names])
+            (LOG_ROOT / f"snapshot-layers-kvio-dp{self.vllm_config.parallel_config.data_parallel_rank}.json").write_text(
+                json.dumps({"model": self.vllm_config.model_config.model, "layers": names,
+                            "source_snapshot": str(SNAPSHOT)}, indent=2)
+            )
+            self._kvio_staged_payload = []
+            self._kvio_staged_manifest = ordered
+            for layer in ordered["layers"]:
+                p = SNAPSHOT / layer["file"]
+                assert hashlib.sha256(p.read_bytes()).hexdigest() == layer["file_sha256"]
+                payload = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+                assert set(payload) == set(layer["components"])
+                self._kvio_staged_payload.append(payload)
+            self._kvio_ready = set()
+            self._kvio_restored = set()
+            record_kvio(self, "kvio_snapshot_loaded", layers=len(ordered["layers"]))
+
+        def wrapped_start_kvio(self, metadata):
+            start(self, metadata)
+            storage = getattr(self.offload_manager, "native_storage", None)
+            if storage is None:
+                raise RuntimeError("kvio snapshot restore requires native_storage (transfer_backend=kvio)")
+            names = list(self.offload_manager.offload_layer_names)
+            for req in metadata.requests:
+                if req.req_id in self._kvio_restored:
+                    continue
+                began = time.monotonic()
+                # The engine's block allocator assigns per-request block IDs; map
+                # snapshot pages onto the request's actual blocks so attention's
+                # GET addresses find the payload regardless of allocation order.
+                main_ids = torch.tensor(list(req.main_block_ids), dtype=torch.int64)
+                assert main_ids.numel() >= self._kvio_staged_payload[0]["k"].shape[0], (
+                    main_ids.numel(),
+                    self._kvio_staged_payload[0]["k"].shape[0],
+                )
+                for i, layer in enumerate(self._kvio_staged_manifest["layers"]):
+                    payload = self._kvio_staged_payload[i]
+                    # Full-model fp8 snapshots pack KV into a single k plane (656B/token);
+                    # some layers also carry indexer/scale, but those stay on-device.
+                    # Upload exactly what the remote pool layout expects: the k plane.
+                    assert "k" in payload, (layer["layer"], sorted(payload))
+                    storage.upload_snapshot(
+                        layer["layer"], payload["k"].cpu(), block_ids=main_ids
+                    )
+                # upload_snapshot already validates every PUT via check_step inside
+                # the native transport (CQE status + sticky error latch). The remote
+                # pool views are metadata-only tensors here; a direct cpu() readback
+                # is impossible by design, so no extra readback is performed.
+                torch.npu.synchronize()
+                self._kvio_ready.add(req.req_id)
+                self._kvio_restored.add(req.req_id)
+                # The snapshot payload is already in the remote pool; there is no
+                # live Producer, so mark the P/D receive state complete directly
+                # to keep the receiver's deadline expiry from failing the request.
+                external = get_external_request_id(req.req_id)
+                with self._lock:
+                    state = self._requests.get(external)
+                    if state is not None:
+                        for key in self._components:
+                            state.complete.add(key)
+                record_kvio(self, "kvio_request_restored", request_id=req.req_id,
+                            seconds=time.monotonic() - began)
+
+        def finished_kvio(self, finished_req_ids=None):
+            # Keep the restore-ready batch barrier: mirror memfabric semantics so the
+            # downstream runner control flow (bs barrier, DP sync) stays unchanged.
+            ready = self._kvio_ready
+            if ready:
+                control = json.loads((LOG_ROOT / "control.json").read_text())
+                batch = LOG_ROOT / "restore-ready" / str((LOG_ROOT / "control.json").stat().st_mtime_ns)
+                batch.mkdir(parents=True, exist_ok=True)
+                if len(ready) >= control["bs"]:
+                    (batch / f"dp{self.vllm_config.parallel_config.data_parallel_rank}.ready").touch()
+                if all(
+                    (batch / f"dp{rank}.ready").is_file()
+                    for rank in range(self.vllm_config.parallel_config.data_parallel_size)
+                ):
+                    self._kvio_ready = set()
+                else:
+                    ready = set()
+            done = set()
+            if finished_req_ids:
+                self._kvio_restored.difference_update(finished_req_ids)
+                done = set(finished_req_ids)
+            return set(), ready if not finished_req_ids else (ready - set(finished_req_ids))
+
+        cls.register_kv_caches = wrapped_register_kvio
+        cls.start_load_kv = wrapped_start_kvio
+        cls.get_finished = finished_kvio
+        return
+
     import torch
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import infer_sfa_component_group_ids

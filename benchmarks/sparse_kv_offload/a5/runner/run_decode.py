@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 BUNDLE = Path(__file__).resolve().parent
-REPO = Path("/vllm-workspace/vllm-ascend")
+REPO = Path(os.environ.get("VLLM_ASCEND_REPO", "/vllm-workspace/vllm-ascend"))
 REPLAY_MAX_MODEL_LEN = 67584
 REPLAY_BLOCK_SIZE = 128
 REPLAY_TOPK = 2048
@@ -62,6 +62,25 @@ def build_arguments(options):
     prediction = getattr(options, "prefetch_hidden_states", False)
     if indexshare or prediction:
         offload.update(prefetch_indexshare_kv=indexshare, enable_prefetch_with_hidden_states=prediction)
+    backend = getattr(options, "transfer_backend", "memfabric")
+    offload["transfer_backend"] = backend
+    kvio_extra_keys = {}
+    if backend == "kvio":
+        kvio_cfg = json.loads(options.kvio_config)
+        for required in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel"):
+            if required not in kvio_cfg:
+                raise ValueError(f"--kvio-config missing required field {required}")
+            kvio_cfg[required] = str(Path(kvio_cfg[required]).resolve())
+        for key, value in kvio_cfg.items():
+            if key in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel"):
+                if not Path(value).is_file():
+                    raise ValueError(f"kvio resource does not exist: {key}={value}")
+        kvio_extra_keys = dict(kvio_cfg)
+        offload.update(kvio_runtime="ubc", **kvio_cfg)
+        options._kvio_paths = {
+            key: kvio_cfg[key]
+            for key in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel")
+        }
     if prediction:
         offload["prefetch_top_k"] = REPLAY_TOPK
     args = [
@@ -79,9 +98,9 @@ def build_arguments(options):
         "--tensor-parallel-size",
         "1",
         "--data-parallel-size",
-        "8",
+        str(getattr(options, "dp_size", 8)),
         "--data-parallel-size-local",
-        "8",
+        str(getattr(options, "dp_size", 8)),
         "--api-server-count",
         "1",
         "--enable-expert-parallel",
@@ -89,6 +108,7 @@ def build_arguments(options):
         "ascend",
         "--trust-remote-code",
         "--no-enable-prefix-caching",
+        "--no-async-scheduling",
         "--seed",
         "1024",
         "--max-model-len",
@@ -114,11 +134,15 @@ def build_arguments(options):
                 "kv_role": "kv_consumer",
                 "kv_port": getattr(options, "kv_port", 43310),
                 "engine_id": "matrix-turbo-no-prefetch-exact",
-                "kv_connector_extra_config": {
-                    "transfer_backend": "memfabric",
-                    "memfabric_transfer_protocol": "device_urma",
-                    "use_layerwise": True,
-                },
+                "kv_connector_extra_config": (
+                    {
+                        "transfer_backend": backend,
+                        "memfabric_transfer_protocol": "device_urma",
+                        "use_layerwise": True,
+                    }
+                    if backend == "memfabric"
+                    else {"transfer_backend": backend, "use_layerwise": True}
+                ),
             }
         ),
         "--compilation-config",
@@ -129,25 +153,32 @@ def build_arguments(options):
     return args, blocks
 
 
-def check_inputs(input_path, snapshot):
+def check_inputs(input_path, snapshot, expected_layers=79):
     summary = json.loads((input_path / "capture_summary.json").read_text())
     manifest = json.loads((snapshot / "manifest.json").read_text())
     tokens = json.loads((input_path / "tokenize.json").read_text())["tokens"]
     assert len(tokens) == manifest["prompt_tokens"] == 65536
     assert summary["status"] == "captured_rank_consistency_passed"
     assert hashlib.sha256((input_path / "request.json").read_bytes()).hexdigest() == summary["request_sha256"]
-    assert len(manifest["layers"]) == 79
+    assert len(manifest["layers"]) == expected_layers
     for layer in manifest["layers"]:
         assert (snapshot / layer["file"]).is_file(), layer["file"]
-    print("64K snapshot/input check passed: 79 layers, 65536 tokens", flush=True)
+    print(
+        f"64K snapshot/input check passed: {len(manifest['layers'])} layers, {manifest['prompt_tokens']} tokens",
+        flush=True,
+    )
 
 
 def prepare(options):
     """Generate isolated worker hooks and record the exact launch and source."""
     run = options.output.resolve()
     model_config = json.loads((options.model / "config.json").read_text())
-    if model_config["num_hidden_layers"] != 78:
-        raise ValueError("This replay supports the full 78-layer GLM-5.2 checkpoint")
+    main_layers = getattr(options, "main_layers", 78)
+    if model_config["num_hidden_layers"] != main_layers:
+        raise ValueError(
+            f"This replay expects {main_layers} main layers, "
+            f"but model has {model_config['num_hidden_layers']}"
+        )
     args, blocks = build_arguments(options)
     run.mkdir(parents=True, exist_ok=False)
     config = {
@@ -156,9 +187,10 @@ def prepare(options):
         "args": args,
         "capacity": options.local_bs,
         "cache_mode": options.cache_mode,
+        "dp_size": options.dp_size,
         "num_gpu_blocks": blocks,
         "model": str(options.model.resolve()),
-        "main_layers": 78,
+        "main_layers": main_layers,
         "profile_ranks": getattr(options, "profile_ranks", [0]),
         "input": str(options.input.resolve()),
         "snapshot": str(options.snapshot.resolve()),
@@ -217,6 +249,11 @@ def prepare(options):
         provenance["binding_sha256"] = {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in options.binding_dir.glob("*.so")
         }
+    if getattr(options, "transfer_backend", "memfabric") == "kvio":
+        provenance["kvio_config_raw"] = options.kvio_config
+        for key, value in getattr(options, "_kvio_paths", {}).items():
+            provenance[key] = value
+            provenance[key + "_sha256"] = hashlib.sha256(Path(value).read_bytes()).hexdigest()
     (run / "provenance.json").write_text(json.dumps(provenance, indent=2))
     (run / "source.diff").write_bytes(subprocess.check_output(["git", "diff", "HEAD"], cwd=REPO))
     return run, config
@@ -243,6 +280,8 @@ def measure(run, config, label, profiling=False):
                 str(run),
                 "--local-bs",
                 str(config["capacity"]),
+                "--dp-size",
+                str(config["dp_size"]),
                 "--run",
                 label,
             ],
@@ -254,7 +293,7 @@ def measure(run, config, label, profiling=False):
     after = fetch(config["port"], "/metrics")
     (run / (label + "-metrics-after.txt")).write_bytes(after)
     result = json.loads((run / label / "summary.json").read_text())
-    assert result["completed"] == 8 * config["capacity"] and result["every_dp_reached_local_bs"]
+    assert result["completed"] == config["dp_size"] * config["capacity"] and result["every_dp_reached_local_bs"]
     result["counters"] = {name: counter(after.decode(), name) - counter(before.decode(), name) for name in COUNTERS}
     print(label, result["mean_stable_tpot_ms"], flush=True)
     return result
@@ -318,12 +357,36 @@ def main():
     )
     parser.add_argument("--reference-summary", type=Path)
     parser.add_argument("--cache-mode", choices=("hbm", "offload"), required=True)
+    parser.add_argument("--dp-size", type=int, default=8, help="Data-parallel size (default: 8)")
+    parser.add_argument(
+        "--main-layers", type=int, default=78, help="Expected main (non-MTP) layer count (default: 78)"
+    )
+    parser.add_argument(
+        "--expected-layers",
+        type=int,
+        default=79,
+        help="Expected KV snapshot entry count: main layers + MTP (default: 79)",
+    )
+    parser.add_argument(
+        "--transfer-backend",
+        choices=("memfabric", "kvio"),
+        default="memfabric",
+        help="KV storage transport backend (default: memfabric)",
+    )
+    parser.add_argument(
+        "--kvio-config",
+        help="kvio backend config JSON; required iff --transfer-backend kvio. "
+        'Fields (SparseKVOffloadConfig names): kvio_urma_endpoint, kvio_urma_library, '
+        "kvio_urma_kernel (all required paths), kvio_urma_device (default udmac0d1e2), "
+        "kvio_urma_devices (JSON dict: physical NPU id -> urma device), "
+        "kvio_urma_aivs (default 64), kvio_urma_window (default 16)",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     options = parser.parse_args()
     if options.profile_only and (options.reference_summary is None or options.no_profile):
         parser.error("profile-only requires reference-summary and profiling enabled")
     if len(set(options.profile_ranks)) != len(options.profile_ranks) or any(
-        rank not in range(8) for rank in options.profile_ranks
+        rank not in range(options.dp_size) for rank in options.profile_ranks
     ):
         parser.error("profile-ranks must be distinct DP ranks in [0, 7]")
     if options.local_bs <= 0 or not 0 < options.memory_utilization <= 1:
@@ -332,13 +395,18 @@ def main():
         parser.error("prefetch-hidden-states requires prefetch-indexshare-kv")
     if options.num_gpu_blocks is not None and options.num_gpu_blocks <= 0:
         parser.error("num-gpu-blocks must be positive")
+    if options.transfer_backend == "kvio":
+        if not options.kvio_config:
+            parser.error("--transfer-backend kvio requires --kvio-config")
+    elif options.kvio_config:
+        parser.error("--kvio-config is only valid with --transfer-backend kvio")
     if options.env:
         assert options.env.is_file(), options.env
     if options.binding_dir:
         assert options.binding_dir.is_dir(), options.binding_dir
     if options.snapshot is None:
         options.snapshot = Path(json.loads((options.input / "capture_summary.json").read_text())["snapshot"])
-    check_inputs(options.input, options.snapshot)
+    check_inputs(options.input, options.snapshot, options.expected_layers)
     run, config = prepare(options)
     print("Output:", run, flush=True)
     if options.prepare_only:
@@ -362,9 +430,10 @@ def main():
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Model startup timed out")
                 time.sleep(3)
-        checks = list(run.glob("runtime-c8-dp*.json"))
-        assert len(checks) == 8
-        assert all(json.loads(path.read_text())["enable_sparse_li_c8"] for path in checks)
+        if getattr(options, "transfer_backend", "memfabric") == "memfabric":
+            checks = list(run.glob("runtime-c8-dp*.json"))
+            assert len(checks) == options.dp_size
+            assert all(json.loads(path.read_text())["enable_sparse_li_c8"] for path in checks)
         prefix = f"bs{options.local_bs}"
         if options.profile_only:
             result = json.loads(options.reference_summary.read_text())
@@ -373,8 +442,10 @@ def main():
             measure(run, config, prefix + "-profile", profiling=True)
         else:
             measure(run, config, prefix + "-r0")
-            audit = json.loads((run / f"graph-bs{options.local_bs}-dp0.json").read_text())
-            assert audit["graph_tokens"] == 4 * options.local_bs and "FULL" in audit["graph_mode"], audit
+            audit = None
+            if getattr(options, "transfer_backend", "memfabric") == "memfabric":
+                audit = json.loads((run / f"graph-bs{options.local_bs}-dp0.json").read_text())
+                assert audit["graph_tokens"] == 4 * options.local_bs and "FULL" in audit["graph_mode"], audit
             rounds = [measure(run, config, f"{prefix}-r{i}") for i in (1, 2, 3)]
             counts = {key: sum(row["counters"][key] for row in rounds) for key in COUNTERS}
             drafts, proposed, accepted = (counts[key] for key in COUNTERS)
@@ -382,7 +453,7 @@ def main():
                 "model": config["model"],
                 "main_layers": config["main_layers"],
                 "local_bs": options.local_bs,
-                "global_bs": 8 * options.local_bs,
+                "global_bs": options.dp_size * options.local_bs,
                 "prompt_tokens": 65536,
                 "output_tokens": 512,
                 "stable_token_window": list(REPLAY_STABLE_WINDOW),
@@ -394,10 +465,22 @@ def main():
                 "graph_audit": audit,
                 "prefetch": options.prefetch_hidden_states,
                 "indexshare_prefetch": options.prefetch_indexshare_kv,
-                "tps_definition": "sum of per-request steady output token rates across 8 ranks",
+                "tps_definition": (
+                    "sum of per-request steady output token rates across "
+                    f"{options.dp_size} ranks"
+                ),
             }
             (run / "summary.json").write_text(json.dumps(result, indent=2))
-            subprocess.run([sys.executable, str(BUNDLE / "check_repeatability.py"), str(run)], check=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(BUNDLE / "check_repeatability.py"),
+                    str(run),
+                    "--dp-size",
+                    str(config["dp_size"]),
+                ],
+                check=True,
+            )
             if not options.no_profile:
                 measure(run, config, prefix + "-profile", profiling=True)
     finally:

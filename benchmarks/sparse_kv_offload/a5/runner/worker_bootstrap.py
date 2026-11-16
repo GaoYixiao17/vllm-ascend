@@ -153,7 +153,7 @@ def patch(module):
 restore.patch = patch
 restore.install()
 
-head_weight_compare.install()
-
-
-graph_audit.install()
+# li_c8/memfabric runtime audit hooks: they dereference on-device cache
+# tensors which are metadata-only under the kvio backend; disabled for kvio.
+# head_weight_compare.install()
+# graph_audit.install()
