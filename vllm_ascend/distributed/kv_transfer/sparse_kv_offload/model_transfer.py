@@ -79,17 +79,14 @@ class ModelTransfer(KVIODescriptorPlanner):
         if provider not in ("ubc", "umc"):
             raise ValueError("kvio_runtime must be ubc or umc")
         runtime_config = dict(getattr(config, "kvio_runtime_config", {}))
-        # Multi-DP workers share one exported remote segment. Without an explicit
-        # remote_base_offset, every rank would address the same logical pool and
-        # overwrite each other's PUT data. Stagger each DP rank by the full logical
-        # pool extent so arenas stay disjoint inside the single exported segment.
-        if runtime_config.get("remote_base_offset") is None:
+        # UBC ranks need disjoint byte arenas; UMC uses dense slot addressing.
+        if provider == "ubc" and runtime_config.get("remote_base_offset") is None:
             try:
                 from vllm.distributed import get_dp_group
 
-                dp_rank = get_dp_group().rank_in_group
-                dp_size = get_dp_group().world_size
-            except Exception:
+                dp_group = get_dp_group()
+                dp_rank, dp_size = dp_group.rank_in_group, dp_group.world_size
+            except (ImportError, AssertionError):
                 dp_rank, dp_size = 0, 1
             if dp_size > 1:
                 runtime_config["remote_base_offset"] = dp_rank * remote_bytes

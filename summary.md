@@ -180,3 +180,128 @@ UBC 最近一次检查的日志停在 TP worker 分布式初始化，需检查�
 - 记录实际 runtime、GET/PUT、恢复读回或传输错误证据。
 - 单独增加同为 Gather + SFA 的 MemFabric 对照后，才讨论传输后端性能差异。
 - 每项新结果及时追加到本文件；已失败或未完成的测试不得改写成通过。
+
+
+---
+
+# A5 六主层 GLM-5.3 回归与复现记录
+
+更新日期：2026-11-17。基线：`cdb11318fea252ed86ac20cae9aecc1467171560`。
+
+## 修复范围
+
+- `client.py` 和 `check_repeatability.py` 接收 `--dp-size`，按实际 DP 数量路由、统计并检查 rank 集合，默认仍为 8。
+- KVIO 快照回放按请求的 main/indexer block IDs 恢复远端 KV 与设备 indexer/scale；全部写入并同步成功后才报告完成。主 KV 上传只传入快照实际占用的块。
+- MemFabric 安装原有 Graph 审计和 MTP 权重比较 hook；KVIO 不安装这些不适用的审计 hook。
+- 自动远端字节偏移仅用于 UBC；保留 UMC dense-slot 寻址及显式配置校验。
+- 删除 runner 的 FP8 源码覆盖加载器和四份旧源码副本（4804 行）。当前产品实现已有 FP8 支持；旧副本会遮蔽 KVIO 实现并导致内存规划函数参数不匹配。
+
+## 环境与证据目录
+
+所有 Git 拉取、提交、合入、推送只由 **node05 的 bob** 执行。共享主目录为 `/mnt/sfs_turbo/kvio/vllm-ascend`，分支 `kvio-ubc`。
+
+- 测试 worktree：`/mnt/sfs_turbo/kvio/vllm-ascend-review-fix`；测试完成合入后删除。
+- 计算：node03，容器 `kvio-test`，镜像 `kvio:1115`，CANN 9.1，Python 3.12.13，torch 2.10.0、torch_npu 2.10.0.post4、vLLM 0.29.0。
+- UBC 远端内存：node07，内网 `192.168.0.60`，独立 host exporter，64 GiB，控制端口 29973。测试结束后停止；旧 endpoint 不能复用。
+- UBC DP2 使用物理卡 1、2；MemFabric DP1 使用物理卡 3。
+- 模型：`/mnt/sfs_turbo/kvio/experiments/glm53-6layer-node07-64k-mtp3-20261117/model`，6 个主层 + 1 个 MTP 层，15 个权重分片，约 30.25 GiB 权重。
+- 原始日志和复现脚本：`/mnt/sfs_turbo/kvio/experiments/review-fix-six-layer-20261117`，下文简称 `$O`。
+- UBC native 库、kernel 和 Python companion：`/mnt/sfs_turbo/kvio/experiments/glm53-ubc-node03-node05-20261117`，下文简称 `$E`。本次未重新编译 native 库。
+
+## 已完成验证
+
+1. **CPU 回归：279 passed**，日志 `$O/final-unit-tests.log`。覆盖 DP 默认值及 1/2/8、错误 rank/重复性、恢复非连续块、FP8/indexer scale 布局、失败时不报告完成、UMC/UBC 偏移和接收器协议。
+2. **真实 Prefill：通过**。使用上述六层模型重新计算 65536 tokens，TP1，MTP3，产生七层真实快照。`capture-client.exit=0`；`input/capture_summary.json`、`capture/rank0/manifest.json` 保存输入与 payload 哈希。TP1 的 rank 检查只有一个 rank，不代表跨 TP 一致性验证。
+3. **UBC DP2 完整 Decode：通过**。`ubc-dp2-r4.exit=0`；两个 rank 完成 FULL Graph 捕获；预热 + 三轮测量，每 rank 每轮输出 512 tokens，三轮 token 多重集一致。平均 TPOT 42.4218 ms，汇总吞吐约 47.1486 tokens/s。证据：`ubc-dp2-r4/{summary,repeatability}.json`、`service.log`、`restore.pid*.jsonl`。
+4. **MemFabric DP1 完整 Decode：通过**。`memfabric-dp1-r7` 使用下述匹配的独立运行包与 C8 算子包；Graph 审计文件正常生成，预热及三轮重复性检查通过。驱动退出码为 0，平均 TPOT 19.1329 ms；完整数值见该目录 `summary.json`。
+
+这些是六主层减层模型的功能回归结果，不代表完整 GLM-5.3 的质量或性能；未执行完整仓库测试、DP8 NPU 推理、原生 UMC 推理。UBC 本轮 MTP acceptance 为 0，不能据此宣称 MTP 提速。
+
+## 复现步骤
+
+先检查 `npu-smi info`、`docker ps` 和 vLLM 进程，只使用空闲卡，不重启其他人的容器或服务。共享模型和历史编译产物必须保留。
+
+### CPU 测试
+
+在可用节点的 `kvio-test` 内执行，`S` 指向待测 checkout：
+
+```bash
+S=/mnt/sfs_turbo/kvio/vllm-ascend
+cd "$S"
+PYTHONPATH="$S" python -m pytest -q \
+  tests/ut/tools/test_a5_sparse_kv_runner.py \
+  tests/ut/tools/test_a5_staged_restore.py \
+  tests/ut/ops/test_model_runtime_safety.py \
+  tests/ut/ops/test_asu_over_ubc.py \
+  tests/ut/kv_offload/test_kvio_pd_worker.py \
+  tests/ut/kv_offload/test_kvio_pd_protocol_scale.py \
+  tests/ut/distributed/kv_transfer/sparse_kv_offload/test_kvio_urma_config.py
+```
+
+### 快照与运行环境
+
+保留 `$O/capture-launch.sh`、`capture-bootstrap/sitecustomize.py`、`run-capture.py`、`input/` 作为本次真实快照生成依据。新模型必须重新生成快照，不能把完整模型的 MTP 快照改名冒充六层模型快照。
+
+复用本次快照时，先复制 `$O/env.sh`、`decode-env.sh`、`memfabric-env.sh`、`run-backend.sh` 到新的运行目录，并将脚本里的旧 worktree 路径替换为当前 `$S`，检查卡号、IP、端口和输出目录。输出目录必须全新，保留失败尝试日志。
+
+容器内通过 root 读取 bob 所有的 checkout 时，仅在测试进程配置 Git 信任，供 runner 记录来源：
+
+```bash
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0="$S" VLLM_ASCEND_REPO="$S"
+```
+
+### UBC 内存池和 Decode
+
+在 node07 启动独立 exporter；确认端口未占用、内存足够，并等待日志 READY 及 endpoint 文件生成后再启动计算。endpoint 含运行时访问元数据，不提交到 Git；exporter 必须活到所有客户端结束。
+
+```bash
+# node07；NEW 是本轮新建的共享实验目录
+umask 077
+"$E/host_server" udmac0d1e2 192.168.0.60 29973 \
+  "$NEW/endpoint.yaml" 68719476736
+```
+
+参考 `$O/ubc-config.json`，将 endpoint 改为本轮新文件；库和 kernel 使用 `$E/native/{libkvio_urma.so,kernel.o}`，companion 通过 `$E/python` 加入 `PYTHONPATH`。本次 `kvio_urma_device=udmac0d1e2`、`kvio_urma_aivs=2`、`kvio_urma_window=16`。其他物理卡需要先核对 URMA device 映射。
+
+在 node03 的容器执行（`ENV` 为本轮修正后的环境脚本）：
+
+```bash
+python "$S/benchmarks/sparse_kv_offload/a5/runner/run_decode.py" \
+  --model /mnt/sfs_turbo/kvio/experiments/glm53-6layer-node07-64k-mtp3-20261117/model \
+  --input "$O/input" --output "$NEW/ubc-dp2" --env "$ENV" \
+  --cache-mode offload --transfer-backend kvio \
+  --kvio-config "$(cat "$NEW/ubc-config.json")" \
+  --dp-size 2 --main-layers 6 --expected-layers 7 --local-bs 1 \
+  --memory-utilization 0.8 --port 18874 --kv-port 46373 --no-profile
+```
+
+核对驱动退出码、四轮 `completed=2`、`every_dp_reached_local_bs=true`、`repeatability.json` 的 `all_rounds_match=true`，以及两个 rank 的 Graph 捕获与恢复日志。KVIO 不生成 MemFabric 专用 `graph-bs*.json`。
+
+### MemFabric 依赖与 Decode
+
+`kvio:1115` 的默认环境不能直接完成本次 MemFabric 回归。使用 `$O/memfabric-runtime`（memfabric-hybrid 1.3.0，commit `4bad3e24285bf83524a365ff09c2c2db34d862ef`，CANN 9.1 构建）整体加入 `PYTHONPATH`，并将其 `memfabric_hybrid/lib` 加入 `LD_LIBRARY_PATH`。只复制 `libhcom.so` 或混用其他版本的 Python 扩展不足以修复初始化。
+
+将 `$O/memfabric-opp/vendors/kvio_sfa_fp8_transformer` 前置于 `ASCEND_CUSTOM_OPP_PATH`，随后保留主仓库的 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer`。该独立包提供 `aclnnSfaOffloadC8`，来自已保留的历史 CANN 9.1 FP8 验证产物；本次没有替换全局算子包。
+
+参考 `$O/memfabric-env.sh`，使用上面同一个 runner，改为 `--transfer-backend memfabric --dp-size 1 --port 18875 --kv-port 46375`，去掉 `--kvio-config`，选择新输出目录。检查 `graph-bs1-dp0.json` 的 FULL 模式和 4 个 graph tokens，以及三轮 token 一致性。
+
+## 排障记录
+
+| 现象 | 原因及处理 |
+|---|---|
+| endpoint 不存在 | 64 GiB exporter 正在初始化；等待 READY，不能复用退出进程的 endpoint。 |
+| Git rev-parse 返回 128 | 容器 root 读取 bob 的 worktree；使用上面的进程级 safe.directory。 |
+| 内存规划函数拒绝 sparse_kv_offload_config | runner 加载旧源码副本；删除覆盖机制，直接使用产品实现，不能仅吞掉参数。 |
+| MemFabric offload.initialize 失败 | 默认包缺少 libhcom 或混用版本；切换整套 CANN 9.1 匹配运行包。 |
+| aclnnSfaOffloadC8 不存在 | 共享默认算子包未提供该 MemFabric 路径；仅本轮测试加载独立 FP8 C8 vendor。 |
+| 退出时 EngineDeadError | runner 完成重复性检查后终止自己创建的服务进程组。必须同时核对驱动退出码和完整结果，不能单凭 shutdown 日志判成推理失败或成功。 |
+
+## 合入约定
+
+每次合入前，由 node05 的 bob 在干净主目录执行 `git pull --ff-only origin kvio-ubc`。若远端前进，先将新基线合入修复 worktree，处理冲突并重跑受影响验证；不得 reset 或覆盖未推送工作。验证通过后使用 `pengwwang <pengwang.xd@gmail.com>` 和 Signed-off-by 提交，合入 `kvio-ubc`，连同本文件一起推送。确认远端提交一致后，清理本次 worktree 和自建测试进程，保留模型、快照及原始证据。
+
+
+### Cross-backend comparison boundary
+
+The DP2 UBC and DP1 MemFabric rank-0 token hashes differ. Each backend is repeatable across its three measured rounds. Their parallelism and attention paths differ, so this run establishes functional replay and within-backend repeatability, not numerical equivalence between backends or a controlled performance comparison.

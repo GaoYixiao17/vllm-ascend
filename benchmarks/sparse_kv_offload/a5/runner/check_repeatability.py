@@ -13,7 +13,11 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
+    parser.add_argument("--dp-size", type=int, default=8)
     options = parser.parse_args()
+    if options.dp_size <= 0:
+        parser.error("dp-size must be positive")
+    expected_ranks = {str(rank) for rank in range(options.dp_size)}
     rounds = sorted(options.run.glob("bs*-r[123]"))
     assert len(rounds) == 3
     outputs = {}
@@ -25,17 +29,18 @@ def main():
             signature = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
             rank = str(row["rank"])
             ranks.setdefault(rank, Counter())[signature] += 1
-        assert len(ranks) == 8
+        assert set(ranks) == expected_ranks, f"Unexpected DP ranks in {folder}: {sorted(ranks)}"
         outputs[folder.name] = {rank: dict(counter) for rank, counter in ranks.items()}
     reference = outputs[rounds[0].name]
     result = {
+        "dp_size": options.dp_size,
         "comparison": "Token ID sequence multisets per DP rank; client ordinal is not scheduler row identity.",
         "rounds": outputs,
         "matching_ranks": {
             label: [rank for rank in reference if ranks[rank] == reference[rank]] for label, ranks in outputs.items()
         },
     }
-    result["all_rounds_match"] = all(len(ranks) == 8 for ranks in result["matching_ranks"].values())
+    result["all_rounds_match"] = all(set(ranks) == expected_ranks for ranks in result["matching_ranks"].values())
     (options.run / "repeatability.json").write_text(json.dumps(result, indent=2))
     print(json.dumps({key: value for key, value in result.items() if key != "rounds"}, indent=2))
     if not result["all_rounds_match"]:

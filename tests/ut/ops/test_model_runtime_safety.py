@@ -91,3 +91,46 @@ def test_umc_device_buffers_are_allocated_before_registering_mrs(api, monkeypatc
         monkeypatch.setattr(torch, name, checked)
     assert runtime.initialize(layout, [region], dict(max_io=8)).max_io == 8
     assert registered[0] and runtime._registered == (region,)
+
+
+@pytest.mark.parametrize("provider", ["ubc", "umc"])
+@pytest.mark.parametrize("rank,size", [(0, 1), (0, 2), (1, 2), (7, 8)])
+@pytest.mark.parametrize("offset", [None, 0, 64])
+def test_model_remote_offset_is_ubc_only(api, monkeypatch, provider, rank, size, offset):
+    import importlib
+
+    import vllm.distributed
+
+    module = importlib.import_module("asu_over_ubc_contract.model_transfer")
+    monkeypatch.setattr(vllm.distributed, "get_dp_group", lambda: SimpleNamespace(rank_in_group=rank, world_size=size))
+    settings = {} if offset is None else {"remote_base_offset": offset}
+    config = SimpleNamespace(kvio_runtime=provider, kvio_runtime_config=settings)
+    observed = {}
+
+    class Runtime:
+        supports_graph = False
+
+        def initialize(self, layout, regions, options):
+            observed.update(options)
+            if provider == "umc":
+                module.UmcRuntimeAdapter._validate_config(self, options)
+            return None
+
+    def create():
+        return module.ModelTransfer(
+            [torch.zeros(32, dtype=torch.uint8)],
+            [module.ModelPlane(0, 0, 0, 0, 2, 4, 4)],
+            32,
+            config,
+            runtime=Runtime(),
+            max_io=2,
+        )
+
+    if provider == "umc" and offset == 64:
+        with pytest.raises(ValueError, match="UBC-only"):
+            create()
+    else:
+        create()
+        expected = rank * 32 if provider == "ubc" and offset is None else (offset or 0)
+        assert observed.get("remote_base_offset", 0) == expected
+    assert settings == ({} if offset is None else {"remote_base_offset": offset})

@@ -6,7 +6,6 @@ from dataclasses import replace
 import importlib.abc
 import importlib.machinery
 import sys
-import fp8_port  # noqa: F401 - installs import hooks
 
 TARGET = "vllm_ascend.device.hardware_profile"
 

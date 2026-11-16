@@ -13,7 +13,6 @@ from pathlib import Path
 
 from stream_response import read_stream
 
-DP_SIZE = 8
 PROMPT_TOKENS = 65536
 STABLE_WINDOW = (80, 464)
 MIN_STABLE_TOKENS = (STABLE_WINDOW[1] - STABLE_WINDOW[0]) // 2
@@ -60,8 +59,11 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--local-bs", type=int, required=True)
+    parser.add_argument("--dp-size", type=int, default=8)
     parser.add_argument("--run", required=True)
     options = parser.parse_args()
+    if options.dp_size <= 0 or options.local_bs <= 0:
+        parser.error("dp-size and local-bs must be positive")
     output = options.output_root / options.run
     output.mkdir(exist_ok=False)
 
@@ -120,7 +122,7 @@ def main():
 
     thread = threading.Thread(target=monitor)
     thread.start()
-    barrier = threading.Barrier(DP_SIZE * options.local_bs)
+    barrier = threading.Barrier(options.dp_size * options.local_bs)
 
     def call(rank, local):
         index = rank * options.local_bs + local
@@ -169,8 +171,10 @@ def main():
             raise
 
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=DP_SIZE * options.local_bs) as pool:
-            futures = [pool.submit(call, rank, local) for rank in range(DP_SIZE) for local in range(options.local_bs)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=options.dp_size * options.local_bs) as pool:
+            futures = [
+                pool.submit(call, rank, local) for rank in range(options.dp_size) for local in range(options.local_bs)
+            ]
             completed = [future.result() for future in futures]
     finally:
         stop.set()
@@ -184,7 +188,7 @@ def main():
         index = row["rank"] * options.local_bs + row["local"]
         (output / f"item{index:04d}" / "result.json").write_text(json.dumps(row, ensure_ascii=False, indent=2))
         results.append(row)
-    maximum = {str(rank): 0 for rank in range(DP_SIZE)}
+    maximum = {str(rank): 0 for rank in range(options.dp_size)}
     for sample in samples:
         for row in sample["rows"]:
             if row.startswith("vllm:num_requests_running{") and 'engine="' in row:
@@ -193,9 +197,10 @@ def main():
     summary = {
         "completed": len(results),
         "local_bs": options.local_bs,
-        "global_bs": DP_SIZE * options.local_bs,
+        "dp_size": options.dp_size,
+        "global_bs": options.dp_size * options.local_bs,
         "observed_max_running_per_dp": maximum,
-        "every_dp_reached_local_bs": all(maximum[str(rank)] >= options.local_bs for rank in range(DP_SIZE)),
+        "every_dp_reached_local_bs": all(maximum[str(rank)] >= options.local_bs for rank in range(options.dp_size)),
         "mean_stable_tpot_ms": sum(row["stable_tpot_ms"] for row in results) / len(results),
         "steady_global_tps": sum(1000 / row["stable_tpot_ms"] for row in results),
         "full_batch_window": time_window,

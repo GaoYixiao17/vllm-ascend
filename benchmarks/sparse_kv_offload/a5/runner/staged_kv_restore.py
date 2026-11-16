@@ -99,9 +99,13 @@ def patch(module):
             names = list(self.offload_manager.offload_layer_names)
             assert all(name in by_name for name in names), [n for n in names if n not in by_name]
             ordered = dict(manifest, layers=[by_name[name] for name in names])
-            (LOG_ROOT / f"snapshot-layers-kvio-dp{self.vllm_config.parallel_config.data_parallel_rank}.json").write_text(
-                json.dumps({"model": self.vllm_config.model_config.model, "layers": names,
-                            "source_snapshot": str(SNAPSHOT)}, indent=2)
+            (
+                LOG_ROOT / f"snapshot-layers-kvio-dp{self.vllm_config.parallel_config.data_parallel_rank}.json"
+            ).write_text(
+                json.dumps(
+                    {"model": self.vllm_config.model_config.model, "layers": names, "source_snapshot": str(SNAPSHOT)},
+                    indent=2,
+                )
             )
             self._kvio_staged_payload = []
             self._kvio_staged_manifest = ordered
@@ -111,6 +115,13 @@ def patch(module):
                 payload = torch.load(p, map_location="cpu", weights_only=True, mmap=True)
                 assert set(payload) == set(layer["components"])
                 self._kvio_staged_payload.append(payload)
+            components = {
+                (module._layer_number(layer["layer"]), key)
+                for layer, payload in zip(ordered["layers"], self._kvio_staged_payload)
+                for key, source in payload.items()
+                if source.numel()
+            }
+            assert components == self._components.keys(), "Snapshot components differ from registered caches"
             self._kvio_ready = set()
             self._kvio_restored = set()
             record_kvio(self, "kvio_snapshot_loaded", layers=len(ordered["layers"]))
@@ -120,46 +131,51 @@ def patch(module):
             storage = getattr(self.offload_manager, "native_storage", None)
             if storage is None:
                 raise RuntimeError("kvio snapshot restore requires native_storage (transfer_backend=kvio)")
-            names = list(self.offload_manager.offload_layer_names)
             for req in metadata.requests:
                 if req.req_id in self._kvio_restored:
                     continue
                 began = time.monotonic()
-                # The engine's block allocator assigns per-request block IDs; map
-                # snapshot pages onto the request's actual blocks so attention's
-                # GET addresses find the payload regardless of allocation order.
-                main_ids = torch.tensor(list(req.main_block_ids), dtype=torch.int64)
-                assert main_ids.numel() >= self._kvio_staged_payload[0]["k"].shape[0], (
-                    main_ids.numel(),
-                    self._kvio_staged_payload[0]["k"].shape[0],
-                )
-                for i, layer in enumerate(self._kvio_staged_manifest["layers"]):
-                    payload = self._kvio_staged_payload[i]
-                    # Full-model fp8 snapshots pack KV into a single k plane (656B/token);
-                    # some layers also carry indexer/scale, but those stay on-device.
-                    # Upload exactly what the remote pool layout expects: the k plane.
-                    assert "k" in payload, (layer["layer"], sorted(payload))
-                    storage.upload_snapshot(
-                        layer["layer"], payload["k"].cpu(), block_ids=main_ids
-                    )
-                # upload_snapshot already validates every PUT via check_step inside
-                # the native transport (CQE status + sticky error latch). The remote
-                # pool views are metadata-only tensors here; a direct cpu() readback
-                # is impossible by design, so no extra readback is performed.
-                torch.npu.synchronize()
-                self._kvio_ready.add(req.req_id)
-                self._kvio_restored.add(req.req_id)
-                # The snapshot payload is already in the remote pool; there is no
-                # live Producer, so mark the P/D receive state complete directly
-                # to keep the receiver's deadline expiry from failing the request.
+                assert req.num_tokens == self._kvio_staged_manifest["prompt_tokens"]
+                main_ids = torch.tensor(req.main_block_ids, dtype=torch.int64)
                 external = get_external_request_id(req.req_id)
+                # Keep allocation ownership until both remote KV and device caches
+                # are complete; cancellation must not recycle a destination block.
                 with self._lock:
-                    state = self._requests.get(external)
-                    if state is not None:
-                        for key in self._components:
-                            state.complete.add(key)
-                record_kvio(self, "kvio_request_restored", request_id=req.req_id,
-                            seconds=time.monotonic() - began)
+                    state = self._requests[external]
+                    restored = set()
+                    for layer, payload in zip(self._kvio_staged_manifest["layers"], self._kvio_staged_payload):
+                        layer_id = module._layer_number(layer["layer"])
+                        storage.upload_snapshot(
+                            layer["layer"], payload["k"], payload.get("v"), block_ids=main_ids[: payload["k"].shape[0]]
+                        )
+                        restored.update(
+                            (layer_id, key) for key in ("k", "v") if key in payload and payload[key].numel()
+                        )
+                        for key in ("indexer", "scale"):
+                            source = payload.get(key)
+                            if source is None or not source.numel():
+                                continue
+                            component = self._components[layer_id, key]
+                            target = component.tensor
+                            info = layer["components"][key]
+                            assert target.dtype == source.dtype and target.shape[1:] == source.shape[1:]
+                            assert component.block_size == info["external_block_size"]
+                            assert target.shape[0] // self.kv_cache_config.num_blocks == info["scale"]
+                            # byte_blocks already folds kernel rows into scheduler
+                            # blocks, including packed indexer and scale layouts.
+                            blocks = source.view(torch.uint8).reshape(-1, component.byte_blocks.shape[1])
+                            count = (req.num_tokens + component.block_size - 1) // component.block_size
+                            assert blocks.shape[0] == count
+                            indices = torch.tensor(
+                                req.indexer_block_ids[:count], dtype=torch.int64, device=target.device
+                            )
+                            component.byte_blocks.index_copy_(0, indices, blocks.to(target.device))
+                            restored.add((layer_id, key))
+                    torch.npu.synchronize()
+                    state.complete.update(restored)
+                    self._kvio_ready.add(req.req_id)
+                    self._kvio_restored.add(req.req_id)
+                record_kvio(self, "kvio_request_restored", request_id=req.req_id, seconds=time.monotonic() - began)
 
         def finished_kvio(self, finished_req_ids=None):
             # Keep the restore-ready batch barrier: mirror memfabric semantics so the
@@ -178,10 +194,8 @@ def patch(module):
                     self._kvio_ready = set()
                 else:
                     ready = set()
-            done = set()
             if finished_req_ids:
                 self._kvio_restored.difference_update(finished_req_ids)
-                done = set(finished_req_ids)
             return set(), ready if not finished_req_ids else (ready - set(finished_req_ids))
 
         cls.register_kv_caches = wrapped_register_kvio
@@ -190,7 +204,6 @@ def patch(module):
         return
 
     import torch
-
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import infer_sfa_component_group_ids
 
     cls = module.SFAPDRD2HConsumerWorker
@@ -352,14 +365,7 @@ class Loader(importlib.abc.Loader):
         return self.base.create_module(spec)
 
     def exec_module(self, module):
-        # Compose the acceptance hook with the FP8 cache override.
-        import fp8_port
-
-        source = fp8_port.ROOT / (module.__name__ + ".py")
-        if source.is_file():
-            exec(compile(source.read_text(), str(source), "exec"), module.__dict__)
-        else:
-            self.base.exec_module(module)
+        self.base.exec_module(module)
         patch(module)
 
 

@@ -10,7 +10,7 @@ import a5_offload_compat  # noqa: F401 - installs import hooks
 import graph_audit
 import head_weight_compare
 import staged_kv_restore as restore
-from benchmark_paths import BINDING_DIR, RUN, CACHE_MODE
+from benchmark_paths import BINDING_DIR, RUN, CACHE_MODE, TRANSFER_BACKEND
 
 import vllm_ascend
 
@@ -153,7 +153,7 @@ def patch(module):
 restore.patch = patch
 restore.install()
 
-# li_c8/memfabric runtime audit hooks: they dereference on-device cache
-# tensors which are metadata-only under the kvio backend; disabled for kvio.
-# head_weight_compare.install()
-# graph_audit.install()
+# The MemFabric audit inspects cache tensors that are metadata-only under KVIO.
+if TRANSFER_BACKEND == "memfabric":
+    head_weight_compare.install()
+    graph_audit.install()

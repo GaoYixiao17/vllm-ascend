@@ -42,7 +42,7 @@ def counter(raw, name):
 
 
 def build_arguments(options):
-    """Use the measured TP1/DP8/EP8 C8 configuration; vary only BS and budget."""
+    """Use TP1 and the requested DP size with the measured C8 configuration."""
     # 64K/128 = 512 prefix blocks, plus five decode blocks and shared headroom.
     # Reserve the pool's null block as well as one max-length request.
     minimum_blocks = (REPLAY_MAX_MODEL_LEN + REPLAY_BLOCK_SIZE - 1) // REPLAY_BLOCK_SIZE + 1
@@ -62,27 +62,20 @@ def build_arguments(options):
     prediction = getattr(options, "prefetch_hidden_states", False)
     if indexshare or prediction:
         offload.update(prefetch_indexshare_kv=indexshare, enable_prefetch_with_hidden_states=prediction)
-    backend = getattr(options, "transfer_backend", "memfabric")
+    backend = options.transfer_backend
     offload["transfer_backend"] = backend
-    kvio_extra_keys = {}
     if backend == "kvio":
         kvio_cfg = json.loads(options.kvio_config)
         for required in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel"):
             if required not in kvio_cfg:
                 raise ValueError(f"--kvio-config missing required field {required}")
             kvio_cfg[required] = str(Path(kvio_cfg[required]).resolve())
-        for key, value in kvio_cfg.items():
-            if key in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel"):
-                if not Path(value).is_file():
-                    raise ValueError(f"kvio resource does not exist: {key}={value}")
-        kvio_extra_keys = dict(kvio_cfg)
-        offload.update(kvio_runtime="ubc", **kvio_cfg)
+            if not Path(kvio_cfg[required]).is_file():
+                raise ValueError(f"kvio resource does not exist: {required}={kvio_cfg[required]}")
+        offload.update({"kvio_runtime": "ubc", **kvio_cfg})
         options._kvio_paths = {
-            key: kvio_cfg[key]
-            for key in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel")
+            key: kvio_cfg[key] for key in ("kvio_urma_endpoint", "kvio_urma_library", "kvio_urma_kernel")
         }
-    if prediction:
-        offload["prefetch_top_k"] = REPLAY_TOPK
     args = [
         sys.executable,
         "-m",
@@ -98,9 +91,9 @@ def build_arguments(options):
         "--tensor-parallel-size",
         "1",
         "--data-parallel-size",
-        str(getattr(options, "dp_size", 8)),
+        str(options.dp_size),
         "--data-parallel-size-local",
-        str(getattr(options, "dp_size", 8)),
+        str(options.dp_size),
         "--api-server-count",
         "1",
         "--enable-expert-parallel",
@@ -176,8 +169,7 @@ def prepare(options):
     main_layers = getattr(options, "main_layers", 78)
     if model_config["num_hidden_layers"] != main_layers:
         raise ValueError(
-            f"This replay expects {main_layers} main layers, "
-            f"but model has {model_config['num_hidden_layers']}"
+            f"This replay expects {main_layers} main layers, but model has {model_config['num_hidden_layers']}"
         )
     args, blocks = build_arguments(options)
     run.mkdir(parents=True, exist_ok=False)
@@ -188,6 +180,7 @@ def prepare(options):
         "capacity": options.local_bs,
         "cache_mode": options.cache_mode,
         "dp_size": options.dp_size,
+        "transfer_backend": options.transfer_backend,
         "num_gpu_blocks": blocks,
         "model": str(options.model.resolve()),
         "main_layers": main_layers,
@@ -206,6 +199,7 @@ def prepare(options):
             [
                 f"RUN = Path({str(run)!r})",
                 f"CACHE_MODE = {options.cache_mode!r}",
+                f"TRANSFER_BACKEND = {options.transfer_backend!r}",
                 f"INPUT = Path({str(options.input.resolve())!r})",
                 f"SNAPSHOT = Path({str(options.snapshot.resolve())!r})",
                 "BINDING_DIR = None"
@@ -249,7 +243,7 @@ def prepare(options):
         provenance["binding_sha256"] = {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in options.binding_dir.glob("*.so")
         }
-    if getattr(options, "transfer_backend", "memfabric") == "kvio":
+    if options.transfer_backend == "kvio":
         provenance["kvio_config_raw"] = options.kvio_config
         for key, value in getattr(options, "_kvio_paths", {}).items():
             provenance[key] = value
@@ -358,9 +352,7 @@ def main():
     parser.add_argument("--reference-summary", type=Path)
     parser.add_argument("--cache-mode", choices=("hbm", "offload"), required=True)
     parser.add_argument("--dp-size", type=int, default=8, help="Data-parallel size (default: 8)")
-    parser.add_argument(
-        "--main-layers", type=int, default=78, help="Expected main (non-MTP) layer count (default: 78)"
-    )
+    parser.add_argument("--main-layers", type=int, default=78, help="Expected main (non-MTP) layer count (default: 78)")
     parser.add_argument(
         "--expected-layers",
         type=int,
@@ -376,7 +368,7 @@ def main():
     parser.add_argument(
         "--kvio-config",
         help="kvio backend config JSON; required iff --transfer-backend kvio. "
-        'Fields (SparseKVOffloadConfig names): kvio_urma_endpoint, kvio_urma_library, '
+        "Fields (SparseKVOffloadConfig names): kvio_urma_endpoint, kvio_urma_library, "
         "kvio_urma_kernel (all required paths), kvio_urma_device (default udmac0d1e2), "
         "kvio_urma_devices (JSON dict: physical NPU id -> urma device), "
         "kvio_urma_aivs (default 64), kvio_urma_window (default 16)",
@@ -385,10 +377,12 @@ def main():
     options = parser.parse_args()
     if options.profile_only and (options.reference_summary is None or options.no_profile):
         parser.error("profile-only requires reference-summary and profiling enabled")
+    if options.dp_size <= 0:
+        parser.error("dp-size must be positive")
     if len(set(options.profile_ranks)) != len(options.profile_ranks) or any(
         rank not in range(options.dp_size) for rank in options.profile_ranks
     ):
-        parser.error("profile-ranks must be distinct DP ranks in [0, 7]")
+        parser.error(f"profile-ranks must be distinct DP ranks in [0, {options.dp_size - 1}]")
     if options.local_bs <= 0 or not 0 < options.memory_utilization <= 1:
         parser.error("local-bs must be positive and memory-utilization must be in (0, 1]")
     if options.prefetch_hidden_states and not options.prefetch_indexshare_kv:
@@ -430,7 +424,7 @@ def main():
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Model startup timed out")
                 time.sleep(3)
-        if getattr(options, "transfer_backend", "memfabric") == "memfabric":
+        if options.transfer_backend == "memfabric":
             checks = list(run.glob("runtime-c8-dp*.json"))
             assert len(checks) == options.dp_size
             assert all(json.loads(path.read_text())["enable_sparse_li_c8"] for path in checks)
@@ -443,7 +437,7 @@ def main():
         else:
             measure(run, config, prefix + "-r0")
             audit = None
-            if getattr(options, "transfer_backend", "memfabric") == "memfabric":
+            if options.transfer_backend == "memfabric":
                 audit = json.loads((run / f"graph-bs{options.local_bs}-dp0.json").read_text())
                 assert audit["graph_tokens"] == 4 * options.local_bs and "FULL" in audit["graph_mode"], audit
             rounds = [measure(run, config, f"{prefix}-r{i}") for i in (1, 2, 3)]
@@ -465,10 +459,7 @@ def main():
                 "graph_audit": audit,
                 "prefetch": options.prefetch_hidden_states,
                 "indexshare_prefetch": options.prefetch_indexshare_kv,
-                "tps_definition": (
-                    "sum of per-request steady output token rates across "
-                    f"{options.dp_size} ranks"
-                ),
+                "tps_definition": (f"sum of per-request steady output token rates across {options.dp_size} ranks"),
             }
             (run / "summary.json").write_text(json.dumps(result, indent=2))
             subprocess.run(
@@ -484,10 +475,6 @@ def main():
             if not options.no_profile:
                 measure(run, config, prefix + "-profile", profiling=True)
     finally:
-        import traceback
-
-        print("DRIVER_CLEANUP", time.time(), "active_exception", repr(sys.exception()), flush=True)
-        traceback.print_exc()
         # An exited API process can leave workers blocked in HCCL startup.
         # The server owns this session, so always clean its process group.
         with contextlib.suppress(ProcessLookupError):
