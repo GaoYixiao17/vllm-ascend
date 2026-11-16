@@ -305,3 +305,105 @@ python "$S/benchmarks/sparse_kv_offload/a5/runner/run_decode.py" \
 ### Cross-backend comparison boundary
 
 The DP2 UBC and DP1 MemFabric rank-0 token hashes differ. Each backend is repeatable across its three measured rounds. Their parallelism and attention paths differ, so this run establishes functional replay and within-backend repeatability, not numerical equivalence between backends or a controlled performance comparison.
+
+## MemFabric 预取矩阵：过程记录（最终结果见下文）
+
+最初计划统一 attention_backend=gather_sfa、TP8、BS1、65536 输入、128 输出、MTP3、主模型 FULL Graph。
+四组分别为 mf-none（两类预取关闭）、mf-index（仅 IndexShare）、mf-hidden（仅 hidden-state）、mf-both（两类同时开启）。
+prefetch_top_k=2048，其余配置保持一致。每组一次预热，随后三次串行请求，记录 TPOT 中位数和最小/最大值、TTFT、输出逐 token 一致性、MTP 草稿/接受数、8 rank 实际图回放。
+
+脚本：实验根目录下 prefetch-client.py，各组 launch.sh / backend-config.json / summary.json。
+启动客户端：`docker exec kvio-test python "$O/prefetch-client.py" mf-none`，其他组替换 case 名称。
+
+现场变化：kvio-test 在 2026-11-16 17:38:18 UTC 退出，退出码 137，OOMKilled=false；不能确认停止来源。
+再次测试前已恢复专用容器。node07 有其他任务，每卡约 16 GiB 剩余 HBM；测试预算保持 0.08。
+所有数据均带图审计开销且共享机器，不作为独占机器的性能结论；当前尚无这四组的性能结果。
+
+### 预取测试依赖修复
+
+镜像默认 memfabric-hybrid=1.2.0，缺少当前 connector 导入的 TransDataOpType。仅补 extend 动态库不足。
+四组改为通过 PYTHONPATH 隔离加载历史 memfabric-1.3-cann91 完整包（实验 memfabric/runtime-1.3-cann91），同时调整 LD_LIBRARY_PATH；不覆盖镜像系统包。
+初次失败日志：mf-none/startup-mf12-api-error.log。修复后仍需完整模型运行验收。
+
+### 预取关闭组 Gather 图捕获失败与矩阵修订
+
+MemFabric 1.3 已完成内存初始化；强制 gather_sfa 且关闭预取时，图捕获在 sfa_kv_offload.py:1070 报 Dual prefetch requires IndexShare Gather state。
+不修改产品代码绕过该检查。四组现统一显式 attention_backend=sfa_offload，仅改变两个预取开关；双预取由 use_gather_sfa 自动选择 Gather + SFA。
+因此后续比较是预取配置整体效果，包含双预取引起的内部路径切换，不能归因于纯预取 I/O 重叠收益。日志 mf-none/startup-explicit-gather-state.log。
+另一次重试启动时余量降至 4.35 GiB，低于运行时所需 7.34 GiB；其他任务退出后恢复，日志 mf-none/startup-hbm-pressure.log。
+
+### TP8 预取基线已完成
+
+共享分支现为 7f84ed21e，不能将旧 cdb11318f HBM 时间作为本矩阵严格基线。
+默认共享算子包不含 aclnnSfaOffloadC8；四组加载独立 vendor：experiments/review-fix-six-layer-20261117/memfabric-opp/vendors/kvio_sfa_fp8_transformer，并保留共享主 vendor。来源为已有 CANN9.1 FP8 验证产物。
+无预取 mf-none：预热 + 三轮均完成 128 tokens；TPOT 中位数 30.8544 ms，范围 30.6022–31.7162 ms，TTFT 中位数 0.3640 s；三轮输出可重复。每 rank 累计 508 次 FULL replay（包含预热），测量草稿 1143、接受 0。与旧 HBM token 不同，不宣称跨后端等价。
+其余组合串行由 prefetch-controller.py 执行，状态保存在 prefetch-progress.json；未完成前不报告其性能。
+
+IndexShare 单预取 mf-index 已完成：TPOT 中位数 30.6839 ms，范围 30.6218–30.7636 ms，TTFT 中位数 0.3606 s；三轮可重复且与 mf-none 逐 token 一致。相对基线约降低 0.55%，幅度小且共享环境存在波动，暂不视为显著收益。8 rank 各 508 次 FULL replay（含预热），测量草稿 1143、接受 0。
+
+hidden-state 单预取 mf-hidden 启动失败：ValueError: hidden-state prefetch target model.layers.6.self_attn.attn must compute TopK。该目标是当前减层配置的 MTP 层；未修改模型或关闭 MTP 绕过前置条件。无正式请求、无 TPOT，不填入伪性能数据。证据 mf-hidden/service.log；双预取继续验证。
+
+### MemFabric TP8 预取矩阵最终结果
+
+本轮四种配置均已执行尝试。测试源码为 `7f84ed21ec0a9072a09fed5874f538b8109d9e5c`；
+TP8 / DP1 / BS1 / 65536 输入 / 128 输出 / MTP3，主模型 FULL_DECODE_ONLY，草稿 Eager。
+成功组各 1 次预热 + 3 次测量。以下 TPOT 为客户端流式到达时间计算，单位 ms/token。
+
+| 配置 | IndexShare | hidden-state | TPOT 中位数 | 最小–最大 | 相对无预取降低 | 输出与无预取一致 |
+| --- | --- | --- | --- | --- | --- | --- |
+| mf-none | false | false | 30.8544 | 30.6022–31.7162 | 基线 | 是 |
+| mf-index | true | false | 30.6839 | 30.6218–30.7636 | 0.55% | 是 |
+| mf-hidden | false | true | 无数据 | 启动失败 | 不适用 | 未执行 |
+| mf-both | true | true | 无数据 | 启动失败 | 不适用 | 未执行 |
+
+成功两组各轮均完整输出 128 tokens，轮间 token 相同，各 TP rank 实际 FULL replay 合计 508 次
+（预热和三轮各 127 次）。每组测量阶段草稿 1143、接受 0；MTP3 生效不等于带来加速。
+TTFT 中位数分别为 0.3640 s、0.3606 s，包含冻结快照恢复，不可与完整 Prefill 的 TTFT 混比。
+IndexShare 的 0.55% 差距小，三轮、固定运行顺序、共享机器和图审计开销不足以证明显著收益。
+两组与旧 HBM 输出不同；旧 HBM 源码版本也不同，不能据此宣称跨后端等价或比较其速度。
+
+hidden-state 与双预取均报：
+
+```text
+ValueError: hidden-state prefetch target model.layers.6.self_attn.attn must compute TopK
+```
+
+检查位置：`vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py` 的
+`DsaHiddenStatePrefetch.__init__`，目标必须 `runtime_has_indexer` 且不能 `skip_topk`。
+当前减层模型 `index_share_for_mtp_iteration=true`；主层 indexer_types 为
+`[full, full, full, shared, shared, shared]`，目标层 6 是 MTP 层。
+没有关闭 MTP、修改模型或移除该检查来伪造可运行结果。后续若修复目标选择，须另起实验并重做一致性验证。
+
+### 本轮复现依赖与证据
+
+实验根目录仍为 `/mnt/sfs_turbo/kvio/experiments/glm53-6layer-node07-64k-mtp3-20261117`。
+最终四组启动脚本均使用：
+
+- `memfabric/runtime-1.3-cann91` 前置 PYTHONPATH；对应 `memfabric_hybrid/lib` 加入 LD_LIBRARY_PATH。
+- `memfabric/extend` 作为 MEMFABRIC_HYBRID_EXTEND_LIB_PATH。
+- `/mnt/sfs_turbo/kvio/experiments/review-fix-six-layer-20261117/memfabric-opp/vendors/kvio_sfa_fp8_transformer`
+  前置 ASCEND_CUSTOM_OPP_PATH，并保留共享主 vendor；不修改全局安装。
+- `attention_backend=sfa_offload`、`lookup_backend=turbo_lookup`、`async_maintain=true`、
+  `keep_device_kv_cache=false`、`dram_size_per_dp_GB=2`、`topk_buffer_size=4096`、`prefetch_top_k=2048`。
+
+先阅读各 case 的 `launch.sh` 和 `backend-config.json`，确认没有在运行的同实验服务，再执行：
+
+```bash
+# node07 host；CASE 依次取 mf-none、mf-index、mf-hidden、mf-both
+O=/mnt/sfs_turbo/kvio/experiments/glm53-6layer-node07-64k-mtp3-20261117
+CASE=mf-none
+docker exec kvio-test bash "$O/$CASE/launch.sh"
+# 另一个终端；一次预热，三轮单请求
+O=/mnt/sfs_turbo/kvio/experiments/glm53-6layer-node07-64k-mtp3-20261117
+CASE=mf-none
+docker exec kvio-test python "$O/prefetch-client.py" "$CASE"
+```
+
+重新测试应创建新输出目录，避免覆盖本轮结果或读取旧 summary；先复制并调整脚本中的目录。
+`prefetch-controller.py` 是本轮串行控制器，不能直接在旧结果目录重跑，否则会读取已有完成状态。
+
+机器可读汇总：`prefetch-comparison.json`，包含配置/启动脚本 SHA256；
+成功组有 `summary.json`、`warmup.json`、`round-1.json` 至 `round-3.json`、
+`graph-audit/`、`restore.pid*.jsonl`；失败组保留 `service.log`。
+`prefetch-progress.json` 和 `prefetch-controller.log` 记录四组尝试过程。
+本轮只修改实验脚本与文档，未修改产品算法；成功测量不代表完整 GLM-5.3 模型质量验证。
