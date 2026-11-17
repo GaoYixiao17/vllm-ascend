@@ -525,3 +525,84 @@ bs=1 是开销占比被放大的前提：GET 延迟无法被批内其他 token �
   `restart-each-round.patch`）。
 - 减层六层 node07 记录与本节全量 79 层记录输入、层数、卡环境均不同，
   两节数据不可互相比较。
+
+## 未来工作：CCU 直达 Host 内存池（2026-11-17）
+
+### 目标与当前结论
+
+探索以 CCU 代替 AIV 承担 KVIO GET/PUT 的提交和完成等待，减少传输对计算核的占用。
+当前 UBC 实现仍由 AIV 构造 URMA WQE、发布 SQ doorbell 并轮询 CQ；本轮未替换产品传输路径。
+**当前尚未打通 CCU payload GET/PUT，不能宣称支持远端 Host 内存池，也没有可接受的 CCU 性能结果。**
+本轮阻塞属于资源归属、内存访问凭证和建链契约，尚不能归因为链路带宽或延迟瓶颈。
+
+### 独立实验环境与证据
+
+- 工作目录：`/mnt/sfs_turbo/kvio/experiments/ccu-host-20261117-120139`。
+- node05，Ascend950DT，驱动 `26.2.rc1`；分别使用 `kvio-test` 的 CANN/HCOMM 9.1.0
+  和 `kvio05-v30` 的 CANN/HCOMM 9.2.1 构建、运行独立探针。
+- 检查 node02–node08 时，56 张卡均有 NPU 进程；用户随后明确授权在 node05 物理卡 6、7
+  共存运行小规模探针，不停止服务。单次进程设置 `ASCEND_RT_VISIBLE_DEVICES=6,7`，逻辑编号为 0、1。
+- 注册和映射对照均使用 4096 字节；CCU Device 基线计划使用 1 个描述符、127 字节、
+  5 次预热及 2 次正式迭代，但在建链前失败，未产生有效样本。
+- 探针使用独立进程、通信域和小缓冲区，没有重启容器、重置设备或更新共享产品 checkout。
+  结束时原有服务 PID 保留，既有服务 `/health` 返回 HTTP 200。
+- 结果：`results.json`；阻塞日志：`logs/blocking-evidence.txt`；
+  各阶段日志、退出码及前后设备快照：`logs/`；实验源码：`source/`；
+  两版构建：`build/`、`build-9.2.1/`。JSON 记录源码和二进制 SHA256。
+  探针新增实现保留在独立实验目录；本次文档提交不包含实验源码或构建产物。
+
+### 已观测结果
+
+以下两版 SDK 的最终对照结果一致；成功注册或映射不代表成功执行 CCU 传输。
+
+| 对象 | 注册或映射 | `HcommCcuGetMemToken` |
+| --- | --- | --- |
+| Device Memory 对照 | 成功 | 成功，返回 0 |
+| pinned Host DRAM | 成功 | 失败，返回 15 |
+| pageable Host DRAM | 成功 | 失败，返回 15 |
+| V1 `aclrtHostRegister` 映射 | 映射及设备地址获取成功 | 原始 Host 地址和映射地址均返回 15 |
+| V2 mapped+pinned 映射 | 映射及设备地址获取成功 | 原始 Host 地址和映射地址均返回 15 |
+
+Host 映射测试的 canary 未变化，注销成功。9.1.0 的 pinned Host 查询日志明确报告
+`devid does not match`，其中 `devid=7`、`prop.devid=65`。不能通过把 CPU 地址换成映射地址
+就认定已获得 CCU 可用凭证；也不能将这些失败扩大为所有 SDK 或硬件均不支持 Host DRAM。
+
+Device 基线中，内存注册和 token 查询通过，但 CCU 建链失败。9.1.0 运行日志明确报告
+CCU driver 已被另一进程初始化，本探针回退到 AICPU；随后 `HcclChannelAcquire` 拒绝 CCU 引擎。
+9.2.1 Device 基线也在 CCU 建链前失败，未执行 payload GET/PUT。空闲 HBM 不等于独立进程能取得 CCU。
+
+构建及初始化排障还确认：
+
+- 现场 CCU 符号位于 `libhcomm.so`；原型引用的 `libasccomm_ccu` 在该环境不存在。
+- 容器默认仅暴露逻辑卡 0；需为探针单独设置可见卡并正确使用逻辑编号。
+- 通信域配置 `hcclOpExpansionMode=6` 表示 CCU_SCHED，与查询枚举的数值 5 不能混用。
+  请求 CCU 模式仍可能回退，须检查实际模式、建链结果和执行 trace。
+- 较新源码文档的严格配置值 9 被现场 9.1.0 SDK 拒绝，日志给出有效范围 `[0,7]`。
+- 9.2.1 初次注册对照曾初始化超时，HOST_TS 配置重试也失败；最终改用显式 AICPU_TS
+  小通信域完成上述注册对照。早期失败不作为 Host 内存能力结论。
+
+### 主要阻塞与后续验收
+
+1. **取得可用 CCU 资源。** 在 CCU driver 可用的隔离卡上先跑通 Device-to-Device 基线，
+   或取得 SDK 明确支持的同进程资源共享方案。不得释放、重置或接管其他服务持有的资源。
+2. **取得 Host MR 对应的 CCU 凭证。** 向 provider 核实 Host 内存注册/导入后的合法 token
+   获取方式，以及权限、地址范围和生命周期。不能伪造 token、假定 URMA key 可直接作为 CCU token，
+   或仅凭 `COMM_MEM_TYPE_HOST` 枚举存在就宣称支持。
+3. **建立兼容的 Host peer 通道。** 当前内存池 exporter 导出原生 URMA segment/jetty；
+   所核查 HCOMM CCU 建链还交换对端 CCU 资源信息。需确认纯 Host URMA peer 是否受支持并实现相应适配，
+   不能直接把现有 `endpoint.yaml` 交给不兼容的 CCU API。两张 NPU 的 Device endpoint
+   使用 Host DRAM，即使通过，也不能替代跨机器纯 Host 内存池验收。
+4. **先正确性后性能。** 固定地址、专用小 MR 上分别验证 GET/PUT：跨机器、变化的数据代次、
+   完整 payload、源区不变、保护区和完成依赖；保留至少两轮原始结果，并采集对应 CCU task trace。
+   然后覆盖 1/4/16 个描述符及 1/127/4096/65536/1048576 字节。
+5. **匹配 AIV/URMA 对照。** 使用相同字节布局、注册方式、请求数、并发窗口和计时范围，
+   排除初始化与校验，分别报告 Host launch-to-completion、设备端时长和 AIV 活跃时间。
+   不能以整卡利用率推断 AIV 占用，也不能把该微基准外推为 Attention 或 Decode 收益。
+6. **最后接入动态 KVIO。** 验证设备端动态 miss 描述符、零 IO、完成发布、accepted-tail PUT、
+   epoch/slot 生命周期、超时后的 DMA 静止与安全回收；再验证 Graph capture/replay 和计算通信重叠，
+   最后进行匹配 BS、MTP、TopK、命中率、序列长度及模型配置的 Decode 对照。
+
+两版构建和 CPU 合约测试通过；本地新增 CPU 回归为 `1 passed`，包含 payload/保护区损坏及长度不匹配负例。
+这些检查只覆盖实验合约，**不证明 CCU 硬件执行、远端 Host GET/PUT、Graph 或完整 Decode**。
+本轮无 CCU trace、无有效性能样本。`clang-format` 与 `git diff --check` 通过；
+实验代码的完整 `format.sh ci` 因本地缺少 `pre-commit` 未完成，本次仅发布进展文档。
