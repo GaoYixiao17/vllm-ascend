@@ -13,6 +13,7 @@ from pathlib import Path
 
 from stream_response import read_stream
 
+DP_SIZE = 8
 PROMPT_TOKENS = 65536
 STABLE_WINDOW = (80, 464)
 MIN_STABLE_TOKENS = (STABLE_WINDOW[1] - STABLE_WINDOW[0]) // 2
@@ -59,11 +60,9 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--local-bs", type=int, required=True)
-    parser.add_argument("--dp-size", type=int, default=8)
+    parser.add_argument("--dp-size", type=int, default=DP_SIZE, help="Data-parallel size (default: 8)")
     parser.add_argument("--run", required=True)
     options = parser.parse_args()
-    if options.dp_size <= 0 or options.local_bs <= 0:
-        parser.error("dp-size and local-bs must be positive")
     output = options.output_root / options.run
     output.mkdir(exist_ok=False)
 
@@ -197,10 +196,11 @@ def main():
     summary = {
         "completed": len(results),
         "local_bs": options.local_bs,
-        "dp_size": options.dp_size,
         "global_bs": options.dp_size * options.local_bs,
         "observed_max_running_per_dp": maximum,
-        "every_dp_reached_local_bs": all(maximum[str(rank)] >= options.local_bs for rank in range(options.dp_size)),
+        "every_dp_reached_local_bs": (
+            all(maximum[str(rank)] >= options.local_bs for rank in range(options.dp_size))
+        ),
         "mean_stable_tpot_ms": sum(row["stable_tpot_ms"] for row in results) / len(results),
         "steady_global_tps": sum(1000 / row["stable_tpot_ms"] for row in results),
         "full_batch_window": time_window,

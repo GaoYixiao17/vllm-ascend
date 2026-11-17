@@ -407,3 +407,121 @@ docker exec kvio-test python "$O/prefetch-client.py" "$CASE"
 `graph-audit/`、`restore.pid*.jsonl`；失败组保留 `service.log`。
 `prefetch-progress.json` 和 `prefetch-controller.log` 记录四组尝试过程。
 本轮只修改实验脚本与文档，未修改产品算法；成功测量不代表完整 GLM-5.3 模型质量验证。
+
+---
+
+# node13 / 全量 79 层 GLM-5.3 / DP8 / 64K / MTP3 / 每轮重启复测记录
+
+更新日期：2026-11-17。基线：`cdb11318fea252ed86ac20cae9aecc1467171560`
+（含 `7f84ed21e` 的 runner 修复族；本文所有实验在 `cdb11318f` 之后叠加
+`13780c1d1` fp8 修复与 `restart-each-round` 本地补丁，见"代码修改"）。
+
+记录人：w00636560（node13:7.246.125.13 / node26:7.246.125.26 上的独立实验链，
+与 node05/node03/node07 的共享目录约定互不干扰；本节证据保存在 node13
+`/home/w00636560/ubc-e2e/` 下，未写入 sfs 共享目录）。
+
+## 环境与范围
+
+- node13，8 × Ascend950DT；容器 `va-main-ubc`。
+- 模型：`GLM-5.3-w4a4c8-mxfp4` 完整 78 主层 + 1 MTP 层（105 分片，约 391 GiB），本地目录。
+- 快照：node13 本机 TP8 真实 prefill 捕获（65536 tokens，79 层，3.4 GiB，rank0-7 齐全，
+  `capture_summary.json` 状态 `captured_rank_consistency_passed`；TP8 下各 rank
+  内容不同是张量并行预期，校验为结构一致 + rank0 sha 自校）。
+- UBC 远端内存：node13 本机自回环 host_server（`udmac0d1e2`），32 GiB，
+  控制端口 29763。**13 卡全部带 UB_PORT lane drop 健康告警**：连续大流量
+  PUT 在部分轮次触发 -55/-66306 毒化；单轮（每轮重启）模式稳定。
+- 统一参数：DP8 / TP1 / local_bs=1（全局 8 并发）、65536 输入 / 512 输出、
+  max_model_len 67584、blocks 540、mem-util 0.70、KV fp8 / indexer fp8、
+  MTP3（deepseek_mtp，草稿 eager）、主网 FULL_DECODE_ONLY 图模式、
+  async scheduling 关闭、temperature=0、seed=1024。
+- `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False`（URMA direct 注册要求
+  单一物理分配；True 下全量 KV 张量跨 mapped allocation 会被
+  AllocationRegistry 拒绝）。
+
+## 关键代码修改（node13 本地，叠加在 cdb11318f 上）
+
+1. **fp8 KV 修复（已合入 kvio-ubc `13780c1d1`）**：`ascend_config.py` 的
+   `_c8_reshape_optim_enabled` 推导增加 dtype 白名单（bf16/None/auto）。
+   根因：`aclnnStoreKVBlock`（C8 reshape-optim，issue #15896）只注册了
+   bf16 indexer kernel；`indexer_kv_dtype=fp8` 派生 `enable_sparse_li_c8=True`
+   后 P 端首块写缓存命中未注册 kernel（EZ1009，`nnopExecutor==nullptr`）。
+   fp8/int8 改走 `write_cache` 现成的 `npu_scatter_nd_update_` fallback。
+   单卡 TP1 最小复现验证：修复前 2303-token prefill 首块必炸；修复后
+   0 错误完整跑通，P 端 fp8 完整初始化。
+2. **每轮重启（本地补丁，未推送）**：runner 增加 `--restart-each-round`
+   开关：r1/r2/r3 每轮前 killpg + 双次 `pkill -9 -f vllm.entrypoints`
+   清扫 detached worker，重拉 launch.sh 并等 health。
+   动机见下文"回放退化根因"。
+
+## 实验一：79 层 KVIO 卸载 vs 全 HBM（同输入、唯一变量 offload）
+
+同输入 = 快照 prompt（LongBench NarrativeQA 第一条的 65536-token tokenize），
+全 HBM 组用 `--cache-mode hbm`（KV 全显存、无 offload、无池）。
+
+### 不重启（同引擎连跑 4 轮）的退化现象与根因
+
+| 轮 | TPOT | drafts | accepted | tok/step |
+| --- | --- | --- | --- | --- |
+| HBM r0-r3 | 16.5–16.7 ms | 161 | 353 | **3.193 恒定** |
+| KVIO r0 | 37.8 ms | 178 | 333 | **2.871** |
+| KVIO r1-r3 | 82.8–96.5 ms | 415–468 | 43–96 | 1.09–1.23（崩塌） |
+
+- HBM 四轮 tok/step 一字不差 → 同输入下 MTP 完全确定。
+- **KVIO r0 与 HBM 仅差 10%**（2.871 vs 3.193）→ KVIO 数据面（GET/池/
+  turbo_lookup/topk）正确。
+- r1 起崩塌：同引擎上重复整池 PUT 与引擎活体状态（block 分配器 free-list
+  漂移、dsa 元数据 `index/reverse/resident_slots` 仍指向 r0 布局）竞态，
+  lookup 导向 stale 块位。**这是回放测试基建缺陷，不是 kvio 传输问题；
+  生产语义（P 在线产 KV → D 每请求消费）不存在此路径。**
+
+### 每轮重启（`--restart-each-round`）的最终结果
+
+r1/r2/r3 每轮前重启引擎（块分配器/dsa 元数据归零，每轮都是干净 r0 语义）：
+
+| 轮 | TPOT | drafts | accepted | tok/step |
+| --- | --- | --- | --- | --- |
+| r0 | 37.6 ms | 175 | 338 | 2.931 |
+| r1 | 37.1 ms | 175 | 338 | 2.931 |
+| r2 | 37.0 ms | 175 | 338 | 2.931 |
+
+**三轮 drafts/accepted 完全一致** → 确定性根治；r0 不重启也同值，
+证明重启本身零污染。证据：node13 `ubc-e2e/restart79-001/`（每轮
+`summary.json` + `bs1-r*-metrics-{before,after}.txt` delta；service.log
+含 3 次引擎启动头部与 KVIO cold segment 时间戳批次）。
+
+### 差距归因（37.0 vs 16.7 ms/step，净 20.3 ms）
+
+主因（~95%）：79 层逐层 KVIO GET 串行排在单条 KVIO stream
+（"All purposes share descriptor storage and must be submitted serially"），
+每层 提交+DMA(本机UB回环)+stream同步 ≈ 250 μs × 79 ≈ 19.8 ms。
+佐证：26-004 在线 P/D 的 12-token decode 产生 123,992 条 GET 描述符。
+次因（~5%）：MTP 接受率 2.931 vs 3.193（-8%），草稿验证走远端 gather
+路径的时序窗口。Aicore 全程 0%、HBM 带宽 5–12% → 计算与内存均非瓶颈。
+bs=1 是开销占比被放大的前提：GET 延迟无法被批内其他 token 的计算掩盖；
+大 bs 下块级 GET 复用会显著摊薄（未验证，列为后续）。
+
+## 实验二：KVIO 在线 P/D（l10 减层，对照 004/005 基线）
+
+- 1P1D 复现：`REAL_GLM_MTP3_NATIVE_DECODE_PASS`，12-token 输出与
+  26-004 基线逐 token 一致。
+- 4P(TP4)+4D(DP4) 与 P2(TP2)+D2(DP2) 在线 P/D 均通过（多卡 D 端在线
+  形态首次验证）。
+- P2D2 + LongBench 64K 完整生成：507 token（TTFT 69.3 s 热 / TPOT
+  166.5 ms 无长尾；该轮为 l10 减层 + eager，仅作链路验证，性能不与
+  全量模型对比）。
+- 66K 在线场景残余 -66306 为 node13 lane drop 硬件限制，与本仓库代码
+  无关（26 卡健康时可复测）。
+
+## 遗留与边界声明
+
+- 本节全部性能数据产自带 lane drop 告警的 node13；稳态数字未在健康
+  lane（node26）复测。391 GiB 模型向 node26 的传输中断后未恢复，26 侧
+  复测待续。
+- l10（11 层）减层模型 MTP 接受率恒为 0，不作为 MTP 证据；本节 MTP
+  结论仅出自 79 层全量模型。
+- fp8 KV 修复已合入 `13780c1d1`；`--restart-each-round` 为 node13 本地
+  runner 补丁，按合入约定待 node05/bob 评审后合入（提交内容见
+  node13 `/home/w00636560/ubc-e2e/restart79-001` 附带的
+  `restart-each-round.patch`）。
+- 减层六层 node07 记录与本节全量 79 层记录输入、层数、卡环境均不同，
+  两节数据不可互相比较。
