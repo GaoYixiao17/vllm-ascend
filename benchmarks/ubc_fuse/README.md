@@ -189,5 +189,67 @@ a diagnostic workaround. `validate.py` now includes 64 submissions with temporar
 inputs interleaved with device allocations per geometry.
 
 Evidence is under `results/node{04,05}-six-hostqueue-fix/` in the shared test
-root. MTP3, ten-layer and TP16 model parity remain pending. See `summary.md`
-for the reproduction matrix and the limits of this validation.
+root. Ten-layer model parity remains pending. See `summary.md`
+for the reproduction matrix and the limits of this validation. See the later
+TP16 results below for the subsequent MTP3 and two-node validation.
+
+### Streaming HBM/URMA latency comparison
+
+Run `measure_latency.py` against each already validated server with identical
+model, TP, MTP, graph, KV capacity and request settings. It runs sequentially
+at concurrency one, discards two warmup requests and records five samples:
+
+```bash
+python benchmarks/ubc_fuse/measure_latency.py \
+  --url http://127.0.0.1:29663 --request /path/to/request.json \
+  --output /path/to/performance.json
+```
+
+TTFT measures arrival of the first streamed token; TPOT is the interval from
+first to last token divided by output length minus one, including grouped MTP
+tokens. End-to-end latency includes request upload and Prefill. Decode token/s
+and output token/s including Prefill are reported separately. JSON retains each
+sample, token IDs and arrival events; server metrics are saved alongside it.
+Model cold compilation and per-step diagnostic logging must be excluded from
+both measured paths. This client does not measure physical WQEs or CQ wait time.
+
+### TP16 and MTP3 validation at 64K
+
+TP8 MTP3 at 4096/128 and TP16 with and without MTP3 at 65536/128 complete
+Graph capture and actual replay. HBM and URMA token IDs match, including the
+warmup and measured streaming requests. GLM draft execution remains Eager;
+the target model uses FULL_DECODE_ONLY Graphs.
+
+TP16 median results after two warmups and five samples:
+
+| TP16 配置 | 后端 | TTFT 中位数 (s) | TPOT 中位数 (ms) | 端到端中位数 (s) | Decode token/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 无 MTP | HBM | 3.342 | 3.688 | 3.806 | 271.15 |
+| 无 MTP | URMA | 4.140 | 5.631 | 4.863 | 177.59 |
+| MTP3 | HBM | 7.294 | 19.318 | 9.744 | 51.77 |
+| MTP3 | URMA | 7.817 | 26.410 | 11.184 | 37.86 |
+
+The six-layer model has very low draft acceptance (9 of 3402 draft tokens
+across nine requests per backend); these results do not predict MTP speedup
+for the full model. Device KV remains allocated for Prefill. Per-step URMA
+diagnostic wrappers are disabled during measurement. Cross-layer prefetch and
+shared-expert overlap are disabled. See `summary.md` and the shared
+`results/graph64k-comparison.json` for configuration, evidence and limitations.
+
+### IndexShare prefetch with URMA Graphs
+
+`prefetch_indexshare_kv=true` now binds a second persistent URMA queue/workspace
+owner to the existing prefetch stream. Both owners share the remote arena and
+hot payload tensors; the prefetch owner registers no PUT sources. Graph
+capture/replay scopes retain both owners, and consumer event waits propagate
+prefetch failures into the main sticky latch and TP writeback agreement.
+
+TP16 MTP3 with 65536-input/128-output requests passes token parity against HBM
+with prefetch both enabled and disabled. Same-version median TPOT is
+25.660 ms off versus 25.131 ms on (2.06% lower); mean improvement is 0.97% and
+sample ranges overlap. The default remains off. Profiling shows the three
+MTP Eager Gather calls dominate remote-read time; IndexShare follower prefetch
+only overlaps part of the main model's reads. See the latest `summary.md`
+section for per-operator timing, the stable 14-step profiling window, CPU
+barriers and limitations. Hidden-state prediction prefetch is still untested
+and its W4A8/W8A8 coefficients do not support this W4A4 test model.

@@ -44,6 +44,9 @@ class DsaIndexSharePrefetch:
             if self.prefetch_enabled
             else 0
         )
+        storage = getattr(manager, "urma_storage", None)
+        if followers and storage is not None:
+            storage.bind_prefetch_stream(self.stream)
         self.consumer_plans = torch.empty(
             (followers, manager.max_num_topk_rows, 1, indexshare_plan_width(manager.lookup_backend)),
             dtype=torch.int16,
@@ -146,6 +149,9 @@ class DsaIndexSharePrefetch:
             return plan.membership
         done, ready = pending
         torch_npu.npu.current_stream().wait_event(done)
+        storage = getattr(self.manager, "urma_storage", None)
+        if storage is not None:
+            storage.join_prefetch()
         return ready
 
 

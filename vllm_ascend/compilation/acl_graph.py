@@ -65,7 +65,7 @@ def _urma_graph_scope(*, capture=False):
     storage = get_sparse_kv_offload_manager().urma_storage
     if storage is None:
         raise RuntimeError("URMA model storage has not been initialized")
-    with storage.pool.capture_scope() if capture else storage.pool.transaction():
+    with storage.capture_scope() if capture else storage.transaction():
         yield
 
 

@@ -3,7 +3,7 @@
 
 import importlib.util
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +33,9 @@ def api(monkeypatch):
 
         def transaction(self):
             return nullcontext()
+
+        def __call__(self, *args):
+            return self
 
         def transfer(self, opcode):
             self.transfers.append(opcode)
@@ -117,6 +120,24 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
             assert storage.by_pointer[(keys, values)[plane][layer].data_ptr()] == (layer, plane)
     assert len(storage.pool.regions) == (2 if not vdim else 4) * (2 if rank == 0 else 1)
 
+    # The prefetch owner registers hot buffers, never the owner's PUT sources.
+    stream = object()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.npu, "stream", lambda _: nullcontext(), raising=False)
+        patch.setattr(torch.npu, "current_stream", lambda: stream, raising=False)
+        storage.bind_prefetch_stream(stream)
+        prefetch = storage.prefetch_pool
+        storage.bind_prefetch_stream(stream)
+        assert storage.prefetch_pool is prefetch
+        assert len(prefetch.regions) == len(storage.hot_ids)
+        assert prefetch.workspace[0].data_ptr() != storage.pool.workspace[0].data_ptr()
+        with pytest.raises(ValueError, match="immutable"):
+            storage.bind_prefetch_stream(object())
+        args = (None, None, None, None, keys[0], values[0], None, None, None, 4, 2080, 8)
+        assert storage(*args) is prefetch
+        patch.setattr(torch.npu, "current_stream", lambda: object())
+        assert storage(*args) is storage.pool
+
     planned = []
     agreements = []
     m.tp_group = SimpleNamespace(all_reduce=lambda value: agreements.append("agree") or value.clone(), cpu_group=None)
@@ -142,6 +163,35 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
     assert storage.pool.workspace[7].item() == -53
     with pytest.raises(RuntimeError, match="transport failed"):
         storage.pool.check()
+
+
+@pytest.mark.parametrize("main_error,prefetch_error,expected", [(0, -55, -55), (-53, -55, -53), (0, 0, 0)])
+def test_prefetch_errors_join_the_main_sticky_latch(api, main_error, prefetch_error, expected):
+    storage = api.UrmaModelStorage.__new__(api.UrmaModelStorage)
+    storage.pool = SimpleNamespace(workspace=[None] * 7 + [torch.tensor([main_error], dtype=torch.int32)])
+    storage.prefetch_pool = SimpleNamespace(workspace=[None] * 7 + [torch.tensor([prefetch_error], dtype=torch.int32)])
+    storage.join_prefetch()
+    assert storage.pool.workspace[7].item() == expected
+
+
+@pytest.mark.parametrize("method", ["capture_scope", "transaction"])
+def test_graph_scope_retains_both_queue_owners_until_scope_exit(api, method):
+    events = []
+
+    @contextmanager
+    def scope(name):
+        events.append((name, "enter"))
+        try:
+            yield
+        finally:
+            events.append((name, "exit"))
+
+    storage = api.UrmaModelStorage.__new__(api.UrmaModelStorage)
+    storage.pool = SimpleNamespace(**{method: lambda: scope("main")})
+    storage.prefetch_pool = SimpleNamespace(**{method: lambda: scope("prefetch")})
+    with getattr(storage, method)():
+        assert events == [("main", "enter"), ("prefetch", "enter")]
+    assert events == [("main", "enter"), ("prefetch", "enter"), ("prefetch", "exit"), ("main", "exit")]
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn, torch.bfloat16])

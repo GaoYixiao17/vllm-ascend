@@ -6,6 +6,7 @@ Main-KV reads use native URMA and never dereference a Host mapping.
 TP ranks share one remote arena and own independent persistent queue sets.
 """
 
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import torch
@@ -60,8 +61,7 @@ class UrmaModelStorage:
         physical = torch.ops.kvio_ubc.physical_device_id(torch.npu.current_device())
         devices = config["device_names"]
         device_name = devices[str(physical)] if str(physical) in devices else devices[physical]
-        self.pool = UrmaGatherPool(
-            regions,
+        self._pool_options = dict(
             library=config["library"],
             kernel=config["kernel"],
             endpoint=config["endpoint"],
@@ -71,6 +71,10 @@ class UrmaModelStorage:
             window=config.get("window", 16),
             max_io=capacity,
         )
+        self.pool = UrmaGatherPool(regions, **self._pool_options)
+        self._prefetch_regions = regions[: len(self.hot_ids)]
+        self.prefetch_pool = None
+        self._prefetch_stream = None
         ws = self.pool.workspace
         self.ws = SimpleNamespace(
             io_nums=ws[0],
@@ -93,13 +97,50 @@ class UrmaModelStorage:
             for tensor in (regions[mr],)
         }
 
+    def bind_prefetch_stream(self, stream):
+        """Own separate queues/workspace for copies overlapping model compute."""
+        if self.prefetch_pool is not None:
+            if stream != self._prefetch_stream:
+                raise ValueError("URMA prefetch stream is immutable")
+            return
+        with torch.npu.stream(stream):
+            self.prefetch_pool = UrmaGatherPool(self._prefetch_regions, **self._pool_options)
+        self._prefetch_stream = stream
+
+    @contextmanager
+    def capture_scope(self):
+        with ExitStack() as stack:
+            for pool in (self.pool, self.prefetch_pool):
+                if pool is not None:
+                    stack.enter_context(pool.capture_scope())
+            yield
+
+    @contextmanager
+    def transaction(self):
+        # Graph finalizers join follower copies into the replay's main stream.
+        # Its completion event therefore retires both persistent queue owners.
+        with ExitStack() as stack:
+            for pool in (self.pool, self.prefetch_pool):
+                if pool is not None:
+                    stack.enter_context(pool.transaction())
+            yield
+
+    def join_prefetch(self):
+        """Propagate sticky read failures after the consumer's event wait."""
+        if self.prefetch_pool is not None:
+            error = self.pool.workspace[7]
+            error.copy_(torch.where(error != 0, error, self.prefetch_pool.workspace[7]))
+
     def __call__(
         self, query, membership, prefix, table, key, value, host_key, host_value, ready, page_size, control, cores
     ):
         layer, plane = self.by_pointer[key.data_ptr()]
         if plane != 0:
             raise ValueError("Gather key does not refer to a registered K plane")
-        return self.pool(
+        pool = self.pool
+        if self.prefetch_pool is not None and torch.npu.current_stream() == self._prefetch_stream:
+            pool = self.prefetch_pool
+        return pool(
             query,
             membership,
             prefix,
@@ -116,6 +157,7 @@ class UrmaModelStorage:
 
     def _agree(self):
         m = self.manager
+        self.join_prefetch()
         failed = (self.pool.workspace[7] != 0).to(torch.int32)
         if m.tp_size > 1:
             failed = m.tp_group.all_reduce(failed)

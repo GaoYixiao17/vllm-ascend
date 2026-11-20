@@ -833,3 +833,185 @@ Torch 2.13 与已编译 Torch 2.10 扩展 ABI 不兼容；同步 node05 的 `kvi
 
 本轮再次执行 `bash format.sh ci`，仍因未安装 `pre-commit` 返回 1；
 完整 hook gate 尚未通过，Ruff 与差异检查已单独通过。
+
+## 2026-11-18：MTP3、TP16 图模式验收与 64K HBM/URMA 对照
+
+运行时为 `42dfd6f74`，六主层模型另保留原 MTP 权重。node04、node05 的
+`kvio-test` 使用共享测试树及同一扩展（SHA256
+`6c2cb004cce4aada1457dc2e97fb54bc919b6b7947377980268ffb2569b5bab2`）。
+
+- TP8、MTP3、4096→128：URMA（node05）与 HBM（node04）各两轮，
+  Graph 捕获和实际 replay 成功，重复及跨后端 token ID 一致。
+- TP16、无 MTP、4096→128：URMA 两轮通过 Graph replay；随后升级 64K 对照。
+- TP16、无 MTP及 MTP3、65536→128：两个后端均两轮通过，
+  两节点均有 Graph 捕获和实际 replay 证据，全部 token ID 一致。
+- TP16 的 MTP3 与无 MTP 最终 token ID 也一致。
+- GLM 当前代码强制 draft Eager（`llm_base_proposer.py`），本次是
+  主模型 FULL_DECODE_ONLY Graph + 三步 MTP Eager，不代表 draft 图模式。
+
+### 64K 性能结果
+
+同一双节点 TP16、PP1/DP1、并发 1、temperature=0/seed=1024、
+max_model_len=65792、分块 Prefill=256、固定 KV 预算 512 MiB、
+num_gpu_blocks_override=516、FP8 主 KV/indexer、关闭前缀缓存、
+异步调度、shared-expert 多流及两种 KV 预取。URMA 为 Prefill 保留设备 KV。
+远端 exporter 为 512 MiB；注册审计确认 16 ranks 布局相同、仅全局 TP0
+注册 Prefill source MR 并负责写入。64K 已实际跑通，非容量估算。
+
+`measure_latency.py` 对已预热服务执行流式测量，额外 2 次预热后采样 5 次；
+不启用 URMA 每层/每步日志及 counters.cpu() 诊断包装。两边均开启
+TASK_QUEUE_ENABLE=1。下表均为中位数，冷编译请求不纳入：
+
+| TP16 配置 | 后端 | TTFT 中位数 (s) | TPOT 中位数 (ms) | 端到端中位数 (s) | Decode token/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 无 MTP | HBM | 3.342 | 3.688 | 3.806 | 271.15 |
+| 无 MTP | URMA | 4.140 | 5.631 | 4.863 | 177.59 |
+| MTP3 | HBM | 7.294 | 19.318 | 9.744 | 51.77 |
+| MTP3 | URMA | 7.817 | 26.410 | 11.184 | 37.86 |
+
+URMA 相对 HBM：无 MTP 的 TTFT/TPOT/端到端增加 23.9%/52.7%/27.8%；
+MTP3 增加 7.2%/36.7%/14.8%。TTFT 统计首个流式 token 到达；TPOT 为
+首末 token 间隔除以输出 token 数减一，按 token 数处理 MTP 分组输出，
+不按 chunk 数计算。Decode token/s 不包含 Prefill；端到端包含 Prefill。
+
+每个后端、每种配置共完成 2 次正确性请求 + 2 次性能预热 + 5 次性能采样；
+流式 token ID 全部与正确性结果及另一后端一致。
+MTP3 两后端指标均为 1134 次 draft、3402 个 draft token、接受 9 个，
+仅第 0 个位置接受（约 0.265%）；不能用这个减层模型推断完整模型的 MTP 收益，
+也未覆盖一次接受第 1/2 位置的真实模型路径。
+
+本轮是完整服务路径的延迟对比，尚未采集物理 WQE/CQ 等待时间分解，
+不能将全部延迟差归因于 URMA 链路。机器同时保留既有驻留任务，
+各测量目录保存 NPU 前后快照；5 次采样不代表生产负载结论。
+
+### 证据与检查
+
+共享根 `R=/mnt/sfs_turbo/kvio/experiments/ubc-fuse-integrated-20261118`：
+
+- `results/tp8-six-mtp3-graph/`：TP8、4K MTP3 验证。
+- `results/tp16-six-graph/urma/`：TP16、4K 无 MTP 初验。
+- `results/tp16-six-64k/{urma,hbm}/`：TP16、64K 无 MTP。
+- `results/tp16-six-mtp3-64k/{urma,hbm}/`：TP16、64K MTP3。
+- 各模式保留 `server.log`、`server-node04.log`、`result.json`、
+  `performance.json`（逐样本及 token 到达时间）、`performance.metrics.txt`、
+  `npu-before-perf.txt`；MTP3 URMA 的 NPU after 快照未单独补采。
+- `results/graph64k-comparison.{json,md}`：汇总及共享注册审计。
+- 每组根目录保留 launch、请求、客户端、bootstrap 和 check-and-measure 脚本。
+  `tp8-six-mtp3-64k/` 仅准备了脚本，未运行，不是通过的测试项。
+
+新增流式测量脚本的 4 项单元测试通过，覆盖 MTP 多 token chunk、
+文本流 usage 计数、截断响应及 token ID/usage 不一致。Ruff 检查和格式检查
+通过，`git diff --check` 通过。完整 pre-commit gate 仍因工具缺失待执行。
+本节不宣称十层/完整模型或 shared-expert 多流、跨层预取已经验证。
+
+## 2026-11-18：MTP3 新增算子时间线与跨层预取对照
+
+延续上一节六主层、TP16（node05 + node04）、65536→128、并发 1 配置，
+主模型 FULL_DECODE_ONLY Graph、MTP3 Eager、aivs=2/window=16，
+其余内存、量化、调度设置保持一致。HBM、URMA 关闭预取、URMA 开启预取
+以及同版代码关闭预取复测均完成 2 次正确性请求、2 次预热及 5 次测量；
+全部输出 token ID 一致。开启与关闭预取的性能样本均不运行 profiler。
+
+### 算子采样方法
+
+单独完成性能测量后，再对一个相同请求启动 torch_npu profiler。
+配置 delay_iterations=260、max_iterations=16、ignore_frontend=true，
+跳过 256 个分块 Prefill，采集 Decode。16 ranks 均保留原始数据及离线解析结果。
+vLLM worker 是 daemon，不能在线解析，因此另用非 daemon Python 调用
+`torch_npu.profiler.profiler.analyse()` 解析。
+
+采样启动时各 rank 的 profiler 初始化存在偏斜，首个共同 all-reduce
+出现约 5.4 秒的等待；这不是正常算子性能。分析窗口取 16 次主模型
+Graph replay 中第二次启动至最后一次启动之间，丢弃首尾步，仅归一化
+中间 14 个完整 Decode step。HBM 和 URMA 使用相同窗口规则。
+新增算子下表是单个 rank 的 kernel 累计设备时长，既不跨 rank 求和，
+也不能直接将并行 kernel 累计值当作关键路径延迟。
+
+| 配置 | TTFT 中位数(s) | TPOT 中位数(ms) | TPOT 均值(ms) | TPOT 范围(ms) | 端到端中位数(s) |
+| --- | ---: | ---: | ---: | --- | ---: |
+| HBM | 7.190 | 19.166 | 19.166 | 18.885–19.497 | 9.589 |
+| URMA 关闭预取（初测） | 7.508 | 25.685 | 25.566 | 24.604–26.029 | 10.769 |
+| URMA 开启预取 | 7.587 | 25.131 | 25.319 | 24.743–26.195 | 10.759 |
+| URMA 关闭预取（同版复测） | 7.707 | 25.660 | 25.567 | 24.678–26.136 | 10.966 |
+
+关闭预取的 URMA 新增设备算子累计时长（每 rank、每 Decode step；并行时长不可直接相加）：
+
+| 类别 | rank 0 (ms/step) | rank 8 (ms/step) |
+| --- | ---: | ---: |
+| 远端 Gather + finish | 4.898 | 5.252 |
+| Lookup / Maintain | 1.942 | 1.937 |
+| Tail 规划 + native GET/PUT 队列 | 0.074 | 0.074 |
+| resident 路由 / guard / writeback 规划、验证、提交 | 0.075 | 0.074 |
+
+### 新增开销的归属
+
+- 远端 Gather 包括 `dsa_kv_gather_urma_v1` 与 finish；关闭预取时，
+  rank0 每步 9 次 Gather。主模型图中的 6 次共约 0.743 ms，
+  MTP Eager 流中的 3 次共约 4.141 ms，占 Gather 主内核时间约 84.8%。
+  因此主要读取开销在 MTP 路径，并非主模型图中三个跟随层的读取。
+- 元数据为 `DsaLookup`、`DsaMaintain` 和 `aclnnDsaMaintain`，
+  HBM 路径没有这些热池 Lookup/Maintain 操作。
+- Tail/队列为 `_prepare_tail_pages`、`kvio_urma_transfer_v4` 与 finish。
+  rank0 每步 10 次 native transfer、其他 rank 9 次，是 kernel 调用次数，
+  不是 WQE 数；写入所有者多一次 writeback 提交，可能是空计划。
+- 路由/提交包含 `_resident_plan_inputs`、`_guard_attention_output`、
+  `_plan_writeback`、`_validate_completion`、`_commit_writeback`。
+- Host API 计数另显示，每步 AllReduce 从 HBM 的 9 次增加到 URMA 的
+  11 次（两次错误共识），`aclrtSynchronizeEvent` 从 1 次增加到 2 次
+  （额外 pool completion boundary）。这些 CPU 等待会覆盖已统计的
+  设备执行，不能再次加到 kernel 累计时长上。
+- 尚未独立记录物理 WQE 计数及纯 CQ 等待。Gather 内核包含规划、READ、
+  SQ/CQ 处理；profiler 的 `Wait Time(us)` 是任务等待字段，不是 CQ 等待，
+  本文未将它误当作 CQ 时间。
+
+### 跨层预取接入与真实重叠
+
+测试开关为 `prefetch_indexshare_kv=true`，仅开启 IndexShare 同组跟随层
+精确预取；`enable_prefetch_with_hidden_states` 仍关闭。后者当前只提供
+GLM W4A8/W8A8 的预测系数，不能直接用于本轮 W4A4 模型。
+
+原运行时的单个 pool 限制一个图内提交流，不能同时承载主流和预取副流。
+本次在现有文件内接通：
+
+- `urma_model.py` 为绑定的预取流创建第二个持久 pool，仅注册已有热池，
+  不注册 Prefill source MR；远端 arena、payload 和热池本体均复用，
+  新增的是独立队列/工作区。aivs=2 时每 rank 新增 6 MiB 队列和少量元数据。
+- `dsa_prefetch.py` 在初始化时绑定副流，消费 ready event 后将预取的
+  sticky error 合入主 latch；writeback 共识也包含该 latch。
+- `acl_graph.py` 的 capture/replay scope 管理两个持久 owner。捕获的
+  finalizer 将预取读者并回主流，回放完成事件覆盖两组队列的生命周期。
+
+开启后 rank0 时间线中，三个跟随层 Gather 确实出现在独立流：
+主模型主流 3 次约 0.401 ms，预取流 3 次约 0.347 ms，
+MTP Eager 流 3 次仍约 4.151 ms。预取流 Gather 与 MatMul/RMSNorm/
+SparseFlashAttention/Swiglu 类计算核直接重叠约 0.140 ms/step；
+rank8 对应约 0.162 ms/step。该重叠口径不包含与通信、其它操作的重叠，
+也不等于最终端到端节省的时间。
+
+同版关闭预取复测的 TPOT 25.660 ms 与初测 25.685 ms 接近，
+开启后的 25.131 ms 中位数改善约 2.06%，均值改善约 0.97%。
+采样范围明显重叠，仅凭各 5 个样本不能证明稳健的生产收益；
+当前仍保持默认关闭。预取只覆盖主模型跟随层的小部分读取，
+不减少 MTP 三个串行 draft 的 Gather/维护开销，所以不能期待消除
+URMA 对 HBM 的完整延迟差。六层、低接受率结果不外推至完整模型。
+
+### 验证与复现资料
+
+- 相关 101 项 CPU 单测通过，包括新加的热池独立注册、MR 索引路由、
+  不变的预取流绑定、错误合并以及双 owner 图作用域测试。
+- 新 runtime 在 TP16 MTP3 64K 图回放中，预取开启和关闭均完成多轮
+  token 一致性验证及性能采样；新功能不要求重新编译原生扩展。
+- Ruff 检查及格式检查、差异检查通过；完整 pre-commit gate 仍因工具缺失待执行。
+
+共享根 R 下的路径：
+
+- `results/tp16-mtp3-profile-off/{urma,hbm}/`：初测、性能及算子分析 JSON。
+- `results/tp16-mtp3-profile-off/profiles/{urma,hbm}/*/ASCEND_PROFILER_OUTPUT/`：
+  `kernel_details.csv`、`api_statistic.csv`、`trace_view.json` 等原始解析数据。
+- `results/tp16-mtp3-prefetch-on/`：开启预取的正确性、性能、profile、
+  每 rank 的 `prefetch_registered` 审计（7 个热池视图，不含 source）。
+- `results/tp16-mtp3-prefetch-off-repeat/`：同版代码关闭预取复测。
+- `results/mtp3-prefetch-analysis.{json,md}`：全部样本与算子归一化结果汇总。
+- `tools/profile-client.py`、`tools/analyze-operators.py`：采样和窗口分析脚本。
+
+本轮模型进程均已退出，两台 kvio-test 容器保持运行，未停止其它驻留服务。
