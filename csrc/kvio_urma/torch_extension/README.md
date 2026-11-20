@@ -1,9 +1,11 @@
 # UBC companion library
 
-`kvio-ubc` provides `ubc_kv_ops` initialization/lifecycle functions and the
-`ubc_kvio_ext` compiled extension, which registers `torch.ops.kvio_ubc`.
-It wraps the existing ABI4 native CTP runtime and NPU kernels. It does not
-provide UMC/RTP support or use CPU payload copies.
+The A5 main `vllm_ascend_C` extension now registers the persistent context,
+`torch.ops.kvio_ubc` compatibility operators and
+`torch.ops._C_ascend.dsa_kv_gather.urma`. Rebuild that extension first.
+`kvio-ubc` provides the existing `ubc_kv_ops` Python helpers and an
+`ubc_kvio_ext` compatibility import that loads the main extension.
+The ABI4 native CTP runtime and device kernel are still built separately.
 
 Build in the target torch, torch_npu and CANN environment from this checkout:
 

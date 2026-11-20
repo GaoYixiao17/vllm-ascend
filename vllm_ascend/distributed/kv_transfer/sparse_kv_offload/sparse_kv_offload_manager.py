@@ -183,6 +183,15 @@ def allocate_kv_offload_topk_profile_buffers(
     buffers = [
         allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
     ]
+    if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
+        # Native SQ/CQ storage is outside the torch allocator. Reserve its
+        # equivalent during profiling, together with persistent IO metadata.
+        pools = vllm_config.scheduler_config.max_num_seqs
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        capacity = 1 << (max(max_tokens, 4 * num_offload_layers * pools, 2) - 1).bit_length()
+        aivs = sparse_kv_offload_config.urma_config.get("aivs", 8)
+        transport_bytes = aivs * 3 * 1024 * 1024 + capacity * 8 * 7 + 65536
+        buffers.append((torch.empty(transport_bytes, dtype=torch.uint8, device="npu"), buffers[0][1].new_empty(0)))
     if sparse_kv_offload_config.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
         names = [name for name, spec in kv_cache_spec.items() if getattr(spec, "store_on_host", False)]
         groups = set(_npu_layer_groups(names, vllm_config.model_config).values())
@@ -432,8 +441,12 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
     tp_rank: int,
     keep_device_kv_cache: bool,
     npu_kv_cache_allocate_func: typing.Callable,
+    transfer_backend: str = "memfabric",
 ):
-    if tp_rank == 0:
+    if transfer_backend == "urma_fused":
+        k_tensor_cpu = torch.empty(k_tensor_size, dtype=torch.int8, device="meta")
+        v_tensor_cpu = torch.empty(v_tensor_size, dtype=torch.int8, device="meta")
+    elif tp_rank == 0:
         [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
             [k_tensor_size, v_tensor_size],
             alignment,
@@ -495,7 +508,7 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
     k_cache = raw_k_tensor.view(k_cache_dtype).view(k_shape) if raw_k_tensor is not None else None
     v_cache = raw_v_tensor.view(v_cache_dtype).view(v_shape) if raw_v_tensor is not None else None
 
-    if tp_rank == 0:
+    if tp_rank == 0 or getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
         k_cache_cpu = raw_k_tensor_cpu.view(k_cache_dtype).view(k_shape)
         v_cache_cpu = raw_v_tensor_cpu.view(v_cache_dtype).view(v_shape)
     else:
@@ -684,6 +697,9 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config.dram_size_per_dp_GB,
             kv_cache_config.num_blocks,
         )
+        if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
+            self.offload = None
+            return
         self.offload = _memfabric_offload()
         config = self.offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
@@ -890,7 +906,10 @@ class SparseKVOffloadManager:
                 )
             self.topk_buffers_k.append(cache_or_caches[OFFLOAD_TOPK_BUFFER_K_INDEX])
             self.topk_buffers_v.append(cache_or_caches[OFFLOAD_TOPK_BUFFER_V_INDEX])
-            if self.tp_rank == 0:
+            if (
+                self.tp_rank == 0
+                or getattr(self.sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused"
+            ):
                 self.k_caches_cpu.append(cache_or_caches[OFFLOAD_K_CACHE_CPU_INDEX])
                 self.v_caches_cpu.append(cache_or_caches[OFFLOAD_V_CACHE_CPU_INDEX])
 
@@ -959,53 +978,61 @@ class SparseKVOffloadManager:
         self.gvas_k_bases: list[int] = []
         self.gvas_v_bases: list[int] = []
         self.cpu_block_lens: list[tuple[int, int]] = []
-        gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
-        gvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
-        cpu_block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
-        shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
-        shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
-        if self.tp_rank == 0:
+        if getattr(self.sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
+            # Remote planes have byte offsets, never process-local Host VAs.
+            self.gvas_k_bases = [0] * self.num_layers
+            self.gvas_v_bases = [0] * self.num_layers
+            self.cpu_block_lens = [
+                (self.block_size * self.token_size_bytes_k, self.block_size * self.token_size_bytes_v)
+            ] * self.num_layers
+        else:
+            gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
+            gvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
+            cpu_block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
+            shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
+            shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
+            if self.tp_rank == 0:
+                for layer_id in range(self.num_layers):
+                    k_cpu = self.k_caches_cpu[layer_id]
+                    v_cpu = self.v_caches_cpu[layer_id]
+                    gvas_k_tensor[layer_id] = k_cpu.data_ptr()
+                    gvas_v_tensor[layer_id] = v_cpu.data_ptr()
+                    cpu_block_lens_tensor[layer_id, 0] = (
+                        k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
+                    )
+                    cpu_block_lens_tensor[layer_id, 1] = (
+                        v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks
+                    )
+                shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
+                shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
+            self.tp_group.broadcast(gvas_k_tensor, src=0)
+            self.tp_group.broadcast(gvas_v_tensor, src=0)
+            self.tp_group.broadcast(cpu_block_lens_tensor, src=0)
+            self.tp_group.broadcast(shape_k_tensor, src=0)
+            self.tp_group.broadcast(shape_v_tensor, src=0)
             for layer_id in range(self.num_layers):
-                k_cpu = self.k_caches_cpu[layer_id]
-                v_cpu = self.v_caches_cpu[layer_id]
-                gvas_k_tensor[layer_id] = k_cpu.data_ptr()
-                gvas_v_tensor[layer_id] = v_cpu.data_ptr()
-                cpu_block_lens_tensor[layer_id, 0] = (
-                    k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
+                self.gvas_k_bases.append(gvas_k_tensor[layer_id].item())
+                self.gvas_v_bases.append(gvas_v_tensor[layer_id].item())
+                self.cpu_block_lens.append(
+                    (
+                        cpu_block_lens_tensor[layer_id, 0].item(),
+                        cpu_block_lens_tensor[layer_id, 1].item(),
+                    )
                 )
-                cpu_block_lens_tensor[layer_id, 1] = (
-                    v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks
-                )
-            shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
-            shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
-        self.tp_group.broadcast(gvas_k_tensor, src=0)
-        self.tp_group.broadcast(gvas_v_tensor, src=0)
-        self.tp_group.broadcast(cpu_block_lens_tensor, src=0)
-        self.tp_group.broadcast(shape_k_tensor, src=0)
-        self.tp_group.broadcast(shape_v_tensor, src=0)
-        for layer_id in range(self.num_layers):
-            self.gvas_k_bases.append(gvas_k_tensor[layer_id].item())
-            self.gvas_v_bases.append(gvas_v_tensor[layer_id].item())
-            self.cpu_block_lens.append(
-                (
-                    cpu_block_lens_tensor[layer_id, 0].item(),
-                    cpu_block_lens_tensor[layer_id, 1].item(),
-                )
-            )
 
-        if self.tp_rank != 0:
-            cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
-            cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
-            self.k_caches_cpu = [self._restore_offload_tensor(ptr, cpu_k_shape, dtype) for ptr in self.gvas_k_bases]
-            self.v_caches_cpu = [self._restore_offload_tensor(ptr, cpu_v_shape, dtype) for ptr in self.gvas_v_bases]
-            logger.info(
-                "[fused_overlap_offload][init] restored shared CPU KV views on "
-                "tp_rank=%s layer_count=%s k_shape=%s v_shape=%s",
-                self.tp_rank,
-                self.num_layers,
-                cpu_k_shape,
-                cpu_v_shape,
-            )
+            if self.tp_rank != 0:
+                cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
+                cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
+                self.k_caches_cpu = [self._restore_offload_tensor(ptr, cpu_k_shape, dtype) for ptr in self.gvas_k_bases]
+                self.v_caches_cpu = [self._restore_offload_tensor(ptr, cpu_v_shape, dtype) for ptr in self.gvas_v_bases]
+                logger.info(
+                    "[fused_overlap_offload][init] restored shared CPU KV views on "
+                    "tp_rank=%s layer_count=%s k_shape=%s v_shape=%s",
+                    self.tp_rank,
+                    self.num_layers,
+                    cpu_k_shape,
+                    cpu_v_shape,
+                )
 
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             self._initialize_npu_lookup_states(device)

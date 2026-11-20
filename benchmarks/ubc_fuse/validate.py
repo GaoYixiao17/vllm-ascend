@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-import ubc_kvio_ext  # noqa: F401
+import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 
 def run(args):
@@ -82,12 +82,12 @@ def run(args):
             keys.fill_(0xA5)
             values.fill_(0xA5)
 
-        def launch():
+        def launch(temporary=False):
             pool(
-                query,
-                member,
-                prefix,
-                table,
+                query.clone() if temporary else query,
+                member.clone() if temporary else member,
+                prefix.clone() if temporary else prefix,
+                table.clone() if temporary else table,
                 keys.reshape(hot, kb),
                 values.reshape(hot, vb) if vb else values[:0].reshape(0, 1),
                 api.RemotePlane(0, tokens // 4),
@@ -138,6 +138,15 @@ def run(args):
                 pool.replay(graph)
         verify(2048, "graph_ring_wrap_40")
         graph.reset()
+        # Drop temporary input references while subsequent allocations drain the
+        # host task queue. Tensor destruction in a custom handler can deadlock
+        # against the caching allocator; run this regression with task queue on.
+        with torch.npu.stream(stream):
+            publish(17)
+            for i in range(64):
+                launch(temporary=True)
+                torch.empty((1 << 20) + i * 512, dtype=torch.uint8, device="npu").zero_()
+        verify(17, "temporary_inputs_allocator_64")
         # Inject a pre-existing device failure, without leaving DMA outstanding.
         for _ in range(2):
             with torch.npu.stream(stream):

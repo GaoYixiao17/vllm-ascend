@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused remote Gather with native prefill ingress and accepted-tail writeback.
 
-The colocated validation path retains the original mapped Host allocation for
-framework registration only; remote main-KV reads never dereference that pool.
-Each TP rank owns a disjoint remote arena and its own persistent queue set.
+Remote planes use metadata-only tensors for framework layout registration.
+Main-KV reads use native URMA and never dereference a Host mapping.
+TP ranks share one remote arena and own independent persistent queue sets.
 """
 
 from types import SimpleNamespace
@@ -34,19 +34,28 @@ class UrmaModelStorage:
                 self.remote[(layer, plane)] = RemotePlane(offset, host.shape[0])
                 offset += host.numel() * host.element_size()
         self.arena_bytes = offset
-        base = manager.tp_rank * offset
+        dp_rank = manager.vllm_config.parallel_config.data_parallel_rank
+        base = config.get("remote_base_offset", dp_rank * offset)
+        if type(base) is not int or base < 0:
+            raise ValueError("remote_base_offset must be a nonnegative integer")
         self.remote = {k: RemotePlane(v.offset + base, v.pages) for k, v in self.remote.items()}
         for row in geometry:
             row[1] += base
         for layer, name in enumerate(manager.offload_layer_names):
             for plane, tensor in enumerate(manager._as_cache_tuple(caches[name])[:2]):
-                if tensor is not None and tensor.numel():
+                if manager.tp_rank == 0 and tensor is not None and tensor.numel():
                     self.source_ids[(layer, plane)] = len(regions)
                     regions.append(tensor)
+        if manager.tp_size > 1:
+            layout = [(row[1], row[2], row[3]) for row in geometry]
+            layouts = [None] * manager.tp_size
+            torch.distributed.all_gather_object(layouts, layout, group=manager.tp_group.cpu_group)
+            if any(peer != layout for peer in layouts):
+                raise ValueError("TP ranks disagree on the shared remote KV layout")
         capacity = (
             1 << (max(manager.max_num_tokens, 4 * manager.num_layers * manager.npu_pool_capacity, 2) - 1).bit_length()
         )
-        import ubc_kvio_ext  # noqa: F401
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
 
         physical = torch.ops.kvio_ubc.physical_device_id(torch.npu.current_device())
         devices = config["device_names"]
@@ -57,7 +66,7 @@ class UrmaModelStorage:
             kernel=config["kernel"],
             endpoint=config["endpoint"],
             device_name=device_name,
-            remote_bytes=(manager.tp_rank + 1) * offset,
+            remote_bytes=base + offset,
             aivs=config.get("aivs", 8),
             window=config.get("window", 16),
             max_io=capacity,
@@ -105,6 +114,15 @@ class UrmaModelStorage:
             cores,
         )
 
+    def _agree(self):
+        m = self.manager
+        failed = (self.pool.workspace[7] != 0).to(torch.int32)
+        if m.tp_size > 1:
+            failed = m.tp_group.all_reduce(failed)
+        self.pool.workspace[7].copy_(
+            torch.where(self.pool.workspace[7] != 0, self.pool.workspace[7], torch.where(failed != 0, -53, 0))
+        )
+
     def prefill(self, layer_name, slots):
         from vllm_ascend.ops.triton.kvio_urma import plan_tokens
 
@@ -126,6 +144,8 @@ class UrmaModelStorage:
                     paged=True,
                 )
                 self.pool.transfer(0x45)
+        # Prefill uses dense device caches. Join remote visibility at the
+        # sampler boundary, after all MTP and shared-expert work is enqueued.
 
     def prepare_tail(self, layer_name, metadata):
         from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
@@ -183,7 +203,6 @@ class UrmaModelStorage:
                     m.block_size,
                     metadata.num_decodes,
                 )
-                self.pool.transfer(0x45)
                 validate_writeback(
                     self.snapshot,
                     m.tail_tags,
@@ -195,13 +214,34 @@ class UrmaModelStorage:
                     m.npu_pool_capacity,
                     m.block_size,
                 )
-                failed = (self.pool.workspace[7] != 0).to(torch.int32)
-                if m.tp_size > 1:
-                    m.tp_group.all_reduce(failed)
-                self.pool.workspace[7].copy_(
-                    torch.where(self.pool.workspace[7] != 0, self.pool.workspace[7], torch.where(failed != 0, -53, 0))
+                # Validate all local generations before the single remote writer.
+                self._agree()
+                if m.tp_rank == 0:
+                    self.pool.transfer(0x45)
+                validate_writeback(
+                    self.snapshot,
+                    m.tail_tags,
+                    m.tail_valid,
+                    m.tail_dirty,
+                    m.tail_host_blocks,
+                    self.ws,
+                    self.pool.workspace[7],
+                    m.npu_pool_capacity,
+                    m.block_size,
                 )
-                commit_writeback(self.snapshot, m.tail_dirty, self.ws, self.pool.workspace[7], self.counters)
+                # Collective is ordered after owner CQ completion on its stream.
+                self._agree()
+                commit_writeback(
+                    self.snapshot,
+                    m.tail_dirty,
+                    self.ws,
+                    self.pool.workspace[7],
+                    self.counters,
+                    record_io=m.tp_rank == 0,
+                )
+        else:
+            with self.pool.transaction():
+                self._agree()
         # This runs at the existing sampler/writeback host boundary, outside
         # Graph capture, once per engine step rather than once per model layer.
         self.pool.check()

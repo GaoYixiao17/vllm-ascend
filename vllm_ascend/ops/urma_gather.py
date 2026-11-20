@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit persistent URMA pool for the fused dsa_kv_gather operator.
 
-Import the companion built from csrc/kvio_urma/torch_extension in the target
-PyTorch environment. Endpoint keys and queue/MR lifetimes belong to this owner.
+The main vllm_ascend_C extension registers the persistent transport context
+and dsa_kv_gather.urma. Queue/MR lifetimes belong to this owner.
 Mapped Host memory continues to use torch.ops._C_ascend.dsa_kv_gather.
 """
 
@@ -37,7 +37,7 @@ class UrmaGatherPool:
             raise ValueError("URMA Gather needs nonempty contiguous NPU regions")
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("URMA registration must run outside Graph capture")
-        import ubc_kvio_ext  # noqa: F401
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
 
         self.regions = [t.reshape(-1).view(torch.uint8) for t in regions]
         self.device = self.regions[0].device
@@ -125,7 +125,7 @@ class UrmaGatherPool:
             value_mr,
         ]
         with self.transaction():
-            return torch.ops.kvio_ubc.dsa_kv_gather(
+            return torch.ops._C_ascend.dsa_kv_gather.urma(
                 self.context, self.regions, self.workspace, [query, prefix, table, membership, ready], geometry
             )
 

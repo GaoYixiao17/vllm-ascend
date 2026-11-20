@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Remote arena isolation and registered-source routing, using CPU metadata."""
+"""TP-shared remote arenas and registered-source routing, using CPU metadata."""
 
 import importlib.util
 import sys
@@ -37,14 +37,23 @@ def api(monkeypatch):
         def transfer(self, opcode):
             self.transfers.append(opcode)
 
+        def check(self):
+            if self.workspace[7].item():
+                raise RuntimeError("transport failed")
+
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.ops.urma_gather",
         SimpleNamespace(RemotePlane=pool_api.RemotePlane, UrmaGatherPool=Pool),
     )
-    monkeypatch.setitem(sys.modules, "ubc_kvio_ext", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm_ascend.vllm_ascend_C", SimpleNamespace())
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
     monkeypatch.setattr(torch.ops, "kvio_ubc", SimpleNamespace(physical_device_id=lambda _: 7))
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, value, **kwargs: output.__setitem__(slice(None), [value] * len(output)),
+    )
     spec = importlib.util.spec_from_file_location(
         "model_storage_api", root / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py"
     )
@@ -55,7 +64,8 @@ def api(monkeypatch):
 
 @pytest.mark.parametrize("widths", [(656, 0), (512, 64)])
 @pytest.mark.parametrize("rank", [0, 1, 7])
-def test_rank_arenas_are_disjoint_and_sources_registered(api, widths, rank):
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
     kdim, vdim = widths
     keys = [torch.zeros(1, 32, 1, kdim, dtype=torch.uint8) for _ in range(2)]
     values = [torch.zeros(1, 32, 1, vdim, dtype=torch.uint8) for _ in range(2)]
@@ -72,8 +82,14 @@ def test_rank_arenas_are_disjoint_and_sources_registered(api, widths, rank):
         topk_buffers_v=values,
         k_caches_cpu=hostk,
         v_caches_cpu=hostv,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=dp_rank)),
         tp_rank=rank,
         tp_size=8,
+        tp_group=SimpleNamespace(all_reduce=lambda value: value.clone(), cpu_group=None),
+        block_size=4,
+        token_size_bytes_k=kdim,
+        token_size_bytes_v=vdim,
+        _get_offload_layer_id=["a", "b"].index,
         max_num_tokens=16,
         num_layers=2,
         npu_pool_capacity=1,
@@ -86,17 +102,46 @@ def test_rank_arenas_are_disjoint_and_sources_registered(api, widths, rank):
     storage = api.UrmaModelStorage(m, caches)
     span = 2 * 8 * 4 * (kdim + vdim)
     assert storage.arena_bytes == span
-    assert storage.pool.config["remote_bytes"] == (rank + 1) * span
+    assert storage.pool.config["remote_bytes"] == (dp_rank + 1) * span
     assert storage.pool.config["device_name"] == "physical7"
     for (layer, plane), remote in storage.remote.items():
-        assert rank * span <= remote.offset <= (rank + 1) * span
+        assert dp_rank * span <= remote.offset <= (dp_rank + 1) * span
         width = widths[plane]
         if width:
-            assert remote.offset + remote.pages * 4 * width <= (rank + 1) * span
-            source = (sourcek, sourcev)[plane][layer]
-            assert storage.pool.regions[storage.source_ids[layer, plane]] is source
+            assert remote.offset + remote.pages * 4 * width <= (dp_rank + 1) * span
+            if rank == 0:
+                source = (sourcek, sourcev)[plane][layer]
+                assert storage.pool.regions[storage.source_ids[layer, plane]] is source
+            else:
+                assert (layer, plane) not in storage.source_ids
             assert storage.by_pointer[(keys, values)[plane][layer].data_ptr()] == (layer, plane)
-    assert len(storage.pool.regions) == (4 if not vdim else 8)
+    assert len(storage.pool.regions) == (2 if not vdim else 4) * (2 if rank == 0 else 1)
+
+    planned = []
+    agreements = []
+    m.tp_group = SimpleNamespace(all_reduce=lambda value: agreements.append("agree") or value.clone(), cpu_group=None)
+    monkeypatch = pytest.MonkeyPatch()
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            sys.modules,
+            "vllm_ascend.ops.triton.kvio_urma",
+            SimpleNamespace(plan_tokens=lambda *args, **kwargs: planned.append((args, kwargs))),
+        )
+        patch.setattr(torch.npu, "current_stream", lambda: SimpleNamespace(record_event=lambda: None), raising=False)
+        storage.prefill("a", torch.tensor([0, 1], dtype=torch.int32))
+        assert agreements == []
+        storage.writeback(SimpleNamespace(num_decodes=0), None)
+        assert agreements == ["agree"]
+    assert len(planned) == ((1 if vdim == 0 else 2) if rank == 0 else 0)
+    assert storage.pool.transfers == [0x45] * len(planned)
+
+    # A communicator may allocate a new result. A peer failure must poison
+    # this rank even when its local transport succeeded.
+    m.tp_group = SimpleNamespace(all_reduce=lambda value: torch.ones_like(value))
+    storage._agree()
+    assert storage.pool.workspace[7].item() == -53
+    with pytest.raises(RuntimeError, match="transport failed"):
+        storage.pool.check()
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn, torch.bfloat16])

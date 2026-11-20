@@ -44,6 +44,7 @@ def run(a):
         k_caches_cpu=hk,
         v_caches_cpu=hv,
         offload_layer_names=names,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0)),
         tp_rank=0,
         tp_size=1,
         max_num_tokens=2048,

@@ -2,9 +2,9 @@
 #include <stdint.h>
 
 namespace minimal_urma {
-constexpr uint32_t kReadChunkBytes = 576;
-// Both deployed A5/Host endpoints report max_write_size = 256 MiB. This
-// is a one-sided WRITE limit, not the separate 64 KiB SEND max_msg_size.
+// Deployed A5/Host endpoints report max_read_size and max_write_size
+// of 256 MiB. Revalidate these one-sided limits on other platforms.
+constexpr uint32_t kMaxReadBytes = 256u * 1024 * 1024;
 constexpr uint32_t kMaxWriteBytes = 256u * 1024 * 1024;
 #if defined(__CCE_AICORE__)
 #define MINIMAL_URMA_INLINE __aicore__ inline
@@ -25,12 +25,12 @@ struct Request {
   uint8_t owner, read, token_enabled;
 };
 MINIMAL_URMA_INLINE uint32_t request_bytes(uint64_t remaining, bool read) {
-  const uint32_t limit = read ? kReadChunkBytes : kMaxWriteBytes;
+  const uint32_t limit = read ? kMaxReadBytes : kMaxWriteBytes;
   return remaining > limit ? limit : static_cast<uint32_t>(remaining);
 }
 MINIMAL_URMA_INLINE bool valid(const Request& r) {
   return r.bytes > 0 &&
-         r.bytes <= (r.read ? kReadChunkBytes : kMaxWriteBytes) &&
+         r.bytes <= (r.read ? kMaxReadBytes : kMaxWriteBytes) &&
          r.tpn <= 0xffffff && r.remote_segment <= 0xfffff && r.local &&
          r.remote && r.local <= UINT64_MAX - r.bytes &&
          r.remote <= UINT64_MAX - r.bytes && r.owner <= 1 && r.read <= 1 &&

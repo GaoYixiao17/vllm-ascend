@@ -38,7 +38,31 @@ int main() {
     assert(done == size);
     assert(count == (size + kMaxWriteBytes - 1) / kMaxWriteBytes);
   }
-  assert(request_bytes(577, true) == 576);
+  // Packed rows and full tail pages fit a single READ WQE.
+  for (uint32_t bytes : {577u, 655u, 656u, 1024u, 128u * 656u}) {
+    Request read{};
+    read.local = 4096;
+    read.remote = 8192;
+    read.read = 1;
+    read.bytes = request_bytes(bytes, true);
+    assert(read.bytes == bytes && valid(read));
+    auto w = encode(read);
+    assert(w.word[1] == 0x600 && w.word[12] == bytes);
+  }
+  // Large READs split without truncating a >4 GiB logical descriptor.
+  for (uint64_t size : std::initializer_list<uint64_t>{
+           uint64_t(kMaxReadBytes) - 1, uint64_t(kMaxReadBytes),
+           uint64_t(kMaxReadBytes) + 73, (1ull << 32) + 17}) {
+    uint64_t done = 0, count = 0;
+    while (done < size) {
+      auto bytes = request_bytes(size - done, true);
+      assert(bytes && bytes <= kMaxReadBytes);
+      done += bytes;
+      ++count;
+    }
+    assert(done == size);
+    assert(count == (size + kMaxReadBytes - 1) / kMaxReadBytes);
+  }
   assert(request_bytes(65, true) == 65);
   assert(request_bytes(0, false) == 0);
   Request r{};
@@ -48,9 +72,12 @@ int main() {
   assert(valid(r));
   r.bytes++;
   assert(!valid(r));
-  r.bytes = 577;
+  r.bytes = kMaxReadBytes;
   r.read = 1;
+  assert(valid(r));
+  r.bytes++;
   assert(!valid(r));
+  r.bytes = 577;
   r.read = 0;
   r.local = UINT64_MAX - 576;
   assert(!valid(r));

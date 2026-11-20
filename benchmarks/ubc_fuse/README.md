@@ -10,8 +10,13 @@ windows and drains each published window before publishing its ready routes.
 There are no intermediate GM descriptor arrays or separate device miss planner
 in this path. Zero misses issue no WQEs. A second stream-ordered kernel joins
 per-AIV status, latches failures, and invalidates the whole ready plan on failure.
-No cross-AIV spin barrier is used. READs exceeding 576 bytes are split; queues
+No cross-AIV spin barrier is used. READs exceeding 256 MiB are split; queues
 retain their sequence/owner generation across calls and Graph replays.
+
+The deployed A5 and Host endpoints reported a 256 MiB one-sided READ limit.
+Packed 656-byte rows now use one READ WQE. Rebuild the native kernel after
+this change and rerun the hardware validation below. Earlier hardware results
+used 576-byte chunks. Revalidate endpoint capabilities on other platforms.
 
 The RA/HCCP registration, queue ownership, endpoint parsing and standalone
 GET/PUT support are selectively reused from `65ba1fa7e:csrc/kvio_urma`. They do
@@ -26,11 +31,14 @@ Build against the deployed CANN, PyTorch and torch_npu versions:
 
 ```bash
 bash csrc/kvio_urma/build.sh "$ASCEND_HOME_PATH" /private/run/native
-MAX_JOBS=2 python csrc/kvio_urma/torch_extension/setup.py build_ext \
-  --build-lib /private/run/python --build-temp /private/run/binding
+SOC_VERSION=ascend950dt_9582 MAX_JOBS=2 python setup.py build_ext \
+  --build-lib /private/run/python --build-temp /private/run/build
 ```
 
-Place `/private/run/python` on `PYTHONPATH`. Initialize once outside capture:
+Use the freshly built `vllm_ascend_C` with this source tree. Verify
+`torch.ops._C_ascend.dsa_kv_gather.urma` is registered before validation.
+The legacy companion import now loads the main extension. It no longer
+registers a second copy of the transport classes. Initialize once outside capture:
 
 ```python
 from vllm_ascend.ops.urma_gather import RemotePlane, UrmaGatherPool
@@ -99,8 +107,13 @@ Set `transfer_backend="urma_fused"`, `attention_backend="gather_sfa"`,
 `endpoint`, and an explicit physical-device-to-UDMA `device_names` mapping.
 The mapped MemFabric backend remains the default.
 
-`UrmaModelStorage` allocates disjoint remote arenas for TP ranks. It registers
-persistent hot buffers and full device caches once. Real colocated Prefill
+`UrmaModelStorage` shares one remote arena across TP ranks. DP replicas use
+disjoint byte arenas; `urma_config.remote_base_offset` can explicitly select
+an instance-private base. Each rank registers its hot buffers once. Only rank 0
+registers Prefill source caches and issues main-KV PUT. All ranks validate the
+shared layout at startup. An ordered TP error agreement at the sampler boundary follows owner PUT
+completion before dependent Decode reads. Prefill submits asynchronously so
+MTP and shared-expert event producers can finish enqueueing. Real colocated Prefill
 uploads paged cache rows through native PUT; Decode loads partial historical
 tails through native GET and writes accepted complete pages back through native
 PUT. Historical Gather misses use the fused kernel directly. Empty V planes
@@ -112,8 +125,8 @@ the pool's queue, workspace, and registration ownership.
 planes to verify native Prefill PUT, partial-tail GET, accepted-page PUT and
 remote byte readback in Eager and Graph modes. Run it with the same library,
 kernel, endpoint, server and port arguments as the operator validation, plus
-`--output`. It does not run an LLM. Model layout, existing offload paths, C8
-colocated Prefill and attention/configuration CPU suites pass 334 tests.
+`--output`. It does not run an LLM. The earlier model layout, offload, C8 and configuration suite recorded 334
+passes. Those results precede the shared-arena and integrated-binding changes.
 
 Complete 10-layer model Decode and matching HBM/MemFabric/URMA timing are still
 being validated. The current comparison retains shared-expert multistream
@@ -122,3 +135,59 @@ Graph and three eager MTP draft steps. Both KV prefetch flags are false in this
 comparison; overlap for those flags has not been validated with URMA Graphs.
 PD snapshot ingress is not connected. Existing mapped DRAM prefetch options are
 preserved.
+
+The [TP16 integration design](TP16_DESIGN.zh.md) covers shared main-KV
+ownership, P/D ingress, and the model-level acceptance criteria for this branch.
+
+## Integrated binding validation status
+
+The A5 main extension and native library/kernel build successfully with CANN
+9.1.0, PyTorch 2.10.0 and torch_npu 2.10.0.post4. On node05, 203 CPU regressions,
+78 dedicated-pool Gather hardware cases, and the Eager/Graph storage fixtures
+pass. The node05 TP8 ten-main-layer HBM baseline with MTP3 and main-model
+FULL_DECODE_ONLY Graph completes two 4096-input/128-output requests with
+identical token IDs.
+
+The corresponding URMA model reaches Graph readiness but stalls in MTP
+Prefill. Worker stacks include a per-layer pool completion wait. Prefill
+submission now defers its TP agreement and host completion check to the existing
+sampler boundary. On node02 the adjustment passes all 203 affected CPU
+regressions, 78 Gather hardware cases, both storage modes, and an eight-rank
+shared-pool smoke test with two payload generations. Rank 0 alone writes;
+all eight ranks read back identical bytes, including 83,968-byte READs.
+The test uses auto-assigned HCCL NPU/Host socket ports to coexist with the
+resident service. Full MTP/shared-expert model retesting remains pending;
+node02 has insufficient free HBM for the ten-layer TP8 model.
+
+The shared test tree is
+`/mnt/sfs_turbo/kvio/experiments/ubc-fuse-integrated-20261118`.
+Model logs, token IDs and rank audits are under `results/node05/`. Registration
+audits show all eight TP ranks use the same 32,327,680-byte logical arena;
+only rank 0 registers the eleven Prefill source planes. These results cover
+TP8. TP16 model token parity remains pending.
+
+The node02 six-main-layer no-MTP control subsequently completes two HBM
+4096-input/128-output requests with identical token IDs and actual Graph replay.
+The corresponding URMA request still times out after successful Graph capture.
+With MTP3 enabled, both the URMA and HBM variants exhibit waits. The recorded
+matrix and stacks are in `summary.md` and `results/node02-six*/` in the shared
+experiment directory. These results do not establish model-level URMA parity.
+
+### Six-layer Graph hang fixed on node04 and node05
+
+The earlier six-layer URMA request timeout is resolved for TP8 without MTP.
+The custom `OpCommand` handlers no longer retain temporary tensor argument
+containers. Registered buffers remain owned by the persistent context; callbacks
+retain that context and scalar launch arguments. This avoids releasing temporary
+inputs on the host task-queue thread while the caller allocates device memory.
+
+With `TASK_QUEUE_ENABLE=1`, both node04 and node05 complete two 4096-input,
+128-output requests with actual Graph replay. Repeated token IDs and the node05
+HBM baseline match exactly. The HBM reference used on node04 was generated on
+node05. Disabling the task queue also succeeds with the old binary, but is only
+a diagnostic workaround. `validate.py` now includes 64 submissions with temporary
+inputs interleaved with device allocations per geometry.
+
+Evidence is under `results/node{04,05}-six-hostqueue-fix/` in the shared test
+root. MTP3, ten-layer and TP16 model parity remain pending. See `summary.md`
+for the reproduction matrix and the limits of this validation.

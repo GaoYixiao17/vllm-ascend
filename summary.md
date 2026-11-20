@@ -660,3 +660,176 @@ HBM/UBC 都保持主模型 `FULL_DECODE_ONLY`、capture_sizes=[4]；草稿 `enfo
 本机归档：`/home/bob/kvio-experiments-20261118/ubc/`，其中
 `validation-result.json`、`rank0-7-audit.json`、`rank8-15-audit.json`、HBM/UBC response 和 metrics 是最终对照依据。
 临时脚本、原始日志及模型快照仍保存在仓库外。node02 的减层尝试不属于通过结果，其 `kvio-test` 已按用户要求停止。
+
+## 2026-11-18：统一 Gather 接口、共享远端 arena 与 node02 六层验证
+
+### 代码基线和部署
+
+本轮基于 fuse 分支 `083b5ee27` 实施接入。统一测试目录为
+`/mnt/sfs_turbo/kvio/experiments/ubc-fuse-integrated-20261118`，下文记为 `R`。
+`R/source` 保存最新源码，`R/python` 保存主扩展，`R/native` 保存 native library 和
+kernel，`R/artifact-sha256.txt` 保存构建产物和源码归档摘要。修改后的 Python
+存储代码也有独立摘要。测试使用现有 `kvio-test`，endpoint 注册信息、权重和原始
+日志保留在实验目录。线上 P/D ingress 的接入仍待实现。
+
+主扩展与 native kernel 在 node05 的 CANN 9.1.0、Python 3.12、
+PyTorch 2.10.0+cpu、torch_npu 2.10.0.post4 环境构建成功。主扩展采用项目
+CMake 构建，SoC 使用 `ascend950dt_9582`。初次 `setup.py build_ext` 因归档缺少
+Catlass 子模块退出，随后使用现有 CANN/OPP 完成独立主扩展构建。
+
+### 实现变化
+
+- 主扩展注册 `torch.ops._C_ascend.dsa_kv_gather.urma` 重载，显式传入持久
+  context、注册区、workspace 和远端 plane 布局。context 与设备传输实现移到
+  `csrc/attention/dsa_kv_gather/`，共用原 Gather 的 miss、页表、slot 和 ready 逻辑。
+  独立 companion 改为加载主扩展的兼容入口，已有 `kvio_ubc` 接口继续注册。
+  底层 ABI4 provider library 与 device kernel 仍独立构建。
+- 同一 TP 组使用共享远端 main KV arena，组内 rank 0 导入和写回，其他 rank
+  读取同一地址。DP 副本默认使用不重叠基址，实例可显式设置 `remote_base_offset`。
+  初始化检查各 rank 的布局一致性。hot KV、tail、队列和 workspace 由各 rank 持有。
+- URMA 初始化使用 meta plane 描述容量，跳过 MemFabric SHARED 初始化及 Host
+  GVA 广播恢复。profile 预算纳入 native 队列和 descriptor 工作区。
+- 完整页写回在 PUT 前后校验本地状态，全 TP 确认成功后清 dirty，仅 owner 记录
+  物理 PUT。错误归约使用返回张量，覆盖 communicator 返回新张量的情形。
+- 初始接入在每层 Prefill PUT 后做 `_agree()` 和 `pool.check()`，模型测试在 MTP
+  Prefill 中出现等待。现已改为异步提交 Prefill，在已有 sampler/writeback 边界做
+  全 TP 完成确认，避免逐层 Host 等待。该改动的回归和 TP8 存储测试通过，包含
+  MTP/shared-expert 的模型执行仍有未解决停顿。
+- READ 的 576 B 分块来自早期小块验证。A5/Host 查询报告
+  `max_read_size=268435456`、`max_write_size=268435456`。READ 现按 256 MiB
+  上限分块，656 B 行编码为一条 WQE。边界、超过 4 GiB 的逻辑传输与地址溢出
+  契约已覆盖。node02 TP8 真机也验证了 83,968 B READ 的完整字节。
+
+### 已完成验证
+
+| 检查 | 结果 | 证据位置 |
+| --- | --- | --- |
+| 四个原生 C++ 契约 | 通过 | node05 `/tmp/kvio-integrated-20261118/native-build.log` |
+| 主扩展构建与实际重载注册 | 通过 | node05 `/tmp/kvio-integrated-20261118/main-build4.log`、`import.log` |
+| 最新同步修正及原有 manager/prefetch/attention/packed KV 回归 | 203 passed | `R/results/node02/regression.log` |
+| Gather 独占池真机用例 | 78 项通过 | `R/results/node02/operator-result.json` |
+| Prefill PUT、历史 tail GET、完整页 PUT、不完整页保留 | Eager、Graph 通过 | `R/results/node02/storage-result.json` |
+| TP8 单写多读、两轮 payload 更新 | 8 rank 全部逐字节通过 | `R/results/node02/tp8-pass/rank0.json` 至 `rank7.json` |
+| node05 十主层 HBM、TP8、MTP3、主模型 Decode Graph | 两轮 4096 输入、128 输出，token ID 一致 | `R/results/node05/hbm/result.json`、`response-0.json`、`response-1.json` |
+
+TP8 存储夹具使用两个 656 B plane，只有 rank 0 注册两个源 plane，8 rank
+共享 167,936 B arena，各 rank 对两轮数据做 83,968 B READ 并核对字节。
+首次夹具设置了不合法的 `HCCL_CONNECT_TIMEOUT=60`，随后还暴露常驻服务占用
+默认 NPU 端口 16666。最终使用合法 timeout、指定网卡与
+`HCCL_NPU_SOCKET_PORT_RANGE=auto`、`HCCL_HOST_SOCKET_PORT_RANGE=auto` 后通过。
+先初始化并 warm up HCCL，再创建 native context，与模型运行顺序一致。
+早期失败日志保留，汇总见 `R/results/node02/validation-result.json`。
+
+### 模型实验顺序、参数和当前结果
+
+按用户要求，node02 采用先 URMA、后 HBM。减层模型在
+`R/models/glm52-6layer-mtp`，由 GLM-5.2 十主层 checkpoint 按字节裁剪得到六主层，
+保留原始 MTP，将源第 10 层映射到目标第 6 层。权重约 30.1794 GiB，未做 dtype
+转换。配置、量化描述、shard payload 摘要及来源在 `derivation.json`。
+
+公共参数为 TP8、PP1、DP1、4096 输入、128 输出、temperature=0、seed=1024、
+ignore_eos、FP8 main/indexer KV、max_model_len=4352、max_num_batched_tokens=256、
+max_num_seqs=1，关闭 prefix cache 和两种 KV 预取。node02 单卡实际空闲约 6.1 GiB，
+测试使用 `gpu_memory_utilization=0.06`、显式 128 MiB KV cache、HCCL buffer 16 MiB。
+URMA colocated 模式保留 device KV，使用独占 64 MiB exporter。
+
+| 实验 | Graph 结果 | 请求结果及等待位置 | 证据 |
+| --- | --- | --- | --- |
+| node05 十主层 URMA、MTP3，逐层 Prefill 完成等待版本 | 捕获成功、API 就绪 | 首个请求停在 MTP Prefill，rank 7 栈含 `UrmaGatherPool.check` | `R/results/node05/urma/stack-rank7.txt` |
+| node02 六主层 URMA、MTP3、shared-expert 多流开启 | 06:08:52 捕获完成，约 50 s、0.18 GiB，API 就绪 | 首个请求超时。rank 0 在 attention o_proj 的 TP all_reduce，rank 7 在 FX 算子调用 | `R/results/node02-six/urma-attempt-1/` |
+| node02 六主层 URMA、MTP3、关闭 shared-expert 多流 | 06:37:06 捕获完成，约 1 s、0.18 GiB，API 就绪 | 首个请求仍超时 | `R/results/node02-six/urma/` |
+| 随后的同配置六主层 HBM、MTP3、关闭 shared-expert 多流 | 捕获成功，实际进入 aclgraph replay | 生成部分 token 后停住，rank 0 在 `_get_draft_token_ids_cpu` 的 Event.synchronize | `R/results/node02-six/hbm/` |
+| 六主层 URMA、关闭 MTP，capture size 1 | 07:09:07 捕获完成，约 51 s、0.07 GiB，API 就绪 | 首个请求仍超时，栈在 FX eager 算子调用 | `R/results/node02-six-nomtp/urma/` |
+| 随后的六主层 HBM、关闭 MTP | 捕获成功，实际进入 aclgraph replay | 两轮 4096 输入、128 输出均完成，token ID 一致 | `R/results/node02-six-nomtp/hbm/` |
+
+日志中 `Capturing CUDA graphs 0%` 的中间状态一度被误读为捕获失败。
+完整日志确认上述 URMA 模型均完成 Graph 捕获并通过健康检查。停顿发生在
+请求执行阶段，首个 Prefill 经 `AclGraph.fx_run_eagerly`，栈局部变量显示
+`is_capturing=False`。目前没有足够证据把根因确定为 URMA READ、Graph replay、
+MTP 或 shared-expert 多流中的任一项。关闭多流和关闭 MTP 均尚未使 URMA 请求完成，
+HBM/MTP3 控制也出现等待。随后无 MTP 的 HBM 控制通过，两轮客户端总耗时约
+0.7563 s、0.6544 s，结果见 `R/results/node02-six-nomtp/hbm/result.json`。
+这些是完整请求总耗时，尚未采集可比较的 URMA TPOT。该控制说明六层权重和当前
+HBM/Decode Graph 路径能够完成请求，而 URMA 关闭 MTP 后仍存在执行等待。
+因此，MTP 并非 URMA 停顿的充分解释，URMA 与 HBM 的 token parity 和性能收益
+仍待验收。
+
+node05 的本轮容器曾被外部任务 stop，后又被 pause，Docker 记录
+`OOMKilled=false`。按用户选择保留暂停，后续实验转到 node02。清理仅针对本轮
+独立源码目录的测试进程，未停止常驻模型服务。中断时无法确认 DMA 退役的
+exporter 保留隔离，endpoint 内容不入 Git。
+
+### 检查和复现入口
+
+代码内入口为 `benchmarks/ubc_fuse/validate.py`、`validate_model.py`，共享测试目录
+的 `tools/launch-six-node02.sh`、`six-client.py`、`launch-six-nomtp-node02.sh`、
+`nomtp-client.py` 保存实际模型参数及先 URMA 后 HBM 的客户端流程。后者会在两组
+响应均存在时比较完整 token ID 序列。原始模型、二进制、endpoint 和日志均保存在 Git 外。
+
+变更 Python 的 Ruff check/format、语法检查及 `git diff --check` 通过。
+完整 `format.sh ci` 曾因当前编辑环境缺少 pre-commit 中止，尚未完成全仓 hook 门禁。
+
+## 2026-11-18：node04/node05 六层 URMA Graph 卡顿修复
+
+本节更新上节“URMA 首请求超时”的结论：六主层、无 MTP、TP8、
+FULL_DECODE_ONLY Graph 在 node04 和 node05 均已完成两轮 4096 输入、128 输出，
+重复请求 token ID 一致，且两台 URMA 均与 node05 本轮 HBM 基线逐 token 一致。
+
+### 定位与修复
+
+- node05 原代码、`TASK_QUEUE_ENABLE=1` 可复现：首个分块 Prefill 完成，
+  下一分块第 0 层之后卡住。Graph 已捕获、API 已就绪；不能归因于捕获失败。
+- `py-spy --native` 显示 TP0 主线程在 `libtorch_npu` 的
+  `pthread_mutex_lock`，证据位于 `results/node05-six-fast/urma/native-tp0.txt`。
+- 仅关闭主机任务队列，两台旧二进制均完成两轮请求。node05 随后的同参数
+  HBM 基线也完成两轮，输出与 URMA 一致。
+- 三处 URMA `OpCommand` 回调原来捕获 `regions/workspace/tensors`。
+  回调释放临时 Tensor 的最后引用可能在任务线程获取缓存分配器锁，
+  与等待任务队列的调用线程形成锁冲突。修复移除这些 Tensor 容器捕获，
+  只捕获持久 `ctx`、流和数值参数；注册缓冲区仍由 `ctx` 持有。
+  两台使用修复后二进制恢复 `TASK_QUEUE_ENABLE=1` 均通过，支持上述生命周期定位；
+  尚未用完整原生线程栈逐锁还原锁环。
+- 未增加环境变量，未禁用 Graph，也未把关闭任务队列作为最终修复。
+- `validate.py` 增加临时 Gather 输入与连续设备分配交错的 64 次回归，
+  验证异步输入释放和分配器交互，使用开启的主机任务队列运行。
+
+### 本轮验证与复现
+
+共享根目录仍为 `/mnt/sfs_turbo/kvio/experiments/ubc-fuse-integrated-20261118`。
+
+| 节点、版本 | 结果 | 日志目录（相对共享根） |
+| --- | --- | --- |
+| node05 原版，任务队列开 | Prefill 卡住，已保留 Python/原生采样 | `results/node05-six-fast/urma/` |
+| node05 原版，任务队列关 | 两轮 128 token 一致，实际 Graph replay | `results/node05-six-fast/urma-tq0/`，响应保存在同级 `urma/` |
+| node04 原版，任务队列关 | 两轮 128 token 一致，与 node05 HBM 一致 | `results/node04-six-fast/urma/`、`comparison.json` |
+| node05 HBM，任务队列关 | 两轮 128 token 一致，与同节点 URMA 一致 | `results/node05-six-fast/hbm/` |
+| node05 修复版，任务队列开 | 两轮 128 token 一致，与本轮 HBM 一致 | `results/node05-six-hostqueue-fix/urma/` |
+| node04 修复版，任务队列开 | 两轮 128 token 一致，与 node05 本轮 HBM 一致 | `results/node04-six-hostqueue-fix/urma/` |
+
+各模型目录保留 `launch.sh`、`model-config.json`、`request.json`、
+`client.py`、`bootstrap/sitecustomize.py`，响应与 `result.json` 在 `urma/` 或 `hbm/`。
+node04 修复版的 `hbm/response-1.json` 是 node05 基线副本，未宣称 node04 单独重跑 HBM。
+两节点配置均为六主层、TP8、PP1、DP1、FP8 主 KV/indexer、
+max_model_len=4352、分块 Prefill=256、并发=1、KV=128 MiB、
+关闭 shared-expert 多流和 KV 预取、保留设备 KV 供 Prefill，64 MiB 独立远端池。
+
+node05 复用已启动的 `kvio-test`。node04 同名容器已不存在，其现有镜像
+Torch 2.13 与已编译 Torch 2.10 扩展 ABI 不兼容；同步 node05 的 `kvio:1115`
+镜像后重建 `kvio-test`。仅停止本轮模型进程，容器保持运行，未停止其他服务。
+共享主扩展通过临时文件原子替换，运行中的旧进程继续使用旧映射。
+
+主扩展重新编译通过。新增 Python 用例的 Ruff 检查、格式检查及
+`git diff --check` 通过。下方补充本轮硬件回归结果。
+
+此次验收覆盖六层无 MTP TP8。MTP3、十层模型、TP16、PD 接入和预取重叠
+仍需单独验证。本轮客户端耗时包含冷编译与排队，不能用作 TPOT；
+未新增实际 WQE/CQ 等待时间性能数据，未据此宣称性能优化。
+
+本轮硬件回归已完成：`TASK_QUEUE_ENABLE=1` 下 **84/84 PASS**，包括
+30 个 Eager、36 个 Graph、6 个 40 次环回绕、6 个临时输入/分配器交错
+（每组 64 次提交）及 6 个 sticky failure/no-DMA 场景。
+证据为 `results/node05-six-hostqueue-fix/operator-result.json`、`operator.log`、
+`operator.exit`（0）。两台模型测试进程均已退出，`kvio-test` 保持运行。
+
+本轮再次执行 `bash format.sh ci`，仍因未安装 `pre-commit` 返回 1；
+完整 hook gate 尚未通过，Ruff 与差异检查已单独通过。
