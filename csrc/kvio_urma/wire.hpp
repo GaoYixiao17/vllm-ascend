@@ -23,6 +23,7 @@ struct Request {
   uint32_t eid[4];
   uint16_t pi;
   uint8_t owner, read, token_enabled;
+  uint8_t completion = 1, fence = 0;
 };
 MINIMAL_URMA_INLINE uint32_t request_bytes(uint64_t remaining, bool read) {
   const uint32_t limit = read ? kMaxReadBytes : kMaxWriteBytes;
@@ -34,12 +35,12 @@ MINIMAL_URMA_INLINE bool valid(const Request& r) {
          r.tpn <= 0xffffff && r.remote_segment <= 0xfffff && r.local &&
          r.remote && r.local <= UINT64_MAX - r.bytes &&
          r.remote <= UINT64_MAX - r.bytes && r.owner <= 1 && r.read <= 1 &&
-         r.token_enabled <= 1;
+         r.token_enabled <= 1 && r.completion <= 1 && r.fence <= 1;
 }
 MINIMAL_URMA_INLINE Wqe encode(const Request& r) {
   Wqe w{};
-  // CQE requested, remote object is jetty, fixed non-inline single SGE.
-  w.word[0] = r.pi | (1u << 21) | (uint32_t(r.token_enabled) << 28) |
+  // Complete-enable and READ fence are explicit; legacy callers signal every WR.
+  w.word[0] = r.pi | (uint32_t(r.fence) << 19) | (uint32_t(r.completion) << 21) | (uint32_t(r.token_enabled) << 28) |
               (1u << 29) | (uint32_t(r.owner) << 31);
   w.word[1] = uint32_t(r.read ? 6 : 3) << 8;
   w.word[2] = r.tpn | (1u << 24);

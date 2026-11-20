@@ -12,6 +12,10 @@ g++ -std=c++17 -Wall -Wextra -Werror "$src/block_put_test.cpp" -o "$build/block_
 "$build/block_put_test"
 g++ -std=c++17 -Wall -Wextra -Werror "$src/gather_test.cpp" -o "$build/gather_test"
 "$build/gather_test"
+g++ -std=c++17 -Wall -Wextra -Werror "$src/async_queue_test.cpp" -o "$build/async_queue_test"
+"$build/async_queue_test"
+g++ -std=c++17 -Wall -Wextra -Werror "$src/gather_wqe_test.cpp" -o "$build/gather_wqe_test"
+"$build/gather_wqe_test"
 network="$cann/aarch64-linux/asc/impl/adv_api/detail/hccl/cc/src/aicpu_kfc/platform/hccp/inc/network"
 g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$network" -I"$cann/include" \
   -I"$cann/aarch64-linux/pkg_inc/aicpu" -I"$cann/aarch64-linux/pkg_inc" \

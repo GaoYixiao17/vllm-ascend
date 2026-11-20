@@ -29,6 +29,7 @@ struct State {
   Tensors regions, workspace;
   int64_t device = -1;
   bool ready = false, failed = false, closing = false, fused = false;
+  unsigned abi = 0;
   std::mutex mutex;
   ~State() { if (library) dlclose(library); }
 
@@ -57,8 +58,9 @@ class Context : public torch::CustomClassHolder {
   explicit Context(const std::string& library) : state_(std::make_unique<State>()) {
     state_->library = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
     TORCH_CHECK(state_->library, "Cannot load UBC native library: ", dlerror());
-    TORCH_CHECK(state_->symbol<unsigned (*)()>("kvio_urma_abi_version")() == 4,
-                "UBC requires native library and kernel ABI4");
+    state_->abi = state_->symbol<unsigned (*)()>("kvio_urma_abi_version")();
+    TORCH_CHECK(state_->abi == 4 || state_->abi == 5,
+                "UBC requires paired native library and kernel ABI4/5");
   }
   ~Context() override {
     // Never tear down ACL or free MR-backed tensors from a GC/destructor thread.
@@ -77,7 +79,7 @@ class Context : public torch::CustomClassHolder {
     TORCH_CHECK(!s.handle && !s.failed && !s.closing, "UBC context initialization is immutable");
     TORCH_CHECK(!regions.empty() && workspace.size() == 8, "UBC requires regions and eight workspace tensors");
     TORCH_CHECK(capacity > 0 && capacity <= 131072 && !(capacity & (capacity - 1)), "Invalid UBC capacity");
-    TORCH_CHECK(lanes > 0 && lanes <= 64 && window > 0 && window <= 16 && required_bytes > 0,
+    TORCH_CHECK(lanes > 0 && lanes <= 64 && window > 0 && window <= 64 && required_bytes > 0,
                 "Invalid UBC transport geometry");
     s.device = regions[0].device().index();
     for (const auto& t : regions) check_tensor(t, at::kByte, 1);
@@ -162,6 +164,22 @@ class Context : public torch::CustomClassHolder {
     using F = int (*)(void*, void*, const native_urma::FusedCall*, char*, size_t);
     try { s.call<F>("kvio_urma_fused", s.handle, stream, &args); }
     catch (...) { s.failed = true; throw; }
+  }
+  void configure_fused(int64_t interval, int64_t inflight) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TORCH_CHECK(is_ready() && s.fused && s.abi == 5 && interval > 0 && inflight > 0 &&
+                interval <= UINT32_MAX && inflight <= UINT32_MAX, "Invalid async Gather configuration");
+    using F = int (*)(void*, unsigned, unsigned, char*, size_t);
+    s.call<F>("kvio_urma_configure_fused", s.handle, unsigned(interval), unsigned(inflight));
+  }
+  std::vector<int64_t> queue_stats() const {
+    TORCH_CHECK(state_->abi == 5 && state_->handle, "Queue statistics require ABI5");
+    uint64_t values[512] = {};
+    TORCH_CHECK(state_->symbol<int (*)(void*, uint64_t*, unsigned)>("kvio_urma_queue_stats")
+      (state_->handle, values, 512) == 0, "Cannot read queue statistics");
+    const auto lanes = stats().at(5);
+    return std::vector<int64_t>(values, values + lanes * 8);
   }
   void check_tensor(const at::Tensor& t, at::ScalarType type, int64_t min_size) const {
     TORCH_CHECK(t.device().type() == c10::DeviceType::PrivateUse1 && t.device().index() == state_->device &&
@@ -285,6 +303,8 @@ static void register_transport(torch::Library& m) {
     .def("is_ready", &Context::is_ready)
     .def("remote_bytes", &Context::remote_bytes)
     .def("stats", &Context::stats)
+    .def("configure_fused", &Context::configure_fused)
+    .def("queue_stats", &Context::queue_stats)
     .def("close", &Context::close);
   m.def("npu_get_put_batch(__torch__.torch.classes.kvio_ubc.Context context, Tensor(a!)[] regions, "
         "Tensor(b!)[] workspace, int opcode) -> Tensor(b!)");

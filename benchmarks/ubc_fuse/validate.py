@@ -45,8 +45,10 @@ def run(args):
             endpoint=args.endpoint,
             device_name=args.urma_device,
             remote_bytes=32 << 20,
-            aivs=8,
-            window=16,
+            aivs=args.aivs,
+            window=args.window,
+            completion_interval=args.completion_interval,
+            max_inflight=args.max_inflight,
         )
         ws, context = pool.workspace, pool.context
         assert command("CLEAR 1 0") == "OK"
@@ -64,7 +66,12 @@ def run(args):
             image[tokens * kb : tokens * (kb + vb)] = bytes(cpu_v.tolist())
         crc = f"CRC {zlib.crc32(image):08x}"
         assert command("CRC") == crc
-        query = torch.arange(tokens, dtype=torch.int32, device="npu").reshape(1, -1).repeat(rows, 1)
+        query_cpu = (
+            torch.randperm(tokens, generator=torch.Generator().manual_seed(20261118)).to(torch.int32)
+            if args.shuffle_query
+            else torch.arange(tokens, dtype=torch.int32)
+        )
+        query = query_cpu.npu().reshape(1, -1).repeat(rows, 1)
         prefix = torch.full((rows,), tokens, dtype=torch.int32, device="npu")
         table_cpu = torch.arange(tokens // 4 - 1, -1, -1, dtype=torch.int32)
         table = table_cpu.npu().reshape(1, -1).repeat(rows, 1)
@@ -103,17 +110,21 @@ def run(args):
             assert int(ws[5].cpu()[0]) == int(ws[7].cpu()[0]) == 0
             expected_k = torch.full((hot, kb), 0xA5, dtype=torch.uint8)
             expected_v = torch.full((hot, max(vb, 1)), 0xA5, dtype=torch.uint8)
-            indices = table_cpu[torch.arange(n) // 4].long() * 4 + torch.arange(n) % 4
+            selected = query_cpu[:n].long()
+            indices = table_cpu[selected // 4].long() * 4 + selected % 4
             for row in range(rows):
                 expected_k[row * 4096 + 32 : row * 4096 + 32 + n] = cpu_k.reshape(tokens, kb)[indices]
                 if vb:
                     expected_v[row * 4096 + 32 : row * 4096 + 32 + n] = cpu_v.reshape(tokens, vb)[indices]
-            assert torch.equal(keys.cpu().reshape(hot, kb), expected_k), (kb, vb, mode, n, "key")
-            assert torch.equal(values.cpu().reshape(hot, max(vb, 1)), expected_v), (kb, vb, mode, n, "value")
+            observed_k = snapshot_k if mode.startswith("graph") else keys
+            observed_v = snapshot_v if mode.startswith("graph") else values
+            observed_ready = snapshot_ready if mode.startswith("graph") else ready
+            assert torch.equal(observed_k.cpu().reshape(hot, kb), expected_k), (kb, vb, mode, n, "key")
+            assert torch.equal(observed_v.cpu().reshape(hot, max(vb, 1)), expected_v), (kb, vb, mode, n, "value")
             expected_ready = member.cpu()
             expected_ready[..., 32 : 32 + n].neg_()
             expected_ready[..., 2087] = 0x5A52
-            assert torch.equal(ready.cpu(), expected_ready), (kb, vb, mode, n, "routes")
+            assert torch.equal(observed_ready.cpu(), expected_ready), (kb, vb, mode, n, "routes")
             assert command("CRC") == crc
             records.append(dict(kb=kb, vb=vb, rows=rows, mode=mode, misses=n, status="PASS"))
             print(records[-1], flush=True)
@@ -123,9 +134,29 @@ def run(args):
                 publish(n)
                 launch()
             verify(n, "eager")
+        if rows > 1 and args.completion_interval:
+            # The first 16 ranks belong to logical lane zero in every row.
+            # A partial staging window spans rows until the launch tail.
+            before = context.queue_stats()
+            with torch.npu.stream(stream):
+                publish(1)
+                launch()
+            verify(1, "cross_row_tail")
+            after = context.queue_stats()
+            interval = args.completion_interval
+            for queue in range(args.aivs):
+                requests = sum((row * 8) % args.aivs == queue for row in range(rows)) * (2 if vb else 1)
+                i = queue * 8
+                assert after[i] - before[i] == requests
+                full, tail = divmod(requests, args.window)
+                signals = full * ((args.window + interval - 1) // interval) + (tail + interval - 1) // interval
+                assert after[i + 2] - before[i + 2] == signals
+                assert after[i] == after[i + 3] and after[i + 4] == 0
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
             launch()
+            # Immediate same-stream consumer must observe completed payload.
+            snapshot_k, snapshot_v, snapshot_ready = keys.clone(), values.clone(), ready.clone()
         for n in (2048, 17, 0, 255, 1, 2048):
             with torch.npu.stream(stream):
                 publish(n)
@@ -134,9 +165,39 @@ def run(args):
         # Persistent SQ/CQ rings must retain their generation across replays.
         with torch.npu.stream(stream):
             publish(2048)
-            for _ in range(40):
+            for _ in range(args.ring_replays):
                 pool.replay(graph)
-        verify(2048, "graph_ring_wrap_40")
+        verify(2048, f"graph_ring_wrap_{args.ring_replays}")
+        # Reuse the captured graph with changing remote data and miss counts.
+        for seed, n in ((7, 17), (19, 255), (43, 2048)):
+            cpu_k = (torch.arange(tokens * kb, dtype=torch.int64) * 17 + seed).remainder(251).byte()
+            cpu_v = (torch.arange(tokens * vb, dtype=torch.int64) * 23 + seed).remainder(251).byte()
+            with torch.npu.stream(stream):
+                src_k.copy_(cpu_k)
+                if vb:
+                    src_v.copy_(cpu_v)
+                ws[1][:] = torch.tensor([2, 3], dtype=torch.int64, device="npu")
+                pool.transfer(0x45)
+                publish(n)
+                pool.replay(graph)
+            image[: tokens * kb] = bytes(cpu_k.tolist())
+            if vb:
+                image[tokens * kb : tokens * (kb + vb)] = bytes(cpu_v.tolist())
+            crc = f"CRC {zlib.crc32(image):08x}"
+            verify(n, f"graph_dynamic_payload_{seed}")
+        # Ordinary all-signaled GET must share the decoupled SQ/CQ state.
+        with torch.npu.stream(stream):
+            ws[1][:] = torch.tensor([0, 1], dtype=torch.int64, device="npu")
+            pool.transfer(0x46)
+        stream.synchronize()
+        assert torch.equal(keys.cpu()[: tokens * kb], cpu_k), "ordinary GET after sparse Gather"
+        if vb:
+            assert torch.equal(values.cpu()[: tokens * vb], cpu_v), "ordinary V GET after sparse Gather"
+        with torch.npu.stream(stream):
+            ws[1][:] = torch.tensor([2, 3], dtype=torch.int64, device="npu")
+            publish(2048)
+            pool.replay(graph)
+        verify(2048, "graph_after_ordinary_get")
         graph.reset()
         # Drop temporary input references while subsequent allocations drain the
         # host task queue. Tensor destruction in a custom handler can deadlock
@@ -180,4 +241,10 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--urma-device", default="udmac0d1e2")
+    parser.add_argument("--aivs", type=int, default=8)
+    parser.add_argument("--window", type=int, default=16)
+    parser.add_argument("--completion-interval", type=int)
+    parser.add_argument("--max-inflight", type=int)
+    parser.add_argument("--ring-replays", type=int, default=40)
+    parser.add_argument("--shuffle-query", action="store_true")
     run(parser.parse_args())

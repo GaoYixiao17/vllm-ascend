@@ -12,6 +12,10 @@ from dataclasses import dataclass
 
 import torch
 
+_MAX_INFLIGHT = 8192
+_DEFAULT_COMPLETION_INTERVAL = 16
+_DEFAULT_MAX_INFLIGHT = 2048
+
 
 @dataclass(frozen=True)
 class RemotePlane:
@@ -32,7 +36,32 @@ class UrmaGatherPool:
     their complete lifetime. A failed device operation retains the registrations.
     """
 
-    def __init__(self, regions, *, library, kernel, endpoint, device_name, remote_bytes, aivs=8, window=16, max_io=2):
+    def __init__(
+        self,
+        regions,
+        *,
+        library,
+        kernel,
+        endpoint,
+        device_name,
+        remote_bytes,
+        aivs=8,
+        window=16,
+        max_io=2,
+        completion_interval=None,
+        max_inflight=None,
+    ):
+        if completion_interval is not None and (
+            type(completion_interval) is not int
+            or completion_interval <= 0
+            or completion_interval > window
+            or completion_interval & (completion_interval - 1)
+        ):
+            raise ValueError("completion_interval must be a power of two within the staging window")
+        if max_inflight is not None and (
+            type(max_inflight) is not int or max_inflight < window or max_inflight > _MAX_INFLIGHT
+        ):
+            raise ValueError("max_inflight must cover the staging window and be at most 8192")
         if not regions or any(t.device.type != "npu" or not t.is_contiguous() or not t.numel() for t in regions):
             raise ValueError("URMA Gather needs nonempty contiguous NPU regions")
         if torch.npu.is_current_stream_capturing():
@@ -62,6 +91,14 @@ class UrmaGatherPool:
         self.context.initialize(
             self.regions, self.workspace, device_name, endpoint, kernel, aivs, window, max_io, remote_bytes, True
         )
+        if completion_interval is not None or max_inflight is not None:
+            interval = _DEFAULT_COMPLETION_INTERVAL
+            while interval > window:
+                interval //= 2
+            self.context.configure_fused(
+                interval if completion_interval is None else completion_interval,
+                _DEFAULT_MAX_INFLIGHT if max_inflight is None else max_inflight,
+            )
         self._event.record(self._stream)
 
     @contextmanager

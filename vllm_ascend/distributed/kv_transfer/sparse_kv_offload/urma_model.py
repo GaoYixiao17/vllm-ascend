@@ -70,6 +70,8 @@ class UrmaModelStorage:
             aivs=config.get("aivs", 8),
             window=config.get("window", 16),
             max_io=capacity,
+            completion_interval=config.get("completion_interval"),
+            max_inflight=config.get("max_inflight"),
         )
         self.pool = UrmaGatherPool(regions, **self._pool_options)
         self._prefetch_regions = regions[: len(self.hot_ids)]

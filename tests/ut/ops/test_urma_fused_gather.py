@@ -74,3 +74,22 @@ def test_remote_plane_type_and_page_count_required_before_submission(api):
                 value_bytes=64,
                 page_size=4,
             )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"completion_interval": 0},
+        {"completion_interval": 3},
+        {"completion_interval": 32},
+        {"completion_interval": True},
+        {"max_inflight": 8},
+        {"max_inflight": 8193},
+        {"max_inflight": True},
+    ],
+)
+def test_invalid_async_options_rejected_before_registration(api, config):
+    with pytest.raises(ValueError, match="completion_interval|max_inflight"):
+        api.UrmaGatherPool(
+            [], library="unused", kernel="unused", endpoint="unused", device_name="unused", remote_bytes=4096, **config
+        )

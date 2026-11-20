@@ -78,7 +78,14 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
     sourcev = [torch.zeros(8, 4, 1, vdim, dtype=torch.uint8) for _ in range(2)]
     m = SimpleNamespace(
         sparse_kv_offload_config=SimpleNamespace(
-            urma_config=dict(library="lib", kernel="kernel", endpoint="private", device_names={"7": "physical7"})
+            urma_config=dict(
+                library="lib",
+                kernel="kernel",
+                endpoint="private",
+                device_names={"7": "physical7"},
+                completion_interval=4,
+                max_inflight=64,
+            )
         ),
         offload_layer_names=["a", "b"],
         topk_buffers_k=keys,
@@ -107,6 +114,8 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
     assert storage.arena_bytes == span
     assert storage.pool.config["remote_bytes"] == (dp_rank + 1) * span
     assert storage.pool.config["device_name"] == "physical7"
+    assert storage.pool.config["completion_interval"] == 4
+    assert storage.pool.config["max_inflight"] == 64
     for (layer, plane), remote in storage.remote.items():
         assert dp_rank * span <= remote.offset <= (dp_rank + 1) * span
         width = widths[plane]

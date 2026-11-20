@@ -141,7 +141,6 @@ public:
                     codes.SetValue(i, -code);
                 }
             }
-            if constexpr (Remote::ENABLED) { remote->Drain(); }
             SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
             DataCopyExtParams routeStore{BLOCKS_PER_LANE, RANK_BLOCK * sizeof(int16_t),
                                         0, (LANES - 1) * RANK_BLOCK * sizeof(int16_t), 0};

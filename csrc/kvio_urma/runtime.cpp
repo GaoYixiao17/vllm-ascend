@@ -21,6 +21,7 @@
 #include "transport.hpp"
 #include "gather.hpp"
 #include "fused.hpp"
+#include "async_queue.hpp"
 using namespace native_urma;
 static_assert(uint32_t(URMA_CTP) == kCtpTransportType, "unsupported native CTP transport ABI");
 static void check_call(int rc, const char* call) {
@@ -56,8 +57,8 @@ struct NativeContext {
   rtBinHandle bin = nullptr;
   int transfer_stub = 0, finish_stub = 0;
   int gather_stub = 0, finish_gather_stub = 0;
-  int fused_stub = 0, fused_finish_stub = 0;
-  bool fused_enabled = false;
+  int fused_stub = 0, fused_wait_stub = 0, fused_finish_stub = 0;
+  bool fused_enabled = false, fused_started = false;
   bool gather_enabled = false;
   std::vector<char> image;
   std::vector<Resources> queues;
@@ -199,6 +200,7 @@ struct NativeContext {
     qa.ub.rnrRetry = 7;
     qa.ub.flag.bs.shareJfr = 1;
     qa.ub.jfsFlag.bs.errorSuspend = 1;
+    qa.ub.jfsFlag.bs.outorderComp = 0;
     qa.ub.extMode.sqebbNum = 4096;
     qa.ub.priority = select_ctp_priority(MAX_PRIORITY_CNT, [&](unsigned i) {
       return caps.ub.priorityInfo[i].tpType.bs.ctp;
@@ -322,10 +324,10 @@ struct NativeContext {
     desc.data = image.data();
     desc.length = image.size();
     URMA_CALL(rtDevBinaryRegister(&desc, &bin));
-    URMA_CALL(rtFunctionRegister(bin, &transfer_stub, "kvio_urma_transfer_v4",
-                                 "kvio_urma_transfer_v4", 0));
-    URMA_CALL(rtFunctionRegister(bin, &finish_stub, "kvio_urma_finish_v4",
-                                 "kvio_urma_finish_v4", 0));
+    URMA_CALL(rtFunctionRegister(bin, &transfer_stub, "kvio_urma_transfer_v5",
+                                 "kvio_urma_transfer_v5", 0));
+    URMA_CALL(rtFunctionRegister(bin, &finish_stub, "kvio_urma_finish_v5",
+                                 "kvio_urma_finish_v5", 0));
   }
   void open(unsigned requested_device, const char* name, const char* endpoint,
             const char* kernel, unsigned requested_lanes, unsigned window,
@@ -334,6 +336,7 @@ struct NativeContext {
     lanes = requested_lanes;
     require(window && window <= kMaxWindow, "invalid URMA in-flight window");
     base.window = window;
+    while (base.completion_interval > window) base.completion_interval >>= 1;
     int32_t active = -1;
     int64_t cores = 0;
     URMA_CALL(aclrtGetDevice(&active));
@@ -445,9 +448,9 @@ extern "C" int kvio_urma_enable_gather(void* opaque, char* error, size_t length)
     auto c = static_cast<NativeContext*>(opaque);
     require(!c->closing, "native context is closing");
     if (!c->gather_enabled) {
-      URMA_CALL(rtFunctionRegister(c->bin, &c->gather_stub, "kvio_urma_gather_v1", "kvio_urma_gather_v1", 0));
-      URMA_CALL(rtFunctionRegister(c->bin, &c->finish_gather_stub, "kvio_urma_finish_gather_v1",
-                                   "kvio_urma_finish_gather_v1", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->gather_stub, "kvio_urma_gather_v2", "kvio_urma_gather_v2", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->finish_gather_stub, "kvio_urma_finish_gather_v2",
+                                   "kvio_urma_finish_gather_v2", 0));
       c->gather_enabled = true;
     }
     return 0;
@@ -503,7 +506,7 @@ extern "C" int kvio_urma_close(void* opaque, char* error, size_t length) {
   }
 }
 
-extern "C" unsigned kvio_urma_abi_version() { return 4; }
+extern "C" unsigned kvio_urma_abi_version() { return 5; }
 extern "C" int kvio_urma_stats(void* opaque, uint64_t* out, unsigned count) {
   if (!opaque || !out || count != 6) return -1;
   auto c = static_cast<NativeContext*>(opaque);
@@ -524,8 +527,9 @@ extern "C" int kvio_urma_enable_fused(void* opaque, char* error, size_t length) 
     auto c = static_cast<NativeContext*>(opaque);
     require(!c->closing, "context is closing");
     if (!c->fused_enabled) {
-      URMA_CALL(rtFunctionRegister(c->bin, &c->fused_stub, "dsa_kv_gather_urma_v1", "dsa_kv_gather_urma_v1", 0));
-      URMA_CALL(rtFunctionRegister(c->bin, &c->fused_finish_stub, "dsa_kv_gather_urma_finish_v1", "dsa_kv_gather_urma_finish_v1", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->fused_stub, "dsa_kv_gather_urma_v2", "dsa_kv_gather_urma_v2", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->fused_finish_stub, "dsa_kv_gather_urma_finish_v2", "dsa_kv_gather_urma_finish_v2", 0));
+      URMA_CALL(rtFunctionRegister(c->bin, &c->fused_wait_stub, "dsa_kv_gather_urma_wait_v2", "dsa_kv_gather_urma_wait_v2", 0));
       c->fused_enabled = true;
     }
     return 0;
@@ -551,8 +555,38 @@ extern "C" int kvio_urma_fused(void* opaque, void* stream, const FusedCall* call
       (c->base.remote_bytes - args.hostV) / args.vBytes)), "remote plane exceeds segment");
     require(args.ready && !(args.ready % 32) && args.query && args.prefix && args.table && args.membership,
       "invalid fused buffers");
+    c->fused_started = true;
     URMA_CALL(rtKernelLaunch(&c->fused_stub, c->lanes, &args, sizeof(args), nullptr, stream));
+    URMA_CALL(rtKernelLaunch(&c->fused_wait_stub, c->lanes, &args, sizeof(args), nullptr, stream));
     URMA_CALL(rtKernelLaunch(&c->fused_finish_stub, 1, &args, sizeof(args), nullptr, stream));
     return 0;
   } catch (const std::exception& e) { message(error, length, e.what()); return -1; }
+}
+
+// Host boundary only, before the first fused launch and outside Graph capture.
+extern "C" int kvio_urma_configure_fused(void* opaque, unsigned interval,
+    unsigned inflight, char* error, size_t length) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(!c->closing && c->fused_enabled && !c->fused_started &&
+      valid_fused_config(interval, inflight, c->base.window), "invalid or late async Gather configuration");
+    auto config = c->base;
+    config.read = 1; config.completion_interval = interval; config.max_inflight = inflight;
+    URMA_CALL(aclrtMemcpy(c->args[1], sizeof(config), &config, sizeof(config), ACL_MEMCPY_HOST_TO_DEVICE));
+    return 0;
+  } catch (const std::exception& e) { message(error, length, e.what()); return -1; }
+}
+extern "C" int kvio_urma_queue_stats(void* opaque, uint64_t* out, unsigned count) {
+  try {
+    auto c = static_cast<NativeContext*>(opaque);
+    require(count >= c->lanes * 8 && out && !c->closing, "invalid queue statistics buffer");
+    std::vector<Queue> queues(c->lanes);
+    URMA_CALL(aclrtMemcpy(queues.data(), queues.size()*sizeof(Queue), c->queue_memory,
+      queues.size()*sizeof(Queue), ACL_MEMCPY_DEVICE_TO_HOST));
+    for (unsigned i=0;i<c->lanes;++i) {
+      out[i*8]=queues[i].sequence;
+      for (unsigned j=0;j<7;++j) out[i*8+j+1]=queues[i].reserved[j];
+    }
+    return 0;
+  } catch (...) { return -1; }
 }
