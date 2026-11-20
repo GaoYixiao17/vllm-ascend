@@ -22,7 +22,7 @@ def test_prefetch_configuration_is_optional_and_device_only(backend):
     assert not SparseKVOffloadConfig().prefetch_indexshare_kv
     assert SparseKVOffloadConfig(lookup_backend=backend, prefetch_indexshare_kv=True).prefetch_indexshare_kv
     with pytest.raises(ValueError, match="NPU Lookup"):
-        SparseKVOffloadConfig(prefetch_indexshare_kv=True)
+        SparseKVOffloadConfig(lookup_backend="cpu", prefetch_indexshare_kv=True)
 
 
 def inputs(backend, size=4):
@@ -571,7 +571,7 @@ def test_attention_selection_is_independent_of_prefetch(indexshare, hidden, atte
 
 def test_gather_backend_rejects_cpu_lookup():
     with pytest.raises(ValueError, match="gather_sfa requires an NPU Lookup"):
-        SparseKVOffloadConfig(attention_backend="gather_sfa")
+        SparseKVOffloadConfig(lookup_backend="cpu", attention_backend="gather_sfa")
 
 
 @pytest.mark.parametrize("hidden", [False, True])

@@ -25,6 +25,11 @@ def indexshare_plan_width(backend):
     return control + _PLAN_CONTROL_WORDS
 
 
+def _gather_operator(manager):
+    storage = getattr(manager, "urma_storage", None)
+    return storage if storage is not None else torch.ops._C_ascend.dsa_kv_gather
+
+
 class DsaIndexSharePrefetch:
     def __init__(self, manager):
         if not hasattr(torch.ops._C_ascend, "dsa_kv_gather"):
@@ -73,7 +78,7 @@ class DsaIndexSharePrefetch:
             raise RuntimeError("Independent Gather requires attention_backend='gather_sfa'")
         layer = self.manager._get_offload_layer_id(layer_name)
         host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(layer_name)
-        return torch.ops._C_ascend.dsa_kv_gather(
+        return _gather_operator(self.manager)(
             plan.topk,
             membership,
             plan.common_inputs.stable_prefix_lens,
@@ -117,7 +122,7 @@ class DsaIndexSharePrefetch:
             layer = self.manager._get_offload_layer_id(follower)
             host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(follower)
             with torch_npu.npu.stream(self.stream):
-                ready = torch.ops._C_ascend.dsa_kv_gather(
+                ready = _gather_operator(self.manager)(
                     plan.topk,
                     plan.membership,
                     plan.common_inputs.stable_prefix_lens,
@@ -376,7 +381,7 @@ class DsaHiddenStatePrefetch:
             after_event if after_event is not None else torch_npu.npu.current_stream().record_event()
         )
         with torch_npu.npu.stream(self.transfer_stream):
-            torch.ops._C_ascend.dsa_kv_gather(
+            _gather_operator(self.manager)(
                 prediction_plan.topk,
                 prediction_plan.membership,
                 prediction_plan.common_inputs.stable_prefix_lens,

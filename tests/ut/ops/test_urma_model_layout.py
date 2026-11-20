@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Remote arena isolation and registered-source routing, using CPU metadata."""
+
+import importlib.util
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.fixture
+def api(monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    spec = importlib.util.spec_from_file_location("model_pool_api", root / "vllm_ascend/ops/urma_gather.py")
+    pool_api = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, pool_api)
+    spec.loader.exec_module(pool_api)
+
+    class Pool:
+        def __init__(self, regions, **config):
+            self.regions, self.config, self.device = regions, config, torch.device("cpu")
+            capacity = config["max_io"]
+            self.workspace = [torch.zeros(2 if i == 0 else capacity, dtype=torch.int64) for i in range(5)]
+            self.workspace += [
+                torch.zeros(1, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int64),
+                torch.zeros(1, dtype=torch.int32),
+            ]
+            self.transfers = []
+
+        def transaction(self):
+            return nullcontext()
+
+        def transfer(self, opcode):
+            self.transfers.append(opcode)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.urma_gather",
+        SimpleNamespace(RemotePlane=pool_api.RemotePlane, UrmaGatherPool=Pool),
+    )
+    monkeypatch.setitem(sys.modules, "ubc_kvio_ext", SimpleNamespace())
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    monkeypatch.setattr(torch.ops, "kvio_ubc", SimpleNamespace(physical_device_id=lambda _: 7))
+    spec = importlib.util.spec_from_file_location(
+        "model_storage_api", root / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("widths", [(656, 0), (512, 64)])
+@pytest.mark.parametrize("rank", [0, 1, 7])
+def test_rank_arenas_are_disjoint_and_sources_registered(api, widths, rank):
+    kdim, vdim = widths
+    keys = [torch.zeros(1, 32, 1, kdim, dtype=torch.uint8) for _ in range(2)]
+    values = [torch.zeros(1, 32, 1, vdim, dtype=torch.uint8) for _ in range(2)]
+    hostk = [torch.empty(8, 4, 1, kdim, dtype=torch.uint8, device="meta") for _ in range(2)]
+    hostv = [torch.empty(8, 4, 1, vdim, dtype=torch.uint8, device="meta") for _ in range(2)]
+    sourcek = [torch.zeros(8, 4, 1, kdim, dtype=torch.uint8) for _ in range(2)]
+    sourcev = [torch.zeros(8, 4, 1, vdim, dtype=torch.uint8) for _ in range(2)]
+    m = SimpleNamespace(
+        sparse_kv_offload_config=SimpleNamespace(
+            urma_config=dict(library="lib", kernel="kernel", endpoint="private", device_names={"7": "physical7"})
+        ),
+        offload_layer_names=["a", "b"],
+        topk_buffers_k=keys,
+        topk_buffers_v=values,
+        k_caches_cpu=hostk,
+        v_caches_cpu=hostv,
+        tp_rank=rank,
+        tp_size=8,
+        max_num_tokens=16,
+        num_layers=2,
+        npu_pool_capacity=1,
+        _as_cache_tuple=tuple,
+    )
+    caches = {
+        name: (sourcek[i], sourcev[i], hostk[i], hostv[i], keys[i], values[i])
+        for i, name in enumerate(m.offload_layer_names)
+    }
+    storage = api.UrmaModelStorage(m, caches)
+    span = 2 * 8 * 4 * (kdim + vdim)
+    assert storage.arena_bytes == span
+    assert storage.pool.config["remote_bytes"] == (rank + 1) * span
+    assert storage.pool.config["device_name"] == "physical7"
+    for (layer, plane), remote in storage.remote.items():
+        assert rank * span <= remote.offset <= (rank + 1) * span
+        width = widths[plane]
+        if width:
+            assert remote.offset + remote.pages * 4 * width <= (rank + 1) * span
+            source = (sourcek, sourcev)[plane][layer]
+            assert storage.pool.regions[storage.source_ids[layer, plane]] is source
+            assert storage.by_pointer[(keys, values)[plane][layer].data_ptr()] == (layer, plane)
+    assert len(storage.pool.regions) == (4 if not vdim else 8)

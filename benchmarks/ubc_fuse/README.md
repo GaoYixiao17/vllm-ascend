@@ -88,7 +88,37 @@ misses, Eager, dynamic Graph replay and 40 consecutive replays crossing SQ/CQ
 ring boundaries. Pre-existing sticky-error injection checks no new DMA and
 whole-plan invalidation. It does not inject link failure or outstanding DMA.
 
-These are operator and lifecycle-contract tests. Automatic model-manager
-configuration, snapshot ingress/tail writeback integration, complete model
-Decode, matching HBM/MemFabric timing and prefetch overlap remain separate work.
-Both existing prefetch options and the local DRAM model path are preserved.
+These are operator and lifecycle-contract tests. They do not establish complete
+model Decode correctness or model performance.
+
+## Colocated model integration
+
+Set `transfer_backend="urma_fused"`, `attention_backend="gather_sfa"`,
+`lookup_backend="turbo_lookup"` and `keep_device_kv_cache=true` in
+`sparse_kv_offload_config`. Supply `urma_config` with `library`, `kernel`,
+`endpoint`, and an explicit physical-device-to-UDMA `device_names` mapping.
+The mapped MemFabric backend remains the default.
+
+`UrmaModelStorage` allocates disjoint remote arenas for TP ranks. It registers
+persistent hot buffers and full device caches once. Real colocated Prefill
+uploads paged cache rows through native PUT; Decode loads partial historical
+tails through native GET and writes accepted complete pages back through native
+PUT. Historical Gather misses use the fused kernel directly. Empty V planes
+are omitted for packed C8 KV, including FP8 byte layouts. Tail generations and
+TP error agreement gate dirty-page retirement. Graph capture and replay retain
+the pool's queue, workspace, and registration ownership.
+
+`validate_model.py` uses a dedicated 32 MiB exporter and metadata-only Host
+planes to verify native Prefill PUT, partial-tail GET, accepted-page PUT and
+remote byte readback in Eager and Graph modes. Run it with the same library,
+kernel, endpoint, server and port arguments as the operator validation, plus
+`--output`. It does not run an LLM. Model layout, existing offload paths, C8
+colocated Prefill and attention/configuration CPU suites pass 334 tests.
+
+Complete 10-layer model Decode and matching HBM/MemFabric/URMA timing are still
+being validated. The current comparison retains shared-expert multistream
+execution, uses TP8, 65,536 input tokens, 128 output tokens, main-model Decode
+Graph and three eager MTP draft steps. Both KV prefetch flags are false in this
+comparison; overlap for those flags has not been validated with URMA Graphs.
+PD snapshot ingress is not connected. Existing mapped DRAM prefetch options are
+preserved.

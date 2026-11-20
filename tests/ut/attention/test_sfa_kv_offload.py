@@ -596,11 +596,13 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
     impl.enable_sparse_sfa_c8 = True
     impl._is_mtp_layer = False
     layer = "model.layers.2.self_attn"
-    topk = torch.tensor([[10, 11, -1, 12]], dtype=torch.int32)
+    topk = torch.tensor([[10, 11, 12, -1]], dtype=torch.int32)
     membership = torch.zeros((1, 1, 2096), dtype=torch.int16)
     ready = membership.clone()
-    ready[0, 0, 2076:2080] = torch.tensor([3, 4, 0, 6])
+    ready[0, 0, 2076:2080] = torch.tensor([3, 4, 6, 0])
     ready[0, 0, 2084] = 1
+    indices = torch.tensor([[[2, 3, 5, -1]]], dtype=torch.int32)
+    key_lengths = torch.tensor([3], dtype=torch.int32)
     cumulative = torch.tensor([1], dtype=torch.int32)
     lengths = torch.tensor([8], dtype=torch.int32)
     table = torch.tensor([[0], [1]], dtype=torch.int32)
@@ -613,7 +615,6 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
         control_offset=2080,
         group=("model.layers.1.self_attn", layer),
         block_table=table,
-        resident_layout=(None, table, lengths),
         common_inputs=(lengths, cumulative, lengths, table, lengths, cumulative),
     )
     prefetch = MagicMock()
@@ -638,6 +639,10 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
         patch(
+            "vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs",
+            return_value=(indices, table[1:2], cumulative, key_lengths),
+        ) as convert,
+        patch(
             "vllm_ascend.attention.sfa_kv_offload.DeviceOperator._execute_kv_quant_sparse_flash_attention",
             return_value=(query, None, None) if tuple_output else query,
         ) as resident_sfa,
@@ -653,7 +658,10 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
             )
             assert result is query
             args = resident_sfa.call_args.args
-            assert torch.equal(args[5], torch.tensor([[[2, 3, -1, 5]]], dtype=torch.int32))
+            assert args[5] is indices
+            assert args[6] is cumulative and args[7] is key_lengths
+            assert resident_sfa.call_args.kwargs["sparse_mode"] == 0
+            convert.assert_called_once_with(topk, ready, table, 2080)
             assert torch.equal(args[4], table[1:2])
             manager.finish_npu_fused_layer.assert_called_once_with(layer, plan)
         offload_sfa.assert_not_called()
@@ -708,7 +716,6 @@ def test_explicit_gather_backend_uses_gather_and_resident_sfa(leader, predicted,
         get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache),
         indexshare_prefetch=prefetch,
         hidden_state_prefetch=prediction if predicted else None,
-        plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
         finish_npu_fused_layer=lambda *args: calls.append("finish"),
     )
     metadata = SimpleNamespace(
@@ -725,11 +732,16 @@ def test_explicit_gather_backend_uses_gather_and_resident_sfa(leader, predicted,
         assert args[3][1].shape[-1] == (0 if enable_c8 else 1)
         assert args[4] is indices
         assert kwargs["block_table"] is table
+        assert args[6] is cumulative and args[7] is lengths
+        assert kwargs["sparse_mode"] == 0
         return query
 
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
-        patch("vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs", return_value=(indices, table)) as convert,
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs",
+            return_value=(indices, table, cumulative, lengths),
+        ) as convert,
         patch(
             "vllm_ascend.attention.sfa_kv_offload.DeviceOperator.execute_sparse_flash_attention_process",
             side_effect=sfa,

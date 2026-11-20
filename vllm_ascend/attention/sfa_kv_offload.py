@@ -218,9 +218,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if enable_dsa_cp():
             raise NotImplementedError("Sparse KV offload currently requires TP without context parallelism")
         if self.enable_sparse_sfa_c8 and (
-            self.vllm_config.cache_config.cache_dtype != "int8" or self.c8_k_cache_dtype != torch.int8
+            self.vllm_config.cache_config.cache_dtype not in ("int8", "fp8")
+            or self.c8_k_cache_dtype
+            != (torch.int8 if self.vllm_config.cache_config.cache_dtype == "int8" else torch.float8_e4m3fn)
         ):
-            raise NotImplementedError("Sparse C8 offload requires cache_dtype='int8' and indexer_kv_dtype='int8'")
+            raise NotImplementedError("Sparse C8 offload requires matching INT8 or FP8 cache layouts")
         self._current_layer_name: str | None = None
         self._current_attn_metadata: M | None = None
         self._current_num_input_tokens = 0
@@ -317,7 +319,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 k_cache_cpu=host_k,
                 v_cache_cpu=host_v,
                 k_cache_npu=kv_cache[0],
-                v_cache_npu=kv_cache[1],
+                v_cache_npu=None if self.enable_sparse_sfa_c8 else kv_cache[1],
                 k=None,
                 v=None,
                 has_prefill=True,
@@ -434,9 +436,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             get_sparse_kv_offload_manager().prepare_npu_tail_pages(self._offload_layer_name(), attn_metadata)
         if self.enable_sparse_sfa_c8:
             if not self._is_decode_only(attn_metadata):
-                raise NotImplementedError(
-                    "C8 offload requires a decode consumer; use the regular C8 backend for prefill"
-                )
+                _check_device_kv_cache_exist()
             manager = get_sparse_kv_offload_manager()
             layer_name = self._offload_layer_name()
             layer_id = manager._get_offload_layer_id(layer_name)
@@ -449,14 +449,32 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 self.kv_lora_rank,
                 self.qk_rope_head_dim,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
-                dst_type=torch.int8,
+                dst_type=self.c8_k_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
             )
             packed = torch.cat([x.reshape(tokens, -1) for x in (k_nope, k_pe, scales)], dim=-1)
-            hot_slots = manager.get_npu_prolog_slots(attn_metadata, tokens)
-            torch_npu.npu_scatter_nd_update_(
-                manager.topk_buffers_k[layer_id].view(-1, packed.shape[-1]), hot_slots.view(-1, 1), packed
-            )
+            if self._is_decode_only(attn_metadata):
+                hot_slots = manager.get_npu_prolog_slots(attn_metadata, tokens)
+                torch_npu.npu_scatter_nd_update_(
+                    manager.topk_buffers_k[layer_id].view(-1, packed.shape[-1]), hot_slots.view(-1, 1), packed
+                )
+            else:
+                # Use the regular C8 byte layout in paged HBM for Prefill,
+                # then publish the complete row, including RoPE and scales.
+                torch_npu.npu_scatter_nd_update_(kv_cache[0].view(-1, packed.shape[-1]), slots.view(-1, 1), packed)
+                host_k, host_v = self._cpu_cache_pair(manager, layer_name)
+                manager.offload_new_kv(
+                    layer_name=layer_name,
+                    slot_mapping=slots,
+                    k_cache_cpu=host_k,
+                    v_cache_cpu=host_v,
+                    k_cache_npu=kv_cache[0],
+                    v_cache_npu=None,
+                    k=None,
+                    v=None,
+                    has_prefill=True,
+                    capturing=self._in_graph_runtime(),
+                )
             return k_pe, k_nope
         if self._is_decode_only(attn_metadata):
             manager = get_sparse_kv_offload_manager()
@@ -515,7 +533,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             k_cache_cpu=k_cache_cpu,
             v_cache_cpu=v_cache_cpu,
             k_cache_npu=kv_cache[0],
-            v_cache_npu=kv_cache[1],
+            v_cache_npu=None if self.enable_sparse_sfa_c8 else kv_cache[1],
             k=None,
             v=None,
             has_prefill=True,
@@ -1077,8 +1095,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 membership = prefetch.gather_leader(layer_name, plan, membership)
             elif membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
-            indices, block_table = resident_plan_inputs(plan.topk, membership, plan.block_table, plan.control_offset)
-            cache_lengths = manager.plan_backend.npu_qsfa_cache_lengths[:num_tokens]
+            indices, block_table, query_lengths, key_lengths = resident_plan_inputs(
+                plan.topk, membership, plan.block_table, plan.control_offset
+            )
             attn_output = DeviceOperator.execute_sparse_flash_attention_process(
                 self,
                 ql_nope_decode,
@@ -1089,14 +1108,17 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 ),
                 indices,
                 attn_metadata,
-                common.full_q_actual_seq,
-                cache_lengths,
+                query_lengths,
+                key_lengths,
                 block_table=block_table,
+                sparse_mode=0,
             )
             followers_ready = prefetch.submit_group(layer_name, plan)
             if prediction is not None:
                 prediction.submit_transfer(layer_name, followers_ready)
             manager.finish_npu_fused_layer(layer_name, plan)
+            if getattr(manager, "urma_storage", None) is not None:
+                attn_output = manager.urma_storage.guard(attn_output)
             return self._pad_to_input_tokens(attn_output, output_tokens)
         if (
             self.lookup_backend == "turbo_lookup"
@@ -1107,13 +1129,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             if membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
             # The completed Gather publishes positive slot+1 routes;
-            # zero denotes padding. Keep conversion entirely on device.
-            route_start = plan.control_offset - plan.topk.shape[-1]
-            routes = membership[:, :, route_start : plan.control_offset].to(torch.int32)
-            indices = routes - 1
-            pools = membership[:, 0, plan.control_offset + 4].to(torch.int64)
-            block_table = plan.block_table.index_select(0, pools)
-            assert plan.resident_layout is not None
+            # Completed routes already select visible KV for each query row.
+            indices, block_table, query_lengths, key_lengths = resident_plan_inputs(
+                plan.topk, membership, plan.block_table, plan.control_offset
+            )
             attn_output = DeviceOperator._execute_kv_quant_sparse_flash_attention(
                 self,
                 ql_nope_decode,
@@ -1121,12 +1140,15 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 selection_k.unsqueeze(2),
                 block_table,
                 indices,
-                common.full_q_actual_seq,
-                plan.resident_layout[2],
+                query_lengths,
+                key_lengths,
+                sparse_mode=0,
             )
             if isinstance(attn_output, tuple):
                 attn_output = attn_output[0]
             manager.finish_npu_fused_layer(layer_name, plan)
+            if getattr(manager, "urma_storage", None) is not None:
+                attn_output = manager.urma_storage.guard(attn_output)
             return self._pad_to_input_tokens(attn_output, output_tokens)
         if getattr(self, "offload_attention_backend", "sfa_offload") == "npu_fused_sparse_attention_overlap":
             private_plan = legacy_overlap_membership(

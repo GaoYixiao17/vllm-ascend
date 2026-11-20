@@ -32,7 +32,7 @@ class UrmaGatherPool:
     their complete lifetime. A failed device operation retains the registrations.
     """
 
-    def __init__(self, regions, *, library, kernel, endpoint, device_name, remote_bytes, aivs=8, window=16):
+    def __init__(self, regions, *, library, kernel, endpoint, device_name, remote_bytes, aivs=8, window=16, max_io=2):
         if not regions or any(t.device.type != "npu" or not t.is_contiguous() or not t.numel() for t in regions):
             raise ValueError("URMA Gather needs nonempty contiguous NPU regions")
         if torch.npu.is_current_stream_capturing():
@@ -48,7 +48,11 @@ class UrmaGatherPool:
         self._failed = False
         self._event = torch.npu.Event()
         self._stream = torch.npu.current_stream(self.device)
-        self.workspace = [torch.zeros(2, dtype=torch.int64, device=self.device) for i in range(5)]
+        if max_io < 2 or max_io > 131072 or max_io & (max_io - 1):
+            raise ValueError("URMA workspace capacity must be a power of two in [2, 131072]")
+        self.workspace = [torch.zeros(2 if i == 0 else max_io, dtype=torch.int64, device=self.device) for i in range(5)]
+        self._graph_capture_active = False
+        self._graph_capture_stream = None
         self.workspace += [
             torch.zeros(1, dtype=torch.int32, device=self.device),
             torch.zeros(1, dtype=torch.int64, device=self.device),
@@ -56,7 +60,7 @@ class UrmaGatherPool:
         ]
         self.context = torch.classes.kvio_ubc.Context(library)
         self.context.initialize(
-            self.regions, self.workspace, device_name, endpoint, kernel, aivs, window, 2, remote_bytes, True
+            self.regions, self.workspace, device_name, endpoint, kernel, aivs, window, max_io, remote_bytes, True
         )
         self._event.record(self._stream)
 
@@ -69,8 +73,13 @@ class UrmaGatherPool:
                 raise RuntimeError("URMA Gather device changed")
             stream = torch.npu.current_stream(self.device)
             capturing = torch.npu.is_current_stream_capturing()
-            if capturing and stream != self._stream:
-                raise RuntimeError("Warm up the URMA pool on its Graph capture stream")
+            if capturing:
+                if self._graph_capture_active:
+                    if self._graph_capture_stream not in (None, stream):
+                        raise RuntimeError("URMA model Graph requires one submission stream")
+                    self._graph_capture_stream = stream
+                elif stream != self._stream:
+                    raise RuntimeError("Warm up the URMA pool on its Graph capture stream")
             if not capturing and stream != self._stream:
                 stream.wait_event(self._event)
             try:
@@ -151,6 +160,24 @@ class UrmaGatherPool:
             page_size=page_size,
             control=control,
         )
+
+    @contextmanager
+    def capture_scope(self):
+        with self._lock:
+            if self._closed or self._failed or torch.npu.is_current_stream_capturing() or self._graph_capture_active:
+                raise RuntimeError("URMA capture scope requires an available pool outside capture")
+            self._event.synchronize()
+            self._graph_capture_active = True
+            self._graph_capture_stream = None
+            try:
+                yield
+            finally:
+                self._graph_capture_active = False
+                self._graph_capture_stream = None
+
+    def transfer(self, opcode):
+        with self.transaction():
+            return torch.ops.kvio_ubc.npu_get_put_batch(self.context, self.regions, self.workspace, opcode)
 
     def replay(self, graph):
         with self.transaction():

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import json
 import math
 import os
@@ -520,6 +521,25 @@ def enable_custom_op():
                 e,
             )
     return _CUSTOM_OP_ENABLED
+
+
+def enable_sparse_kv_offload_custom_op():
+    """Load explicit sparse kernels without enabling unrelated A5 custom ops."""
+    import vllm.envs as envs
+
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    if enable_custom_op():
+        return True
+    # Sparse kernels register Meta implementations in C++. A5 does not build
+    # the unrelated LoRA operators registered by meta_registration.py.
+    bootstrap_custom_op_env()
+    try:
+        importlib.import_module("vllm_ascend.vllm_ascend_C")
+    except ImportError as exc:
+        logger.warning("Failed to load sparse KV offload custom ops: %s", exc)
+        return False
+    return True
 
 
 def find_hccl_library() -> str:

@@ -221,11 +221,11 @@ def test_fused_lookup_joins_payload_before_mutating_metadata(capturing):
         )
 
 
-@pytest.mark.parametrize("enable_c8", [False, True])
-def test_turbo_lookup_uses_compact_plan_for_both_cache_dtypes(enable_c8):
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8, torch.float8_e4m3fn])
+def test_turbo_lookup_uses_compact_plan_for_all_cache_dtypes(cache_dtype):
     backend = make_backend("turbo_lookup")
-    if not enable_c8:
-        backend.topk_buffers_k = [cache.to(torch.bfloat16) for cache in backend.topk_buffers_k]
+    backend.topk_buffers_k = [torch.empty_like(cache, dtype=cache_dtype) for cache in backend.topk_buffers_k]
+    enable_c8 = cache_dtype in (torch.int8, torch.float8_e4m3fn)
     rows, tokens, columns = 8, 8, 32
     history = torch.zeros((rows, 2048), dtype=torch.int32)
     membership = torch.zeros((tokens, 2096), dtype=torch.int16)
@@ -423,3 +423,97 @@ def test_dual_prefetch_operator_probe_does_not_require_fused_attention(dtype, at
         delattr(available, "dsa_kv_gather")
         with pytest.raises(RuntimeError, match="dsa_kv_gather"):
             DsaPlanBackend.validate_operators("turbo_lookup", use_gather_sfa=True, cache_dtype=dtype)
+
+
+@pytest.mark.parametrize(
+    ("device", "lookup", "allowed"),
+    [
+        ("A3", "cpu", True),
+        ("A3", "turbo_lookup", True),
+        ("A5", "turbo_lookup", True),
+        ("A5", "fused_lookup_update", True),
+        ("A5", "cpu", False),
+        ("A2", "turbo_lookup", False),
+    ],
+)
+def test_manager_factory_accepts_a5_turbo_lookup(monkeypatch, device, lookup, allowed):
+    monkeypatch.setattr(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None)
+    monkeypatch.setattr(
+        manager_module, "get_ascend_device_type", lambda: getattr(manager_module.AscendDeviceType, device)
+    )
+    factory = MagicMock()
+    monkeypatch.setattr(manager_module, "SparseKVOffloadManager", factory)
+    config = SimpleNamespace(lookup_backend=lookup)
+    if allowed:
+        result = manager_module.init_sparse_kv_offload_manager(None, None, config)
+        assert result is factory.return_value
+        assert manager_module.init_sparse_kv_offload_manager(None, None, config) is result
+        factory.assert_called_once_with(None, None, config)
+    else:
+        with pytest.raises(RuntimeError, match="requires A3"):
+            manager_module.init_sparse_kv_offload_manager(None, None, config)
+        factory.assert_not_called()
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("value_bytes", [0, 64])
+def test_colocated_packed_allocation_omits_zero_byte_value(tp_rank, value_bytes):
+    def allocate(numel, alignment):
+        assert numel > 0
+        return torch.empty(numel, dtype=torch.int8)
+
+    allocator = MagicMock(side_effect=allocate)
+    with patch.object(
+        manager_module, "empty_aligned_int8_cpu_tensors", return_value=(torch.empty(656), torch.empty(0))
+    ):
+        key, value, _, _, total = manager_module.allocate_kv_cache_tensors_for_sparse_kv_offload(
+            656, value_bytes, 64, tp_rank, True, allocator
+        )
+    assert key.numel() == 656
+    assert value.numel() == value_bytes
+    assert value.dtype == key.dtype and value.device == key.device
+    assert total == 656 + value_bytes
+    assert allocator.call_count == (2 if value_bytes else 1)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_restore_packed_host_view_keeps_dtype_and_byte_geometry(dtype):
+    manager = manager_module.SparseKVOffloadManager.__new__(manager_module.SparseKVOffloadManager)
+    backing = torch.empty((3, 4, 1, 328), dtype=torch.bfloat16)
+    manager._restore_bfloat16_tensor = MagicMock(return_value=backing)
+    restored = manager._restore_offload_tensor(backing.data_ptr(), [3, 4, 1, 656], dtype)
+    manager._restore_bfloat16_tensor.assert_called_once_with(backing.data_ptr(), [3, 4, 1, 328])
+    assert restored.dtype == dtype and list(restored.shape) == [3, 4, 1, 656]
+    assert restored.data_ptr() == backing.data_ptr()
+    assert restored.numel() * restored.element_size() == backing.numel() * backing.element_size()
+
+
+@pytest.mark.parametrize("cache_dtype", ["int8", "fp8", "auto"])
+def test_hot_buffers_match_packed_c8_cache_layout(cache_dtype):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=1024),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype, block_size=128),
+    )
+    options = SimpleNamespace(topk_buffer_size=4096, lookup_backend="turbo_lookup")
+    empty = torch.empty
+
+    def cpu_empty(size, **kwargs):
+        return empty(size, dtype=kwargs["dtype"], device="cpu")
+
+    with (
+        patch.object(manager_module.torch, "empty", side_effect=cpu_empty),
+        patch.object(manager_module, "_npu_cache_geometry", return_value=(4, 16384, 16384)),
+    ):
+        key, value = manager_module.allocate_kv_offload_topk_buffer_pair(config, options)
+    if cache_dtype in ("int8", "fp8"):
+        assert key.shape == (1, 16384, 1, 656)
+        assert value.shape == (1, 16384, 1, 0)
+        assert key.dtype == (torch.int8 if cache_dtype == "int8" else torch.float8_e4m3fn)
+        assert key.numel() * key.element_size() == 16384 * 656
+    else:
+        assert key.shape == (1, 16384, 1, 512)
+        assert value.shape == (1, 16384, 1, 64)
+        assert key.dtype == torch.bfloat16
+    assert value.dtype == key.dtype

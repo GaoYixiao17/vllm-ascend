@@ -381,7 +381,8 @@ gates to recover a failed session.
 ## 9. Lookup Backend Migration Contract
 
 The public `sparse_kv_offload_config.lookup_backend` selects `cpu`,
-`turbo_lookup`, or `fused_lookup_update`. `turbo_lookup` uses the existing
+`turbo_lookup`, or `fused_lookup_update`, and defaults to `turbo_lookup`.
+A5 manager initialization accepts both NPU Lookup backends. `turbo_lookup` uses the existing
 A3 `dsa_lookup_prepare_plan` and `dsa_maintain` Torch ABI on both A3 and A5.
 The A3 Lookup path uses its vector kernel; the `ascend950` build uses a SIMT
 Lookup path after the shared input-preparation stage. Both paths produce the

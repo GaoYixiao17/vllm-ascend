@@ -53,6 +53,23 @@ def _super_kernel_scope(scope: str, enabled: bool):
 
 
 @contextmanager
+def _urma_graph_scope(*, capture=False):
+    config = get_ascend_config().sparse_kv_offload_config
+    if not config.enabled or config.transfer_backend != "urma_fused":
+        yield
+        return
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+        get_sparse_kv_offload_manager,
+    )
+
+    storage = get_sparse_kv_offload_manager().urma_storage
+    if storage is None:
+        raise RuntimeError("URMA model storage has not been initialized")
+    with storage.pool.capture_scope() if capture else storage.pool.transaction():
+        yield
+
+
+@contextmanager
 def _capture_finalizer_scope(forward_context):
     """Join deferred auxiliary work inside the graph, after model compute."""
     previous = getattr(forward_context, "_graph_capture_finalizers", None)
@@ -232,7 +249,11 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool), _capture_finalizer_scope(forward_context):
+                    with (
+                        _urma_graph_scope(capture=True),
+                        torch.npu.graph(aclgraph, pool=self.graph_pool),
+                        _capture_finalizer_scope(forward_context),
+                    ):
                         # `output` is managed by pytorch's aclgraph pool
                         with _super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)
@@ -322,7 +343,8 @@ class ACLGraphWrapper:
         if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
-            entry.aclgraph.replay()
+            with _urma_graph_scope():
+                entry.aclgraph.replay()
         return entry.output
 
     def _updatable_graph_replay(
@@ -337,9 +359,11 @@ class ACLGraphWrapper:
             resolved_tasks = graph.resolve_tasks(ContextSource(forward_context.attn_metadata))
         if self.enable_enpu:
             graph.update(self.update_stream, resolved_tasks)
-            graph.replay()
+            with _urma_graph_scope():
+                graph.replay()
         else:
-            graph.replay()
+            with _urma_graph_scope():
+                graph.replay()
             graph.update(self.update_stream, resolved_tasks)
 
 

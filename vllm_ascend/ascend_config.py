@@ -864,10 +864,8 @@ class AscendConfig:
     def _validate_sparse_c8_kv_offload_compatibility(self) -> None:
         if self.sparse_kv_offload_config.enabled and self.enable_sparse_sfa_c8:
             cfg = self.sparse_kv_offload_config
-            if cfg.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or cfg.keep_device_kv_cache:
-                raise NotImplementedError(
-                    "C8 sparse offload requires an NPU lookup backend and keep_device_kv_cache=false"
-                )
+            if cfg.lookup_backend not in ("turbo_lookup", "fused_lookup_update"):
+                raise NotImplementedError("C8 sparse offload requires an NPU lookup backend")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
@@ -1477,8 +1475,11 @@ class SparseKVOffloadConfig:
     _NPU_FUSED_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 1024 * 1024
 
     enabled: bool = False
+    # Remote main KV uses fused Gather; mapped DRAM remains the default.
+    transfer_backend: Literal["memfabric", "urma_fused"] = "memfabric"
+    urma_config: dict = dataclasses.field(default_factory=dict)
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
-    lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
+    lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "turbo_lookup"
     # Select the attention consumer independently of KV prefetch settings.
     attention_backend: Literal["sfa_offload", "sfa_offload_opt", "npu_fused_sparse_attention_overlap", "gather_sfa"] = (
         "sfa_offload"
@@ -1502,6 +1503,16 @@ class SparseKVOffloadConfig:
 
     @model_validator(mode="after")
     def _validate_values(self):
+        if self.transfer_backend == "urma_fused":
+            if self.attention_backend != "gather_sfa" or self.lookup_backend != "turbo_lookup":
+                raise ValueError("urma_fused requires gather_sfa and turbo_lookup")
+            if not self.keep_device_kv_cache:
+                raise ValueError(
+                    "urma_fused currently requires colocated prefill; PD snapshot ingress is not connected"
+                )
+            required = {"library", "kernel", "endpoint", "device_names"}
+            if not required.issubset(self.urma_config):
+                raise ValueError("urma_config requires library, kernel, endpoint and explicit physical device_names")
         if self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:

@@ -46,7 +46,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend impo
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_plan_backend import (
     _npu_layer_groups as _npu_layer_groups,
 )
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
+from vllm_ascend.utils import AscendDeviceType, enable_sparse_kv_offload_custom_op, get_ascend_device_type
 
 # Main BF16 or packed C8 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -111,7 +111,7 @@ def _sparse_kv_ops():
     global _SPARSE_KV_OFFLOAD_OPS
     if _SPARSE_KV_OFFLOAD_OPS is not None:
         return _SPARSE_KV_OFFLOAD_OPS
-    if not enable_custom_op():
+    if not enable_sparse_kv_offload_custom_op():
         raise RuntimeError("Sparse KV offload requires custom ops to be enabled.")
 
     missing_ops = [name for name in _SPARSE_KV_OFFLOAD_OP_NAMES if not hasattr(torch.ops._C_ascend, name)]
@@ -146,10 +146,10 @@ def allocate_kv_offload_topk_buffer_pair(
         )
         max_num_topk_rows = vllm_config.scheduler_config.max_num_seqs
     cache_dtype = torch.bfloat16
-    if vllm_config.cache_config.cache_dtype == "int8":
+    if vllm_config.cache_config.cache_dtype in ("int8", "fp8"):
         k_dim = get_sfa_qsfa_packed_head_dim(k_dim, v_dim)
         v_dim = 0
-        cache_dtype = torch.int8
+        cache_dtype = torch.int8 if vllm_config.cache_config.cache_dtype == "int8" else torch.float8_e4m3fn
     topk_buffer_k_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * k_dim * cache_dtype.itemsize
     topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * cache_dtype.itemsize
     # NOTE make sure to allocate k+v together and split them after allocate.
@@ -444,10 +444,8 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
             k_tensor_size,
             alignment,
         )
-        v_tensor = npu_kv_cache_allocate_func(
-            v_tensor_size,
-            alignment,
-        )
+        # Packed C8 stores KV in K and has no separate V allocation.
+        v_tensor = npu_kv_cache_allocate_func(v_tensor_size, alignment) if v_tensor_size else k_tensor.new_empty((0,))
     else:
         k_tensor = None
         v_tensor = None
@@ -596,6 +594,7 @@ class SparseKVOffloadManager:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.sparse_kv_offload_config = sparse_kv_offload_config
+        self.urma_storage = None
 
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
@@ -647,7 +646,7 @@ class SparseKVOffloadManager:
         self._npu_runtime = torch_npu.npu
 
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
-            if not enable_custom_op():
+            if not enable_sparse_kv_offload_custom_op():
                 raise RuntimeError("NPU sparse offload requires custom ops to be enabled")
             if sparse_kv_offload_config.use_gather_sfa:
                 logger.info_once(
@@ -756,10 +755,10 @@ class SparseKVOffloadManager:
     def _restore_offload_tensor(self, ptr, shape, dtype):
         if shape[-1] == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
-        if dtype == torch.int8:
+        if dtype.itemsize == 1:
             if shape[-1] % 2:
                 raise ValueError("Packed C8 row must have an even byte size")
-            return self._restore_bfloat16_tensor(ptr, [*shape[:-1], shape[-1] // 2]).view(torch.int8)
+            return self._restore_bfloat16_tensor(ptr, [*shape[:-1], shape[-1] // 2]).view(dtype)
         return self._restore_bfloat16_tensor(ptr, shape)
 
     def _restore_bfloat16_tensor(self, ptr: int, shape: list[int]) -> torch.Tensor:
@@ -897,9 +896,9 @@ class SparseKVOffloadManager:
         head_dim_v = self.topk_buffers_v[0].size(-1)
         dtype = self.topk_buffers_k[0].dtype
         assert kv_head_num == 1, "Sparse KV offload only support sfa(mla)"
-        if dtype not in (torch.bfloat16, torch.int8):
+        if dtype not in (torch.bfloat16, torch.int8, torch.float8_e4m3fn):
             raise ValueError("Sparse offload requires BF16 or packed INT8 main KV")
-        if dtype == torch.int8 and (
+        if dtype in (torch.int8, torch.float8_e4m3fn) and (
             self.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or head_dim_v != 0
         ):
             raise ValueError("Packed C8 offload requires NPU Lookup and one packed main tensor")
@@ -1008,6 +1007,10 @@ class SparseKVOffloadManager:
         if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
             self._initialize_npu_lookup_states(device)
             self._initialize_tail_pages(device)
+            if getattr(self.sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
+                from .urma_model import UrmaModelStorage
+
+                self.urma_storage = UrmaModelStorage(self, kv_caches)
             self.legacy_overlap_plan = (
                 torch.empty(
                     (self.max_num_topk_rows, 1, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT),
@@ -1279,6 +1282,9 @@ class SparseKVOffloadManager:
         self.tail_writeback_done = None
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
+        if getattr(self, "urma_storage", None) is not None:
+            self.urma_storage.prepare_tail(layer_name, metadata)
+            return
         from vllm_ascend.ops.triton.sparse_offload_plan import prepare_tail_pages
 
         layer = self._get_offload_layer_id(layer_name)
@@ -1306,6 +1312,9 @@ class SparseKVOffloadManager:
                 )
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
+        if getattr(self, "urma_storage", None) is not None:
+            self.urma_storage.writeback(common, sampled_token_ids)
+            return
         from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
 
         commit_completed_tail_blocks(
@@ -1475,18 +1484,27 @@ class SparseKVOffloadManager:
         capturing: bool = False,
     ) -> None:
         if has_prefill and self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
-            if k_cache_npu is None or v_cache_npu is None:
+            if k_cache_npu is None or (self.token_size_bytes_v and v_cache_npu is None):
                 raise ValueError("NPU mixed/prefill offload requires device KV caches")
             layer_id = self._get_offload_layer_id(layer_name)
             # Decode rows are the leading rows of a mixed batch. Refresh them
             # from this invocation's main cache rather than a previous decode.
             slots = slot_mapping.reshape(-1)[: self.max_num_topk_rows].to(torch.long).clamp_min(0)
-            self.current_kv_by_layer[layer_id] = tuple(
-                cache.view(-1, cache.shape[-1]).index_select(0, slots) for cache in (k_cache_npu, v_cache_npu)
-            )
+            if self.token_size_bytes_v == 0:
+                packed = k_cache_npu.view(torch.int8).view(-1, self.token_size_bytes_k)
+                current = packed.index_select(0, slots).view(k_cache_npu.dtype)
+                self.current_kv_by_layer[layer_id] = (current, current.new_empty((slots.numel(), 0)))
+            else:
+                self.current_kv_by_layer[layer_id] = tuple(
+                    cache.view(-1, cache.shape[-1]).index_select(0, slots) for cache in (k_cache_npu, v_cache_npu)
+                )
         if not has_prefill and k is not None and v is not None:
             layer_id = self._get_offload_layer_id(layer_name)
             self.current_kv_by_layer[layer_id] = (k, v)
+        if getattr(self, "urma_storage", None) is not None:
+            if has_prefill:
+                self.urma_storage.prefill(layer_name, slot_mapping)
+            return
         use_side_stream = self.tp_rank == 0 and capturing and not has_prefill
         if not use_side_stream:
             self._offload_new_kv_on_current_stream(
@@ -1534,6 +1552,9 @@ class SparseKVOffloadManager:
             # writes new decode tokens. PD pull fills disjoint parts of this
             # shared pool from all TP ranks through the broadcast GVA.
             return
+        if self.token_size_bytes_v == 0:
+            self._offload_packed_prefill(slot_mapping, k_cache_cpu, k_cache_npu, has_prefill)
+            return
         if k_cache_cpu is None or v_cache_cpu is None:
             raise RuntimeError("Sparse KV offload TP0 CPU cache is not registered")
         if has_prefill and not self.sparse_kv_offload_config.keep_device_kv_cache:
@@ -1561,7 +1582,11 @@ class SparseKVOffloadManager:
             )
 
         num_k_slots = k_cache_cpu.numel() * k_cache_cpu.element_size() // self.token_size_bytes_k
-        num_v_slots = v_cache_cpu.numel() * v_cache_cpu.element_size() // self.token_size_bytes_v
+        num_v_slots = (
+            v_cache_cpu.numel() * v_cache_cpu.element_size() // self.token_size_bytes_v
+            if self.token_size_bytes_v
+            else num_k_slots
+        )
         if num_k_slots != num_v_slots or num_k_slots <= 0:
             raise ValueError(
                 f"Sparse KV offload CPU K/V pools have incompatible token capacities: k={num_k_slots}, v={num_v_slots}"
@@ -1576,7 +1601,7 @@ class SparseKVOffloadManager:
         else:
             assert k is not None and v is not None
             k_rows = k.reshape(-1, self.token_size_bytes_k // k.element_size())
-            v_rows = v.reshape(-1, self.token_size_bytes_v // v.element_size())
+            v_rows = v.reshape(-1, self.token_size_bytes_v // v.element_size()) if self.token_size_bytes_v else k_rows
             if k_rows.shape[0] != token_count or v_rows.shape[0] != token_count:
                 raise ValueError("decode K/V row counts must match slot_mapping")
             if not k_rows.is_contiguous():
@@ -1597,7 +1622,7 @@ class SparseKVOffloadManager:
         self.d2h_lengths_npu[token_count : 2 * token_count].fill_(self.token_size_bytes_v)
         self.d2h_lengths_npu[:token_count].masked_fill_(~valid, 0)
         self.d2h_lengths_npu[token_count : 2 * token_count].masked_fill_(~valid, 0)
-        self.d2h_size_npu.fill_(2 * token_count)
+        self.d2h_size_npu.fill_((2 if self.token_size_bytes_v else 1) * token_count)
 
         result = self.offload.sparse_copy(
             self.d2h_src_ptrs_npu,
@@ -1608,6 +1633,45 @@ class SparseKVOffloadManager:
         )
         if result not in (None, 0):
             raise RuntimeError(f"memfabric D2H sparse_copy failed with result={result}")
+
+    def _offload_packed_prefill(self, slot_mapping, host_cache, device_cache, has_prefill) -> None:
+        """Copy packed C8 Prefill rows without interpreting their payload bytes."""
+        if not has_prefill or not self.sparse_kv_offload_config.keep_device_kv_cache:
+            raise RuntimeError("Packed C8 Prefill requires keep_device_kv_cache=True")
+        if host_cache is None or device_cache is None:
+            raise ValueError("Packed C8 Prefill requires host and device main caches")
+        row_bytes = self.token_size_bytes_k
+        if (
+            row_bytes <= 0
+            or host_cache.dtype != device_cache.dtype
+            or host_cache.element_size() != 1
+            or host_cache.shape != device_cache.shape
+            or not host_cache.is_contiguous()
+            or not device_cache.is_contiguous()
+        ):
+            raise ValueError("Packed C8 Prefill requires matching contiguous byte-layout caches")
+        slots = slot_mapping.reshape(-1).to(device=device_cache.device, dtype=torch.int64)
+        count = slots.numel()
+        if count > self.max_num_tokens:
+            raise ValueError("Packed C8 Prefill rows exceed D2H descriptor capacity")
+        capacity = host_cache.numel() // row_bytes
+        if capacity <= 0:
+            raise ValueError("Packed C8 Prefill cache is empty")
+        valid = (slots >= 0) & (slots < capacity)
+        offsets = slots.clamp(0, capacity - 1) * row_bytes
+        self.d2h_src_ptrs_npu[:count].copy_(offsets + device_cache.data_ptr())
+        self.d2h_dst_ptrs_npu[:count].copy_(offsets + host_cache.data_ptr())
+        self.d2h_lengths_npu[:count].fill_(row_bytes).masked_fill_(~valid, 0)
+        self.d2h_size_npu.fill_(count)
+        result = self.offload.sparse_copy(
+            self.d2h_src_ptrs_npu,
+            self.d2h_dst_ptrs_npu,
+            self.d2h_lengths_npu,
+            self.d2h_size_npu,
+            device_cache.device,
+        )
+        if result not in (None, 0):
+            raise RuntimeError(f"memfabric packed C8 D2H failed with result={result}")
 
     def onload_topk_kv(
         self,
@@ -2046,9 +2110,10 @@ def init_sparse_kv_offload_manager(
     if _SPARSE_KV_OFFLOAD_MANAGER is None:
         device_type = get_ascend_device_type()
         if device_type != AscendDeviceType.A3 and not (
-            device_type == AscendDeviceType.A5 and sparse_kv_offload_config.lookup_backend == "fused_lookup_update"
+            device_type == AscendDeviceType.A5
+            and sparse_kv_offload_config.lookup_backend in ("turbo_lookup", "fused_lookup_update")
         ):
-            raise RuntimeError("Sparse KV offload requires A3, or A5 with fused_lookup_update")
+            raise RuntimeError("Sparse KV offload requires A3, or A5 with an NPU Lookup backend")
         _SPARSE_KV_OFFLOAD_MANAGER = SparseKVOffloadManager(
             vllm_config,
             kv_cache_config,
