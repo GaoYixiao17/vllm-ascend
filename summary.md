@@ -535,8 +535,11 @@ The HBM token reference is from node04; it is not a same-node performance
 baseline. No fused-UBC speedup can be claimed because that case has not
 completed model Decode. The final MemFabric run keeps TP8/EP8, MTP3, main
 Decode Graph, Turbo Lookup and shared-expert multistream enabled. The guard
-reports `client exited 0`; our API/client groups exited normally and the
-original container remains available.
+reports `client exited 0`. The API began shutdown after measurement; its
+cleanup exceeded the supervisor's five-second grace period and it was
+reclaimed with SIGKILL (`service_exit=-9`). This occurred after the client
+had saved the complete request results; it is not an OOM or request failure
+diagnosis. The original container remains available.
 
 The Prefill error before this run was identified in the worker's CANN log as
 `OffloadSparseCopyOps_0`: its MTE requires 32-byte-aligned addresses and
@@ -559,3 +562,101 @@ aligned pair transfers and unchanged unselected neighbors. Evidence:
 Ruff check/format and `git diff --check` pass for these changes. The full
 `format.sh ci` check remains unavailable because this container lacks
 `pre-commit`; the exact failure is in `model10l/format-fp8-final.log`.
+
+## 2026-11-18 HBM MemFabric 与 KVIO UBC 复现入口
+
+本节区分生成链路完成、真实传输完成和 token 一致性通过。三者不能互相替代。
+本次提交新增可审查的复现脚本；不提交原始日志、模型、wheel、二进制、密钥或远端注册 endpoint。
+
+### 结果与边界
+
+| 路线 | 模型与拓扑 | 已验证结果 | 尚未通过 |
+| --- | --- | --- | --- |
+| HBM | GLM-5.2 十个主层加原始 MTP，node04+node05 TP16 | 4096-token 真实 Prefill，128-token 输出；主模型 FULL_DECODE_ONLY Graph，MTP3，草稿 Eager | 减层模型不代表完整模型质量 |
+| MemFabric | 上节 node03 最终十层运行，TP8/EP8 | 65536-token 输入，128-token 输出；两轮 warmup、一轮正式测量；与 node04 HBM 的 128 个 token 全部一致 | 不是本轮 TP16、4096-token 请求的同拓扑性能对照 |
+| KVIO UBC | 与本轮 TP16 HBM 相同模型和输入 | 16 rank 注册真实 UbcRuntimeAdapter；Graph 重放；128-token 生成；实际 GET 和完整块 PUT | 输出前 7 个 token 相同，索引 7 开始分歧，数值一致性失败 |
+
+TP16 HBM 与 UBC 的草稿统计均为 127 次 draft、381 个 proposed token、0 个 accepted token。
+HBM 索引 7 的 token 为 `61484`，UBC 为 `29516`。两组相同的低接受率不能用于认定 UBC 导致接受率下降。
+本轮没有测得可报告的 UBC 模型加速收益，也未验证完整深度模型。
+
+### 已纳入仓库的脚本
+
+脚本目录：`benchmarks/sparse_kv_offload/a5/reproduction_20261118/`。
+
+- `tp16/launch_hbm.sh`：本次 HBM Graph 基线启动参数，参数 0/1 分别对应 node05/node04。
+- `tp16/launch_capture.sh`、`capture_sitecustomize.py`：同模型 Prefill 捕获。
+- `tp16/capture_client.py`：保存确切 4096-token 输入、128-token 输出和指标前后快照。
+- `tp16/validate_snapshot.py`：CPU 校验文件及组件 SHA256、dtype、shape、块大小和 rank 摘要一致性。
+- `tp16/launch_ubc.sh`、`ubc_sitecustomize.py`：独占池上的 UBC Decode；通过原 P/D 组件接收路径导入真实快照。
+- `tp16/compare_client.py`：先确认本地 8 个 rank 已注册真实 UBC，再检查健康状态并请求；比较完整 token ID 序列和指标差值。
+- `tp16/audit.py`：按协议 owner 规则核对各 rank 的导入完成与 GET/PUT 计数。
+- `node03_memfabric/`：上节成功运行所用的监督器、客户端及启动脚本；其中 URMA launcher 是另一条诊断入口，不代表该路线已通过数值验收。
+
+这些是现场脚本快照，保留实际实验路径与 IP，便于复核。迁移环境时需统一调整路径、地址、端口和镜像内依赖。
+它们不是安装后即用的通用部署工具，也不会自动创建容器或加载模型。
+
+### 版本和依赖
+
+本轮 TP16 使用 `/mnt/sfs_turbo/kvio/vllm-ascend-tp16`，基线提交
+`51f53d9a58a31ca00fcbb5ef16a162ac611ffeae`，其运行区当时另有未提交改动。
+本目标分支采用 fused UBC 路线，包含更新的 MemFabric 修复；两者不是相同源码树。
+不能将 TP16 成功启动或本次传输结果解释为对本分支当前 HEAD 的完整模型验收。
+本次不把另一架构运行区的未提交补丁直接覆盖到 fused 实现。
+
+TP16 所用通用算子库、UBC native library、kernel 和 companion 来源必须一并保留：
+
+```text
+/mnt/sfs_turbo/kvio/vllm-ascend-tp16
+/mnt/sfs_turbo/kvio/experiments/glm53-ubc-node03-node05-20261117/native
+/mnt/sfs_turbo/kvio/experiments/glm53-ubc-node03-node05-20261117/python
+```
+
+主模型为 `/mnt/sfs_turbo/models/GLM-5.2-w4a4c4-mxfp4-10layer`。
+TP16 使用 node05 `192.168.0.196` 与 node04 `192.168.0.56`，每节点 8 张 Ascend950DT。
+HBM/UBC 共用 max_model_len=4352、max_num_batched_tokens=256、max_num_seqs=1、
+fp8 main/indexer KV、temperature=0、seed=1024、ignore_eos=true、输出 128 token。
+HBM/UBC 都保持主模型 `FULL_DECODE_ONLY`、capture_sizes=[4]；草稿 `enforce_eager=true`。
+
+### TP16 执行过程
+
+1. 检查每卡剩余 HBM、现有任务、端口及模型文件。实验预算 `gpu_memory_utilization=0.065`，不停止其他服务。
+2. 用 `launch_capture.sh 0/1` 启动两节点 HBM。将 `capture_sitecustomize.py` 放到其 PYTHONPATH 首部的 `capture-bootstrap/sitecustomize.py`。
+3. 执行 `capture_client.py`。客户端等待健康检查，保存输入和指标，并触发 4096-token Prefill 捕获。
+4. 执行 `validate_snapshot.py`。捕获钩子仅在 rank0 保存 payload，其他 rank 保存摘要；只有各 rank 的组件摘要与 rank0 全部一致时才能复用 rank0 文件。
+   本轮 16 rank 各有 11 层、21 个快照组件，128-token block，共 32 个历史块。将 rank0 数据文件复制到第二节点再校验。
+5. 在专用目录创建独占远端 Host DRAM 池，记录 exporter PID 和 endpoint。本轮 64 GiB、端口 30318：
+
+   ```bash
+   host_server udmac0d1e2 192.168.0.196 30318 /tmp/kvio-tp16-20261118/ubc/endpoint.yaml 68719476736
+   ```
+
+   `host_server` 是上述实验依赖目录中的原生 exporter。endpoint 包含注册信息，保留在实验目录，不入 Git。
+6. 停止本轮 HBM 并确认其 worker 已退出、显存已释放。复制 `ubc_sitecustomize.py` 为两节点 `ubc/bootstrap/sitecustomize.py`，同步 endpoint。
+7. 用 `launch_ubc.sh 0/1` 启动 UBC。`kvio_pd_tp_hosts` 必须按全局 TP rank 配置：前 8 个地址为 node05，后 8 个为 node04。
+8. 执行 `compare_client.py`，然后在两节点分别执行 `audit.py`。必须同时检查输出、接收完成、组件哈希和实际 GET/PUT，不能仅根据 HTTP 200 或 Graph 捕获成功下结论。
+
+### TP owner 与远端池布局
+
+本轮独占池内部使用一个供 16 rank 共享的逻辑 main KV 区。
+原生 P/D 协议只在 rank0 导入 main KV，其他 rank 接收 indexer/scale；完整块 PUT 也仅由 rank0 提交。
+因此不能为每个 TP rank 单独添加 remote_base_offset：这会让非 owner rank 读到没有 main KV 的 arena。
+
+快照每 rank 21 个组件，与在线接收组件数量不同：rank0 接收 21 个组件，rank1–15 各接收 10 个 indexer/scale 组件。
+本轮修正共享 arena 后，各 rank 都完成接收，failed=0；每 rank 记录 50,037 个 GET 描述符，
+16 rank 总计 800,592 个；rank0 写回 11 个 PUT，共 923,648 字节，其他 rank 不重复写回。
+
+### 失败尝试与排除项
+
+- 切换窗口内误连旧 HBM 的响应已归档为 `pre-cutover-invalid`，未计入 UBC 结果。客户端随后增加 UBC 后端身份检查。
+- 第一次 UBC 初始化遗漏 `kvio_pd_tp_hosts`，在调度器检查处失败；补齐后重试。
+- 失败后残留 worker 导致显存不足。只按日志 PID、工作目录及进程身份清理本轮 worker，未重置 NPU、未停止 DeepInfer。
+- 错误分 rank arena 版本从第 0 个 token 分歧；修正为共享区后，首个分歧移到索引 7。两版结果不混合统计。
+- Graph 捕获与真实 UBC GET/PUT 已完成，不等于输出一致性通过。下一步应固定相同解码输入，对索引 7 前后的 Lookup、KV、Attention 输出和 logits 做逐层比较；也需要对称 P/D HBM 控制来排除调度路径差异。
+
+### 原始证据位置
+
+本轮 node05 `kvio-test` 内：`/tmp/kvio-tp16-20261118/`；node04 containerd `kvio` namespace 的 `kvio-test` 使用同名目录。
+本机归档：`/home/bob/kvio-experiments-20261118/ubc/`，其中
+`validation-result.json`、`rank0-7-audit.json`、`rank8-15-audit.json`、HBM/UBC response 和 metrics 是最终对照依据。
+临时脚本、原始日志及模型快照仍保存在仓库外。node02 的减层尝试不属于通过结果，其 `kvio-test` 已按用户要求停止。
