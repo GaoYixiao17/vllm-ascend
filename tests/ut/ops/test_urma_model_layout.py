@@ -254,6 +254,7 @@ def test_tail_wrapper_uses_byte_view_for_packed_payload(monkeypatch, dtype):
 
 def test_restore_snapshot_uses_assigned_remote_blocks(api):
     storage = api.UrmaModelStorage.__new__(api.UrmaModelStorage)
+    storage.shared_layout = None
     storage.snapshot_staging_id = 0
     storage.remote = {(2, 0): api.RemotePlane(1000, 16)}
     staging = torch.empty(8, dtype=torch.uint8)

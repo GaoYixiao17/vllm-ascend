@@ -967,8 +967,13 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             0,
             token_to_req,
         )
+        host_table = attn_metadata.block_table[:num_reqs]
+        storage = getattr(get_sparse_kv_offload_manager(), "urma_storage", None)
+        layout = getattr(storage, "shared_layout", None)
+        if layout is not None:
+            host_table = layout.table(host_table, attn_metadata.req_ids_tensor)
         full_kv_block_table = self._to_int32_device(
-            attn_metadata.block_table[:num_reqs],
+            host_table,
             device,
         ).contiguous()
         full_kv_actual_seq = self._to_int32_device(
@@ -1051,6 +1056,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         if topk.shape[1] != 1:
             raise ValueError("NPU lookup offload requires one TopK head")
         assert attn_metadata.token_to_req is not None
+        host_table = attn_metadata.block_table[:num_reqs]
+        layout = getattr(manager.urma_storage, "shared_layout", None)
+        if layout is not None:
+            host_table = layout.table(host_table, attn_metadata.req_ids_tensor[:num_reqs])
         if self.lookup_backend == "fused_lookup_update":
             plan = manager.prepare_fused_lookup_update_plan(
                 layer_name,
@@ -1059,7 +1068,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 attn_metadata.req_ids_tensor[:num_reqs],
                 actual_seq_lengths_key_decode[:num_reqs],
                 attn_metadata.token_to_req[:num_tokens],
-                attn_metadata.block_table[:num_reqs],
+                host_table,
             )
         else:
             plan = manager.prepare_npu_fused_plan(
@@ -1068,7 +1077,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 cum_query_lens=actual_seq_lengths_query_decode[:num_reqs],
                 request_ids=attn_metadata.req_ids_tensor[:num_reqs],
                 sequence_lengths=actual_seq_lengths_key_decode[:num_reqs],
-                block_table=attn_metadata.block_table[:num_reqs],
+                block_table=host_table,
             )
         assert plan.common_inputs is not None
         common = _FusedOverlapDecodeCommonInputs(*plan.common_inputs)
@@ -1095,6 +1104,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 membership = prefetch.gather_leader(layer_name, plan, membership)
             elif membership is plan.membership:
                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
+            if prefetch.lookahead_one:
+                prefetch.submit_next(layer_name, plan)
             indices, block_table, query_lengths, key_lengths = resident_plan_inputs(
                 plan.topk, membership, plan.block_table, plan.control_offset
             )
@@ -1113,7 +1124,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 block_table=block_table,
                 sparse_mode=0,
             )
-            followers_ready = prefetch.submit_group(layer_name, plan)
+            followers_ready = None if prefetch.lookahead_one else prefetch.submit_group(layer_name, plan)
             if prediction is not None:
                 prediction.submit_transfer(layer_name, followers_ready)
             manager.finish_npu_fused_layer(layer_name, plan)

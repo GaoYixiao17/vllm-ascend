@@ -12,8 +12,6 @@ P (``kv_producer``): build metadata for layer-wise READ_READY notifications.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -33,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     SfaPDProducerMetadata,
     get_external_request_id,
     infer_sfa_component_group_ids,
+    snapshot_prefix,
 )
 
 if TYPE_CHECKING:
@@ -274,7 +273,7 @@ class SFAPDRD2HScheduler:
         # time, forwarded to the worker via build_connector_meta, and dropped
         # when the request finishes (vLLM owns the blocks themselves).
         self._request_trackers: dict[str, tuple[list[int], list[int]]] = {}
-        self._snapshot_requests: dict[str, tuple[str, int]] = {}
+        self._snapshot_requests: dict[str, tuple[str, int, bool]] = {}
         self._snapshot_mode = bool((vllm_config.kv_transfer_config.kv_connector_extra_config or {}).get("snapshot_dir"))
         # req_ids awaiting their first build_connector_meta seed (so the worker
         # can build request_map for get_finished even while async-waiting KV).
@@ -295,7 +294,12 @@ class SFAPDRD2HScheduler:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
             assert num_computed_tokens % min(self.block_size) == 0
-            count = max(len(request.prompt_token_ids) - num_computed_tokens, 0)
+            length = len(request.prompt_token_ids)
+            if self._snapshot_mode:
+                length, _, _ = snapshot_prefix(request.prompt_token_ids, params)
+                if any(length % size for size in self.block_size):
+                    raise ValueError("SFA snapshots require complete KV blocks")
+            count = max(length - num_computed_tokens, 0)
             return count, count > 0
         return 0, False
 
@@ -322,15 +326,10 @@ class SFAPDRD2HScheduler:
         self._reqs_need_recv.add(request.request_id)
 
         if self._snapshot_mode:
-            tokens = request.prompt_token_ids
-            if (
-                num_external_tokens != len(tokens)
-                or any(len(tokens) % size for size in self.block_size)
-                or params.get("metaserver") is not None
-            ):
-                raise ValueError("SFA snapshots require a full, block-aligned prompt and a local snapshot source")
-            digest = hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest()
-            self._snapshot_requests[request.request_id] = (digest, len(tokens))
+            length, digest, share = snapshot_prefix(request.prompt_token_ids, params)
+            if num_external_tokens != length or params.get("metaserver") is not None:
+                raise ValueError("SFA snapshot restore requires the entire prefix from the local snapshot source")
+            self._snapshot_requests[request.request_id] = (digest, length, share)
             params["do_remote_prefill"] = False
             return
 

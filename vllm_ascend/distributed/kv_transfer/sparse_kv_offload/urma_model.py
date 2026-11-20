@@ -6,6 +6,7 @@ Main-KV reads use native URMA and never dereference a Host mapping.
 TP ranks share one remote arena and own independent persistent queue sets.
 """
 
+import os
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
@@ -21,6 +22,24 @@ class UrmaModelStorage:
     def __init__(self, manager, caches):
         self.manager = manager
         config = manager.sparse_kv_offload_config.urma_config
+        dp_rank = manager.vllm_config.parallel_config.data_parallel_rank
+        endpoints = config.get("endpoints_by_dp_rank")
+        if endpoints is None:
+            endpoint = config["endpoint"]
+            pool_rank = dp_rank
+        else:
+            if len(endpoints) != manager.vllm_config.parallel_config.data_parallel_size:
+                raise ValueError("Provide one URMA endpoint per data-parallel rank")
+            endpoint = endpoints[dp_rank]
+            peers = [rank for rank, path in enumerate(endpoints) if path == endpoint]
+            pool_rank = peers.index(dp_rank)
+        self.shared_layout = None
+        if os.environ.get("KVIO_SHARED_PREFIX_DIGEST"):
+            from .shared_prefix import SharedPrefixLayout
+
+            pool_ranks = manager.vllm_config.parallel_config.data_parallel_size if endpoints is None else len(peers)
+            self.shared_layout = SharedPrefixLayout(manager, endpoint, dp_rank, pool_rank, pool_ranks)
+        layout = self.shared_layout
         regions, self.hot_ids, self.source_ids = [], {}, {}
         geometry = []
         offset = 0
@@ -34,12 +53,16 @@ class UrmaModelStorage:
                 if hot.numel():
                     self.hot_ids[(layer, plane)] = mr
                     regions.append(hot)
-                geometry.append([mr, offset, host.shape[0], width, hot.shape[1], 0])
-                self.remote[(layer, plane)] = RemotePlane(offset, host.shape[0])
-                offset += host.numel() * host.element_size()
+                pages = layout.pages if layout else host.shape[0]
+                write_end = layout.limit if layout else pages
+                write_begin = layout.first if layout else 0
+                geometry.append([mr, offset, write_end, width, hot.shape[1], write_begin])
+                self.remote[(layer, plane)] = RemotePlane(offset, pages)
+                offset += pages * host[0].numel() * host.element_size() if host.numel() else 0
         self.arena_bytes = offset
-        dp_rank = manager.vllm_config.parallel_config.data_parallel_rank
-        base = config.get("remote_base_offset", dp_rank * offset)
+        if layout:
+            layout.register(manager, geometry, offset)
+        base = 0 if layout else config.get("remote_base_offset", pool_rank * offset)
         if type(base) is not int or base < 0:
             raise ValueError("remote_base_offset must be a nonnegative integer")
         self.remote = {k: RemotePlane(v.offset + base, v.pages) for k, v in self.remote.items()}
@@ -71,7 +94,7 @@ class UrmaModelStorage:
         self._pool_options = dict(
             library=config["library"],
             kernel=config["kernel"],
-            endpoint=config["endpoint"],
+            endpoint=endpoint,
             device_name=device_name,
             remote_bytes=base + offset,
             aivs=config.get("aivs", 8),
@@ -140,10 +163,17 @@ class UrmaModelStorage:
             error = self.pool.workspace[7]
             error.copy_(torch.where(error != 0, error, self.prefetch_pool.workspace[7]))
 
+    def shared_snapshot(self, digest, tokens):
+        if self.shared_layout is None:
+            raise RuntimeError("Configure a shared prefix before restoring a shared snapshot")
+        return self.shared_layout.snapshot(digest, tokens)
+
     def put_snapshot_blocks(self, layer, plane, block_ids, payload):
         """Restore complete prompt blocks before publishing the request to Decode."""
         if self.snapshot_staging_id is None:
             raise RuntimeError("Snapshot ingress requires a Decode-only URMA arena")
+        if self.shared_layout:
+            block_ids = self.shared_layout.snapshot_ids(layer, plane, block_ids, payload)
         remote = self.remote[layer, plane]
         staging = self.pool.regions[self.snapshot_staging_id]
         blocks = len(block_ids)
@@ -179,6 +209,8 @@ class UrmaModelStorage:
                 self.ws.remote_offsets[:count].copy_(destinations)
                 self.pool.transfer(_URMA_WRITE)
                 self.pool.check()
+        if self.shared_layout:
+            self.shared_layout.written.add((layer, plane))
 
     def __call__(
         self, query, membership, prefix, table, key, value, host_key, host_value, ready, page_size, control, cores
@@ -215,6 +247,8 @@ class UrmaModelStorage:
         )
 
     def prefill(self, layer_name, slots):
+        if self.shared_layout:
+            raise RuntimeError("Dense Prefill PUT is unavailable for a shared immutable snapshot")
         from vllm_ascend.ops.triton.kvio_urma import plan_tokens
 
         layer = self.manager._get_offload_layer_id(layer_name)
@@ -269,6 +303,12 @@ class UrmaModelStorage:
                     native_workspace=self.ws,
                     native_mr=self.hot_ids[layer, plane],
                     native_remote=self.remote[layer, plane].offset,
+                    remote_table=(
+                        self.shared_layout.table(metadata.block_table, metadata.req_ids_tensor)
+                        if self.shared_layout
+                        else None
+                    ),
+                    remote_pages=self.remote[layer, plane].pages,
                 )
             self.pool.transfer(0x46)
 

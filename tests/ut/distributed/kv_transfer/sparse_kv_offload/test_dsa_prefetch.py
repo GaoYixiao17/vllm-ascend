@@ -390,7 +390,7 @@ def test_npu_lookup_selects_soc_kernel_without_a5_config_gate(device, backend):
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
         ),
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, kv_connector_extra_config={}),
         use_v2_model_runner=False,
     )
     with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device):
@@ -494,7 +494,7 @@ def test_explicit_gather_backend_preconditions(device, attention):
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
         ),
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, kv_connector_extra_config={}),
         speculative_config=None,
         use_v2_model_runner=False,
     )
@@ -522,7 +522,7 @@ def test_hidden_prefetch_accepts_explicit_fused_backends(backend, dtype, indexsh
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
         ),
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, kv_connector_extra_config={}),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         use_v2_model_runner=False,
     )
@@ -551,7 +551,9 @@ def test_legacy_fused_rejects_packed_kv_before_launch(indexshare):
         enable_prefetch_with_hidden_states=True,
     )
     with pytest.raises(ValueError, match="requires FP16/BF16 KV"):
-        options._validate_preconditions(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="int8")))
+        options._validate_preconditions(
+            SimpleNamespace(kv_transfer_config=None, cache_config=SimpleNamespace(cache_dtype="int8"))
+        )
 
 
 @pytest.mark.parametrize("indexshare", [False, True])

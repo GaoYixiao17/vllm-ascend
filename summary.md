@@ -1348,3 +1348,309 @@ HBM 和 UBC 分别执行 298 和 301 轮 draft。按正式请求首尾 token 的
 本轮单独发起的 768-token UBC 请求完成，msprof 动态挂载拒绝了 PID，
 因此全模型本轮没有算子级采样。Prefill 逐层 PUT 及其冷编译单独影响 TTFT。
 全模型日志和逐请求对照位于 `results/full-6341a4689-node02/`。
+
+## GLM-5.3 C8，64K 共享前缀与两个 4 GB URMA 内存池
+
+本节复现单计算节点、双 Host DRAM 的全模型 Decode。历史基线使用 node05 的 8 张 NPU，DP0–3 读 node04，DP4–7 读 node05。每台 host 注册 **4,000,000,000 B**，两台合计 8,000,000,000 B。TP1、DP8、EP8，每卡 BS16、MTP3，目标模型 FULL_DECODE_ONLY 图，draft 为 eager。使用 Gather + SFA、IndexShare 提前一层、预取流 8 AIV。该场景复用已生成的同一个外部 Prefill 快照，128 个请求各有一个不同的后缀 token。输入为固定的合成 token 序列。
+
+每层的物理页依次为保留页 0、512 个只读前缀页、4 个 rank 各 16 个私有尾页。每页 128 token，每个 packed KV 行 656 B。79 层的前缀占 3,396,337,664 B，每个池的 arena 占 3,827,513,344 B（577 × 128 × 656 × 79）。一个 exporter 只恢复一份主 KV，其他请求仍恢复各自的 indexer。每池若改成服务 8 个 BS16 rank，容量需要重新计算。
+
+### 在其他机器上运行
+
+1. 在同一 CANN、PyTorch、torch_npu、vLLM 环境中安装本分支，编译匹配的主扩展、native URMA 库和 kernel，准备模型需要的 C8 及 Gather 自定义 OPP。构建命令见 [URMA 构建说明](benchmarks/ubc_fuse/README.md)。原环境为 kvio-test、vLLM 0.29.0、CANN 9.1、Ascend A5。分别查询两个 host 和八张卡的 UDMA 设备名。
+2. 每台内存服务器用独立运行目录启动一个 exporter，给出该机的实际地址、端口和设备名。保存本次 PID；保持进程存活直到校验结束。将两个 endpoint 分别放在计算节点两个不同目录，所有 worker 须能读这两个文件并能在各自目录中创建锁和 ready 文件。endpoint 含访问凭据，使用私有目录并按原字节复制。每次重新启动 exporter 都重新获取 endpoint。
+3. 将同一模型和快照挂载进计算容器。快照目录需要 requests.json、摘要目录中的 complete 和 rank0/manifest.json，以及 manifest 列出的所有层文件。仓库内的 reference.json 保存私有池逐请求前 112 个输出 token ID 的 SHA-256，按 suffix 1000–1127 排列。回放会保存原始输出并逐请求校验摘要。相同 tokenizer、相同 token IDs、相同 checkpoint 和量化配置是逐 token 对照的前提。
+4. 在算力节点的容器中按下面的变量启动服务。替换路径、网卡、IP 和设备名。基础环境应已设置 CANN、自定义 OPP 和 MemFabric 动态库搜索路径。服务继承这些路径。等待 /health 成功后，在另一终端使用相同的环境变量运行回放。
+
+```bash
+# 在两台 exporter 主机上分别执行
+umask 077
+mkdir -p "$POOL_DIR"
+"$HOST_SERVER" "$HOST_UDMA" "$HOST_IP" "$PORT" "$POOL_DIR/endpoint.yaml" 4000000000 >"$POOL_DIR/exporter.log" 2>&1 &
+echo $! > "$POOL_DIR/pid"
+# 日志出现 READY 后复制本次 endpoint.yaml 到计算节点。
+```
+
+```bash
+# 以下在计算容器中运行；路径为该容器可见的绝对路径
+export MODEL=/mnt/paas/models/GLM-5.3-w4a4c8-mxfp4-22407b79
+export SNAPSHOT_DIR=/path/to/capture OUTPUT=/path/to/new-output
+export POOL_A=/path/to/pool-a/endpoint.yaml POOL_B=/path/to/pool-b/endpoint.yaml
+export URMA_LIBRARY=/path/to/native/libkvio_urma.so URMA_KERNEL=/path/to/native/kernel.o
+export NPU_URMA_DEVICES='{"0":"udmac0d1e2","1":"udmac0d1e2","2":"udmac0d1e2","3":"udmac0d1e2","4":"udmac0d0e2","5":"udmac0d0e2","6":"udmac0d0e2","7":"udmac0d0e2"}'
+export KVIO_SHARED_PREFIX_DIGEST=3df1c0359e0fc078c13a8efbd1e36079dc81a716ad8685efc6f4a0d51d2c49c7
+export VLLM_HOST_IP=192.168.0.196 HCCL_IF_IP=192.168.0.196
+export HCCL_SOCKET_IFNAME=enp39s0f3 GLOO_SOCKET_IFNAME=enp39s0f3 TP_SOCKET_IFNAME=enp39s0f3
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=2
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=512 TASK_QUEUE_ENABLE=1 VLLM_USE_V2_MODEL_RUNNER=0
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+python benchmarks/ubc_fuse/dual_pool/serve.py
+# 在另一个终端执行；OUTPUT 必须为新目录
+python benchmarks/ubc_fuse/dual_pool/replay.py
+```
+
+客户端按 DP rank 定向发送 16 个请求，每个输入为 65,536 个共同 token 加一个私有 token，贪心生成 112 token。验收要求 128/128 输出与私有池参考的前 112 token 完全一致，external prefix hit 计数增加 8,388,608。使用独占的服务实例以便读取计数差值。每个请求保留一页尾部，max_model_len 为 65,664。启动器打开外部快照复用并关闭 vLLM 通用 prefix caching；进入调度前会校验 token IDs 的摘要和长度。
+
+如需校验物理内容，将本次计算节点的各池 ready 记录、对应 manifest 和 check_pool.py 提供给对应 exporter 主机。以有权读取该 exporter 内存的账户在每台主机分别执行以下命令。每池应报告 79 层匹配，再停止计算服务，最后按保存的 PID 停止本次两个 exporter 并删除本次 endpoint 副本。
+
+```bash
+python3 check_pool.py --pid "$(cat "$POOL_DIR/pid")" --endpoint "$POOL_DIR/endpoint.yaml" \
+  --ready "$READY_FILE" --manifest "$MANIFEST_FILE"
+```
+
+历史双池实验记录位于 node05 的 `/home/bob/kvio-profile-node04-node05-233128`。该次输出 128/128 匹配，external hits 为 8,388,608，MTP 接受 9,561 / 14,427。历史 DP0 trace 为该目录的 `trace_view.json`。
+
+原始快照在共享盘的 `/mnt/sfs_turbo/kvio/glm53-c8-repro-20261119/node05-ubc-loopback/capture`，可在有相同挂载的计算节点直接使用。原始 token 参考保存在 node05 的 `/home/bob/kvio-full-prefix4g/private-urma/tokens128`。
+
+采集与历史实验相同的满批 DP0 profiling 时，在运行 serve.py **之前**设置以下环境。在单独的新目录启动服务；先创建 gate 目录和 control.json，使 8 个 rank 各恢复满 16 个请求后一起开始 Decode。这个同步仅用于本次固定 128 请求的 benchmark。用同一组输入执行一次 replay.py；profile_hook 记录满足 16 请求、每请求 3 draft 的稳态 step 12–19，原始 trace 在 `$RUN/profile-bs16/profile/dp0`，collection.done 表示采集完成。下一组实验使用新的 RUN。
+
+```bash
+REPO=$(pwd)
+RUN=$(mktemp -d)
+export PYTHONPATH="$REPO/benchmarks/ubc_fuse/dual_pool/profile:$REPO:${PYTHONPATH:-}"
+mkdir -p "$RUN/gate-bs16/ready"
+echo '{"label":"gate-bs16","bs":16,"profile":true}' >"$RUN/control.json"
+(cd "$RUN" && python "$REPO/benchmarks/ubc_fuse/dual_pool/serve.py")
+# 另一个终端从仓库目录运行 replay.py
+```
+
+### 单机 4 GB 对照
+
+只启动 node05 的一个 exporter，设 `KVIO_POOL_COUNT=1`、`POOL_A` 为其 endpoint；在启动服务和回放的终端均导出 KVIO_POOL_COUNT。为保持同一 arena 容量，8 个 rank 各 BS8，生成 120 token，target graph capture size 32，关闭 IndexShare 跨层预取。使用独立的 OUTPUT，直接运行相同的 serve.py 和 replay.py，省略前述用于双池 BS16 的 profiling hook。此配置的 64 个私有尾页由 8 × 8 个请求使用。双池实验使用默认的 KVIO_POOL_COUNT=2。
+
+本轮 node05 单池对照来自独立 split 组的全模型预热；原始结果在 `/home/bob/kvio-fuse-feature-ab-z7xxdu/split/ubc/warm`。8 个 rank 的峰值均为 8，64/64 请求的前 120 个输出 token 与私有池逐项相同，external hits 增加 4,194,304，arena 为 3,827,513,344 B。该组使用单池实验工作树；本次整理后的分支以双池全模型验证。两组 BS、预取策略和输出长度不同，性能数字应分别报告。
+
+### 2026-11-20 整理后分支的双池全模型复验
+
+| 检查 | 本次结果 |
+| --- | --- |
+| 并发与输出 | 8 个 rank 各达到 BS16。128 个不同后缀，各生成 112 token，与私有池参考逐 token 相同 |
+| 外部前缀命中 | 8,388,608 / 8,388,608 token；替换前缀中一个 token 后，服务返回 HTTP 400 |
+| Host 物理数据 | node04 由 DP1 首次写入，node05 由 DP6 首次写入；回放结束后两池均有 79/79 层的物理前缀 SHA-256 与快照一致 |
+| 内存 | 每池导出 4,000,000,000 B，各 rank 均报告所在池的 arena 为 3,827,513,344 B。rank 0–3 连接 node04，rank 4–7 连接 node05 |
+| MTP3 接受率 | 9,561 / 14,427 = 66.27%，与历史双池记录相同 |
+| DP0 设备侧稳态 step | 收集 step 12–19，取连续 target pass 首层 SFA 起点之间的 5 个完整间隔，均值 134.20 ms，范围 126.66–140.32 ms。历史相同口径 132.01 ms |
+| 客户端 TPOT | 同时满批窗口 3.436 s，12 个满批采样点。请求在该窗口内的最少有效 token 数为 27，低于沿用的 28-token 门槛，本轮不发布稳态 TPOT。历史合格窗口为 55.35 ms/token |
+| 代码检查 | URMA 布局、共享快照、预取和 SFA PD 连接器共 183 项定向单测通过；Ruff 及 git diff 空白检查通过 |
+
+本轮原始证据位于 node05 的 `/home/bob/kvio-dual-repro-fZ0SJY`。下列文件均相对于此目录。
+
+| 文件 | 用途 |
+| --- | --- |
+| `result.json`、`pool-check.json`、`physical-integrity.json` | 输出和命中计数、两池逐层物理校验 |
+| `ubc/profile-bs16/item-*.json`、`ubc/profile-bs16/running.jsonl` | 每请求生成 token 与接收时间、各 rank 并发采样 |
+| `trace_view.json`、`kernel_details.csv`、`rank0-analysis.json` | Perfetto trace、内核明细、设备 step 分析 |
+| `server.log`、`client.log`、`pools.log`、`admission.json` | 服务、客户端、exporter 生命周期和不匹配前缀的拒绝结果 |
+
+本次复用了共享盘上的已编译产物。C8、Gather 和通用 OPP 的搜索顺序以及 SDK、native 库的准确位置见该运行目录的 `launch.py`。同一共享盘环境可使用以下路径；移植时替换为目标系统对应的、与本分支 ABI 匹配的构建。
+
+```bash
+BASE=/mnt/sfs_turbo/kvio
+SDK=$BASE/experiments/glm53-6layer-node07-64k-mtp3-20261117/memfabric
+NATIVE=$BASE/experiments/ubc-fuse-integrated-20261118/results/full-6341a4689-node02/native-exact
+export URMA_LIBRARY=$NATIVE/libkvio_urma.so URMA_KERNEL=$NATIVE/kernel.o
+export MEMFABRIC_HYBRID_EXTEND_LIB_PATH=$SDK/extend MF_HYBM_URMA_SWAP_SPACE_SIZE=64
+export PYTHONPATH="$SDK/runtime-1.3-cann91:${PYTHONPATH:-}"
+export LD_LIBRARY_PATH="$SDK/extend:$SDK/runtime-1.3-cann91/memfabric_hybrid/lib:${LD_LIBRARY_PATH:-}"
+C8=$BASE/experiments/ubc-fuse-20261117/opp-c8/vendors/custom_transformer
+GATHER=$BASE/experiments/dsa-commit-acceptance-20261117/source/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
+COMMON=$BASE/vllm-ascend-tp16/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
+export ASCEND_CUSTOM_OPP_PATH="$C8:$GATHER:$COMMON"
+```
+
+验收后停止本次计算服务和 node04、node05 两个 exporter，node05 的 8 张 NPU 均已释放。
+
+## 2026-11-20 拆分 Gather + SFA 的双池与四池对照
+
+使用 node05 的 8 张 NPU，GLM-5.3-w4a4c8-mxfp4-22407b79 全模型，TP1/DP8/EP8、每卡 BS16、MTP3。主模型 FULL_DECODE_ONLY，draft eager。输入沿用 digest 为 3df1c0359e0fc078c13a8efbd1e36079dc81a716ad8685efc6f4a0d51d2c49c7 的 65,536-token 快照，每个请求增加一个不同的后缀 token，生成 112 token。两组均关闭 IndexShare 和 hidden-state 预取。每 rank 使用 16 个 URMA jetty，window=64、completion_interval=16、max_inflight=2048。模型、快照、运行时 source、绑定及 native 产物相同。
+
+| 项目 | node04 + node05 双池 | node03 + node04 + node05 + node07 四池 |
+| --- | --- | --- |
+| 每台 host 导出量 | 4,000,000,000 B | 4,000,000,000 B |
+| 每池服务的 rank | 4 | 2 |
+| 每池物理页数 | 577 | 545 |
+| 每池实际 KV arena | 3,827,513,344 B | 3,615,242,240 B |
+| 总导出量 | 8,000,000,000 B | 16,000,000,000 B |
+| DP0 设备 step 均值 | 144.74 ms | 127.95 ms |
+| 客户端满批稳态 TPOT | 61.65 ms/token | 54.61 ms/token |
+| Gather 累计耗时 / step | 38.30 ms | 20.18 ms |
+| Gather submit / step | 8.21 ms | 8.21 ms |
+| Gather wait / step | 29.83 ms | 11.72 ms |
+| SFA / step | 12.75 ms | 12.75 ms |
+| MoE dispatch/combine / step | 13.11 ms | 15.51 ms |
+| 采集 8 步的实际 READ 数 | 3,776,515 | 3,777,568 |
+| 采集 8 步的 PUT 数 | 0 | 0 |
+| 输出与私有池参考一致 | 128/128 | 128/128 |
+| 外部前缀命中 token | 8,388,608 | 8,388,608 |
+| MTP 接受率 | 9,561 / 14,427 = 66.27% | 9,561 / 14,427 = 66.27% |
+| 物理前缀 SHA-256 | 两池各 79/79 层匹配 | 四池各 79/79 层匹配 |
+
+四池设备 step 降低 11.60%，客户端 TPOT 降低 11.43%。READ 数相差约 0.028%，Gather 等待减少约 18.11 ms/step，MoE 耗时增加约 2.41 ms/step。设备计时取采集范围内的 5 个完整首层 SFA 起点间隔，READ 计数覆盖完整的 8 个采集 step。两组客户端公共满批窗口分别为 3.630 s 和 3.083 s，最少有效输出 token 分别为 30 和 28，均达到既定计时门槛。本节是单次运行的结果。
+
+为保持被采集 rank 的远端服务器一致，四池映射采用 DP0–1 → node04、DP2–3 → node03、DP4–5 → node05、DP6–7 → node07。node03、node04、node07 仅提供 Host DRAM。每池包含保留页 0、512 个共同前缀页，以及两个 rank 各 16 个请求的一页私有尾部。尾页按 pool-local rank 编址。四池的 arena 变小来自每池私有尾页数量减少。
+
+本轮沿用融合特性对照的运行时接线，native 从远端 kvio-ubc-sfa-offload-opt 的 a922c7523 重新编译。完整 source、运行脚本、C++ 绑定、OPP 和产物 SHA-256 在 node05 的 /home/bob/kvio-sfa-compare-1TcBxw 中。双池拆分组位于该目录的 split 子目录。四池入口与结果在 /home/bob/kvio-split-fourpool-LdaegS 中，source 指向同一份拆分运行时。移植时须同时使用 ABI 匹配的绑定和 native 库。
+
+复现四池时，将原双池 urma_config 的 endpoints_by_dp_rank 改成以下顺序，使用本次新启动的四个 exporter descriptor；其余模型、BS、图、队列和预取配置保持上表设置。每次运行使用唯一目录和新的 KVIO_SHARED_RUN_ID。KVIO_SHARED_PREFIX_TOKENS=65536、KVIO_SHARED_TAIL_PAGES=1。
+
+```python
+endpoints_by_dp_rank = [
+    endpoint_node04, endpoint_node04,
+    endpoint_node03, endpoint_node03,
+    endpoint_node05, endpoint_node05,
+    endpoint_node07, endpoint_node07,
+]
+```
+
+| node05 绝对路径 | 内容 |
+| --- | --- |
+| /home/bob/kvio-split-fourpool-LdaegS/trace_view.json | 四池 DP0 Perfetto trace |
+| /home/bob/kvio-split-fourpool-LdaegS/kernel_details.csv | 四池算子明细 |
+| /home/bob/kvio-split-fourpool-LdaegS/rank0-analysis.json | 四池设备 step 与算子分解 |
+| /home/bob/kvio-split-fourpool-LdaegS/comparison.json | 双池和四池完整对照 |
+| /home/bob/kvio-split-fourpool-LdaegS/result.json | 输出、接受率、物理校验与 rank 映射 |
+| /home/bob/kvio-split-fourpool-LdaegS/pool-placement.json | 四个 exporter 的实际 NUMA 页分布 |
+| /home/bob/kvio-sfa-compare-1TcBxw/split/trace_view.json | 同条件双池 DP0 trace |
+
+实验结束后四个 exporter 和 node05 的 8 张 NPU 均已释放。
+
+## 2026-11-20 远端 SFA 融合分支复验
+
+远端 kvio-ubc-sfa-offload-opt 的 a922c7523 已重新构建 native、隔离绑定、全模型接线绑定和 SfaOffloadOpt OPP。完整构建目录为 /home/bob/kvio-sfa-compare-1TcBxw，产物摘要在 build-manifest.json。
+
+单卡 Graph 对照使用 64 个查询行、TopK 2048、656 B packed KV、16 jetty、completion_interval=16。每种模式采样 40 次，两种计时顺序下每次均实际提交 6,554 条 READ；默认融合与拆分各 419 个 CQE，tile_rows=32 为 422 个 CQE。回读 KV 字节一致，融合输出相对拆分的最大绝对误差为 0.015625，平均绝对误差为 3.3993e-8。
+
+| P50 | 先测拆分 | 先测默认融合 |
+| --- | --- | --- |
+| Gather + SFA | 358.60 us | 366.05 us |
+| 默认融合 | 357.41 us | 357.73 us |
+| tile_rows=32 | 349.54 us | 351.41 us |
+| tile_rows=16 | 370.65 us | 373.62 us |
+
+全模型默认融合与上节双池拆分采用相同并行、批量、请求、内存池和关闭预取的设置。默认融合 DP0 为 146.15 ms/step，拆分为 144.74 ms/step。默认融合算子累计为 53.67 ms/step，拆分 Gather + SFA 合计 51.05 ms/step。完整 8 步分别提交 3,884,415 和 3,776,515 条 READ。融合组 128 个请求均生成 112 token，0/128 与参考逐 token 相同，其中 55 个请求的首 token 已不同；MTP 接受率为 67.54%。两个池的物理前缀仍均为 79/79 层匹配。生成轨迹和稳态读取量已经出现差异，整网数据应结合这些差异评估。
+
+融合组原始结果位于 /home/bob/kvio-sfa-compare-1TcBxw/fused，包含 trace_view.json、kernel_details.csv、rank0-analysis.json 和 result.json。单算子原始数据位于同目录的 micro 下。tile_rows=32 的全模型测试尚未执行，队列在用户要求四池拆分组优先后已取消。
+
+
+## 2026-11-20 四卡六层模型官方配置对照
+
+本轮在 node05 的物理 NPU 0–3 完成四组测试，ASCEND_RT_VISIBLE_DEVICES 固定为 0,1,2,3。4–7 卡未用于本实验，期间已有其他任务在使用它们。并行固定 DP4 / EP4 / TP1，每卡 BS16，MTP3，V1 runner。target 使用 FULL_DECODE_ONLY，capture size 为 64，draft 使用 eager。本轮未测试 V2。
+
+模型为 /mnt/sfs_turbo/kvio/glm53-c8-repro-20261119/reduced-c8-six-fourway，从 GLM-5.3-w4a4c8-mxfp4-22407b79 保留主模型第 0–5 层，将原 MTP 第 78 层映射为第 6 层；未转换张量，保留全部 256 个路由专家。新的 TP4 Prefill 实际计算了 65,536 token 的七层 KV，四个 TP rank 的组件 SHA256 完全一致，rank 0 文件 SHA256 也已校验。未使用全模型的 MTP KV 代替减层模型缓存。
+
+所有组使用同一份新快照和共同前缀，digest 为 3df1c0359e0fc078c13a8efbd1e36079dc81a716ad8685efc6f4a0d51d2c49c7。64 个请求各加一个不同 suffix token，输入 65,537 token，输出 112 token，seed=1024，temperature=0。四组逐 token 输出完全一致，每组峰值均为四个 rank 各 BS16，prefix 命中总计均为 4,194,304 token。六层模型的 MTP 接受数均为 0，不能用本轮数据推算全模型的接受率或绝对 TPOT。
+
+参数参考 [GLM-5.2 & GLM-5.3 官方教程](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html#51-context-below-1m) 的 Decode 配置，并适配当前 vLLM 0.29.0 / Ascend V1。LM-head TP 从教程的 8 调整为本次的 4，MTP 固定为 3，BS 固定为 16。本轮比较的是参数组合，未分别归因每一个开关的收益。
+
+| 参数 | 基线 | 官方参数组合 |
+| --- | --- | --- |
+| async scheduling | false，显式 no-async-scheduling | true |
+| finegrained_tp_config.lmhead_tensor_parallel_size | 1 | 4 |
+| enable_cpu_binding | false | true |
+| multistream_overlap_shared_expert | false | true |
+| enable_mlapo | false | true |
+| OMP_NUM_THREADS | 2 | 10 |
+| HCCL_BUFFSIZE | 512 | 900 |
+| VLLM_ASCEND_DP_ALLREDUCE_ON_NPU | 0 | 1 |
+
+两组共同启用 recompute_scheduler_enable 和 enable_npugraph_ex，enable_static_kernel=false、enable_super_kernel=false、enable_fused_mc2=0、HCCL_ALGO=level0:fullmesh、ASCEND_LOCAL_COMM_RES={"version":"1.3"}。PYTORCH_NPU_ALLOC_CONF 固定 expandable_segments:False。此前直接使用教程的 True 时，UBC 初始化报 logical MR spans mapped allocations；当前 direct MR 注册要求逻辑区域来自单个分配。HBM 与 UBC 在本轮保持相同 allocator 设置，未声称已经穷举 HBM 所有最优配置。
+
+HBM 使用完整设备 KV、prefix caching 开启、600 个逻辑 block。UBC 使用共享前缀物理页、prefix caching 关闭、8480 个逻辑 block；每个请求保留一页私有尾部。UBC 固定 Gather + SFA，关闭 IndexShare KV 预取和 hidden states 预取，16 AIV、window=64、completion_interval=16、max_inflight=2048，656 B/READ。rank 0、1、2、3 的池依次位于 node04、node03、node05、node07，只有 node05 使用 NPU，其余三台仅提供 Host DRAM。每池 exporter 分配上限为 4,000,000,000 B，实际 arena 为 310,933,504 B。两个 UBC 组四个池均通过 7/7 层物理前缀校验，原始证据见各组 physical-integrity.json。
+
+### 计时口径和结果
+
+rank 0 profiling 覆盖第 12–19 个满足 BS16、每请求三个 draft token 的 Decode step。设备 step 采用连续 target 首层 SFA 起点之间的间隔，去除采集首尾后统计五个完整间隔。它包括采集时的执行间隙和开销，不等同于无 profiling 的 TPOT。
+
+为避开采集与早期 SSE 缓冲，本轮另统一统计每个请求第 64–104 个输出 token 的客户端公共窗口。验证 collection.done 的墙钟时间早于窗口起点，四个 rank 均为 BS16，窗口至少 0.5 s、至少四次满批采样、每请求至少 16 个计时 token。四组均通过，实际窗口 0.786–1.155 s、满批样本 6–9 次、最少计时 token 36–38 个。该口径作为本节稳态 TPOT；它与前面全模型实验的较长窗口门槛不同，不能混用。每个配置只有一次服务运行。
+
+服务端全程均值从 request_time_per_output_token_seconds 的 sum/count 增量得到，定义为每请求 decode_time / (generated_tokens - 1) 后取均值；种子请求不计入增量。它包含本轮采集开销，单独列出。
+
+| 模式 | profiling step ms | 采集后满批稳态 TPOT ms/token | 服务端全程均值 ms/token |
+| --- | --- | --- | --- |
+| HBM 基线 | 27.926 | 24.083 | 32.862 |
+| HBM 官方参数 | 24.678 | 20.154 | 27.362 |
+| UBC 基线 | 35.901 | 30.217 | 38.625 |
+| UBC 官方参数 | 30.979 | 26.895 | 36.276 |
+
+官方参数组合使 HBM 的稳态 TPOT 降低 16.31%，UBC 降低 11.00%；profiling step 分别降低 11.63% 和 13.71%。本次已测最优 HBM 为 20.154 ms/token，UBC 为 26.895 ms/token，UBC 多 6.741 ms/token，即 33.44%。这是减层模型、MTP 接受率为零下的单次运行结果。
+
+UBC 基线的完整八个采集 step 提交 817,440 条 READ，官方参数组为 818,913 条，增加约 0.18%；两组 PUT 均为零。这些数来自 native 队列序列号差值，未用 miss 或理论 topk 数代替实际 WQE 数。改善未伴随 READ 数量减少。
+
+### 优化后 UBC 与 HBM 的差值
+
+| rank 0 profiling 指标，每 step | HBM 官方参数 | UBC 官方参数 |
+| --- | --- | --- |
+| step | 24.678 ms | 30.979 ms |
+| 可见 kernel 活动并集 | 9.787 ms | 14.241 ms |
+| step 内未被该并集覆盖的时间 | 14.891 ms | 16.738 ms |
+| SFA 累计 | 1.308 ms | 1.285 ms |
+| Gather submit 累计 | 0 | 2.211 ms |
+| Gather 独立 wait 累计 | 0 | 0.160 ms |
+| Gather finish 累计 | 0 | 0.031 ms |
+| DsaMaintain 累计 | 0 | 5.164 ms |
+| DsaLookup 累计 | 0 | 0.272 ms |
+
+profiling step 多 6.301 ms，其中可见 kernel 活动并集多 4.454 ms，未覆盖的时间多 1.847 ms。后者不能直接全部归因于 CPU 计算。DsaMaintain 有跨流覆盖，其独占于所有其他可见 kernel 的时间约 1.115 ms；Gather 并集约 2.402 ms，其中约 0.522 ms 不与其他可见 kernel 重叠。算子累计不能直接相加解释 step 差值。独立 wait 仅度量提交之后的等待，submit 内也可能因在途队列达到上限等待 CQ；不能把 0.160 ms 当作总远端等待成本。
+
+下一步若继续优化，应优先定位主机下发与依赖间隙、维护/查找路径，以及 submit 的队列处理开销。此次只有配置收益已得到验证，未修改或合入新的算子实现，也未合入此前仍未验证的预取限核改动。
+
+### 原始文件和复现入口
+
+实验根目录为 node05 的 /home/bob/kvio-fourcard-six-rslncijc。matrix.json 保存参数对照，comparison.json 汇总四组结果，artifact-manifest.json 保存运行源码和 native 产物的路径与 SHA256，cleanup.json 保存释放记录。快照验证见 capture-validated.json，新快照目录为 snapshot，实际捕获文件在 capture/rank0。
+
+| 组目录，均位于实验根目录下 | 含义 |
+| --- | --- |
+| hbm-baseline | HBM 基线 |
+| hbm-decode | HBM 官方参数组合、本轮已测最优 |
+| ubc-baseline | UBC 基线 |
+| ubc-official | UBC 官方参数组合、本轮已测最优 |
+
+四个组目录下均有 trace_view.json（Perfetto 可打开）、kernel_details.csv、rank0-analysis.json、result.json 和 steady.json。trace 为 DP rank 0；UBC rank 0 实际读取 node04 Host DRAM。两个 UBC 组另有 physical-integrity.json，ubc/profile-bs16/profile/dp0/queue-counts.json 保存实际 READ/PUT 数。
+
+launch.py 保存完整参数，hbm/node05.argv.json 或 ubc/node05.argv.json 是实际启动 argv，bootstrap 下为采集、满批门控和 benchmark 专用响应处理。响应处理只移除流式消息中重复回显的整段 prompt_token_ids，保留输出 token ID 和 usage；采集、门控与响应处理在全部四组一致。steady.py 重新核验采集后公共窗口，metrics.py 汇总服务端指标，analyze.py 解析组内 kernel_details.csv。完整二进制构建目录与上一节相同，为 /home/bob/kvio-sfa-compare-1TcBxw，使用 ABI 匹配的绑定和 native。
+
+再次运行时须建立新实验目录，复制上述脚本及匹配的 source/OPP/native，调整 launch.py 中的网卡、IP、端口和模型路径；模型路径必须同时匹配 snapshot manifest.model。为每次测试创建新的输出与门控目录，禁止复用已存在的 ready 标记。先完成新模型真实 Prefill 快照校验，再跑 HBM 生成 reference-generated.json，UBC 的 reference.json 指向该文件。UBC 每次启动新的 exporter，使用新 descriptor 和共享运行 ID，测试后由 run.sh 的 EXIT trap 停止本次服务与四个池。
+
+四组实验结束后已释放 0–3 卡及 node03/node04/node05/node07 上本次的四个内存池，32857 exporter 端口及 29772 API 端口均确认无监听。4–7 卡上的其他任务未作操作。
+
+
+## 2026-11-20 八卡全模型官方参数复验
+
+用户允许八卡空闲时进行全模型测试后，确认 node05 的 NPU 0–7 均无运行进程，再启动本轮实验。复用了上一节有效参数，改为 DP8 / EP8 / TP1、每卡 BS16、MTP3、LM-head TP8，V1 target FULL_DECODE_ONLY、draft eager，capture sizes=[64]。模型为 /mnt/paas/models/GLM-5.3-w4a4c8-mxfp4-22407b79，实际配置为 78 层主模型和一层 MTP。沿用先前真实 TP8 Prefill 的 79 层、65,536 token KV 快照，同一前缀 digest、128 个 suffix 请求、每请求输出 112 token。新目录为 /home/bob/kvio-full8-official-z5fvyycl，input-validation.json 固定模型配置和快照 manifest 的 SHA256。
+
+先运行 HBM，退出并释放八卡后运行 UBC。两组统一使用 async scheduling、CPU binding、shared expert overlap、MLAPO、OMP_NUM_THREADS=10、HCCL_BUFFSIZE=900、DP_ALLREDUCE_ON_NPU=1 和 expandable_segments:False。UBC 保持 Gather + SFA、关闭两类预取、16 AIV、window=64、completion_interval=16、max_inflight=2048。八个 rank 依次每两个使用 node04、node03、node05、node07 的池，四个 exporter 各 4,000,000,000 B；每池共享前缀 arena 为 3,615,242,240 B。只有 node05 使用 NPU。
+
+### 正确性和计时边界
+
+两组均生成 128 × 112 token，128/128 请求与同一份参考逐 token 一致，总 prefix 命中均为 8,388,608 token。两个组的八个初始 BS16 门控标记均齐全，rank 0 profiling 在第 12–19 个 BS16 Decode step 采集。UBC 的四个池均通过完整 79/79 层物理前缀 SHA256 校验。两组原始 MTP counter 均为接受 9,561 token、draft 14,811 token，比值 64.5534%。
+
+| 本轮全模型指标 | HBM 官方参数 | UBC 官方参数 |
+| --- | --- | --- |
+| rank 0 profiling step，五个完整间隔 | 60.795 ms | 99.219 ms |
+| 可见 kernel 活动并集，每 step | 60.485 ms | 94.027 ms |
+| 服务端请求平均 TPOT，全程统计 | 27.342 ms/token | 1301.017 ms/token |
+| 客户端八卡满批稳态 TPOT | 无有效公共窗口 | 无有效公共窗口 |
+
+本轮两组客户端均未满足满批公共窗口验证。HBM 的常规 14–105 token 窗口为负，UBC 常规窗口仅约 0.101 s 且无满批采样；改用与减层实验一致的 64–104 token 窗口仍均无效。不得用 profiling step 除以假设的接受长度冒充客户端稳态 TPOT，也不得把上表全程请求均值当作满批稳态值。
+
+### UBC 收尾异常
+
+UBC 满批八个采集 step 的 CPU 标记间隔约 0.095–0.104 s/step；请求陆续结束后，运行中请求数降至每 rank 2–4 时仍长时间未结束。客户端每请求首个输出事件到末事件的间隔约 2.810–248.934 s，最终全部正常完成且 token 校验通过。这导致请求平均 TPOT 达到 1301.017 ms/token。必须同时报告这一现象，不能仅以 99.219 ms/step 宣称整轮性能达标。
+
+收尾期间存在新的 Triton 编译产物，IR 函数为 sparse_offload_plan.py 的 _resident_plan_inputs，原始 IR 文件时间晚于采集结束约 30 s；日志含 SSBUFFER return code=2, will fallback to enable_dynamic_cv_pipeline=False。IR 证据已保存在 tail-jit/7V4ZXK3ADbWA1oNRMGk8Jvj2DkQ7ePAUEJqub6pGWpA 下。编译日志输出可能缓冲到关停时，不能仅以日志行时间定位编译耗时。
+
+代码层面，model_runner_v1.py 的图分派要求 uniform_decode，非均匀 Decode 的图模式还会跨 DP 同步；本轮只预捕获 64 token 的 target 图。尚未采集收尾区间的运行时图模式和编译时间分解，因此不能断言全部收尾延迟都由图回退或某一个 JIT 内核造成。后续应在同一服务上对规划内核的不同实际形状充分热身、重复整批请求，并记录每步图模式和 num_scheduled_tokens，再区分冷态编译、图覆盖和执行开销。
+
+该问题在历史四池基线也有证据。/home/bob/kvio-split-fourpool-LdaegS 的 metrics-before.txt / metrics-after.txt 同口径请求平均 TPOT 为 1502.851 ms/token，旧记录只报告其满批窗口 TPOT 54.607 ms/token。本轮不将两种口径混用，也不把收尾问题归为新参数首次引入。历史与本轮为不同服务运行，只能作参考。
+
+### 满批算子差值
+
+UBC profiling step 比 HBM 多 38.424 ms。UBC 的 Gather submit / 独立 wait / finish 分别累计 8.048 / 10.323 / 0.262 ms/step，Gather 活动并集为 18.633 ms/step，其中 13.286 ms 不与其他可见 kernel 重叠。SFA 为 HBM 13.234、UBC 12.677 ms/step。DsaMaintain 累计 21.460 ms/step，但不与任何其他可见 kernel 重叠的时间仅约 0.024 ms，跨流覆盖明显；不能将其累计直接加到主流延迟。MoE dispatch/combine 累计从 7.180 增至 15.105 ms/step。
+
+完整八个采集 step 实际提交 3,693,258 条 READ、0 条 PUT，每条 READ 为 656 B。计数与五个稳态 step 间隔的计时范围不同，原始队列计数在 ubc/ubc/profile-bs16/profile/dp0/queue-counts.json。独立 wait 不包含 submit 阶段因在途上限而发生的等待。
+
+### 结果位置和资源释放
+
+实验根目录 /home/bob/kvio-full8-official-z5fvyycl 下的 hbm、ubc 分别保存两组数据。两组目录均有 trace_view.json（Perfetto）、kernel_details.csv、rank0-analysis.json、result.json、steady.json、launch.py 和实际 argv。comparison.json 汇总完整对照。UBC 另有 physical-integrity.json，rank 0 读取 node04 Host DRAM。run-all.sh 保存先 HBM 后 UBC 的顺序和八卡空闲检查，测试使用独立的 29774 API 端口及 32859 exporter 端口。复现需建立新目录，禁止复用输出及门控标记。
+
+测试结束后八卡均确认无运行进程，四个远端池已停止，API 和 exporter 端口均无监听，见 cleanup.json。本轮仅新增实验记录，未合入算子改动或未经验证的预取改动。

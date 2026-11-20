@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +23,29 @@ READ_FAILED = b"read_failed"
 # producers with PP>1 require the structured acknowledgement below.
 SFAPD_PROTOCOL_VERSION = 1
 MF_META_ACK = b"mf_meta_ack"
+
+
+def snapshot_prefix(tokens, params) -> tuple[int, str, bool]:
+    expected = os.environ.get("KVIO_SHARED_PREFIX_DIGEST")
+    if expected:
+        length = int(os.environ["KVIO_SHARED_PREFIX_TOKENS"])
+        if (
+            not params.get("do_remote_prefill")
+            or params.get("metaserver") is not None
+            or params.get("snapshot_share_main", True) is not True
+            or params.get("snapshot_prefix_tokens", length) != length
+            or len(tokens) != length + 1
+        ):
+            raise ValueError("Shared SFA Decode requires its configured snapshot prefix plus one private token")
+    else:
+        length = params.get("snapshot_prefix_tokens", len(tokens))
+    if type(length) is not int or length <= 0 or len(tokens) - length not in (0, 1):
+        raise ValueError("SFA Decode snapshots support at most one local suffix token")
+    digest = hashlib.sha256(json.dumps(tokens[:length], separators=(",", ":")).encode()).hexdigest()
+    if expected and digest != expected:
+        raise ValueError("Prompt token IDs do not match the configured shared snapshot prefix")
+    share = bool(expected or ("snapshot_prefix_tokens" in params and params.get("snapshot_share_main", True)))
+    return length, digest, share
 
 
 def infer_sfa_component_group_ids(kv_cache_config: Any) -> tuple[int, int]:
@@ -149,6 +175,7 @@ class SfaPDConsumerReqMeta:
     indexer_block_ids: list[int]
     snapshot_digest: str | None = None
     prompt_tokens: int = 0
+    snapshot_share_main: bool = False
 
 
 class SfaPDConsumerMetadata(KVConnectorMetadata):
@@ -162,6 +189,7 @@ class SfaPDConsumerMetadata(KVConnectorMetadata):
         indexer_block_ids: list[int],
         snapshot_digest: str | None = None,
         prompt_tokens: int = 0,
+        snapshot_share_main: bool = False,
     ) -> None:
         self.requests.append(
             SfaPDConsumerReqMeta(
@@ -170,6 +198,7 @@ class SfaPDConsumerMetadata(KVConnectorMetadata):
                 indexer_block_ids=list(indexer_block_ids),
                 snapshot_digest=snapshot_digest,
                 prompt_tokens=prompt_tokens,
+                snapshot_share_main=snapshot_share_main,
             )
         )
 

@@ -561,6 +561,8 @@ def prepare_tail_pages(
     native_workspace=None,
     native_mr=0,
     native_remote=0,
+    remote_table=None,
+    remote_pages=None,
 ):
     """Admit/rotate clean pages and reserve this step's ordered KV writes.
 
@@ -593,6 +595,7 @@ def prepare_tail_pages(
         else (cache,) * 8
     )
     requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
+    table = metadata.block_table if remote_table is None else remote_table
     grid = (1, 1) if ws is not None else (requests, 2)
     _prepare_tail_pages[grid](
         cache,
@@ -616,14 +619,14 @@ def prepare_tail_pages(
         native_remote,
         cache.element_size(),
         ws.mr_ids.numel() if ws is not None else 1,
-        host.shape[0],
+        host.shape[0] if remote_pages is None else remote_pages,
         cache.shape[-1],
         cache.shape[1],
         page_size,
         cache.shape[0],
-        metadata.block_table.shape[1],
-        metadata.block_table.stride(0),
-        metadata.block_table,
+        table.shape[1],
+        table.stride(0),
+        table,
         publish,
         2048,
         # A5 bishengir crashes in ConvertLinalgRToBinary when lowering

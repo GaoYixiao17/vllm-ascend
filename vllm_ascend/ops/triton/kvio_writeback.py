@@ -81,7 +81,8 @@ def _plan_writeback(
                 eligible = pool_ok & ~duplicate & (width > 0) & completed_block(logical, changed, prefix, present, PAGE)
                 if eligible:
                     host = tl.load(host_blocks + pool * 2 + parity).to(tl.int64)
-                    host_ok = (host >= 0) & (host < pages)
+                    first = tl.load(geometry + plane_layer * 6 + 5) if DIRECT else 0
+                    host_ok = (host >= first) & (host < pages)
                     invalid = invalid | ~host_ok
                     if host_ok:
                         if count < capacity:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Prefetch each IndexShare follower's exact historical KV misses."""
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -39,6 +40,17 @@ class DsaIndexSharePrefetch:
         self.pending = {}
         config = getattr(manager, "sparse_kv_offload_config", None)
         self.prefetch_enabled = config is None or getattr(config, "prefetch_indexshare_kv", True)
+        self.lookahead_one = (
+            self.prefetch_enabled
+            and getattr(config, "use_gather_sfa", False)
+            and os.environ.get("KVIO_PREFETCH_LOOKAHEAD_ONE") == "1"
+            and not getattr(config, "enable_prefetch_with_hidden_states", False)
+        )
+        if self.lookahead_one:
+            torch_npu.npu.set_stream_limit(self.stream, vector_num=8)
+            limits = torch_npu.npu.get_stream_limit(self.stream)
+            if limits["vector_core_num"] != 8:
+                raise RuntimeError(f"Unexpected IndexShare stream limits {limits}")
         followers = (
             max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
             if self.prefetch_enabled
@@ -109,19 +121,32 @@ class DsaIndexSharePrefetch:
         """Queue separate follower copies after the leader SFA; return the last event."""
         if not self.prefetch_enabled or layer_name != plan.group[0] or len(plan.group) == 1:
             return None
+        return self._submit_followers(plan, range(len(plan.group) - 1))
+
+    def submit_next(self, layer_name, plan):
+        """Issue the next follower after the current layer's Gather, before its SFA."""
+        ordinal = plan.next_layer
+        if ordinal + 1 >= len(plan.group):
+            return
+        if plan.group[ordinal] != layer_name:
+            raise RuntimeError("IndexShare prefetch requires in-order consumption")
+        self._submit_followers(plan, (ordinal,))
+
+    def _submit_followers(self, plan, ordinals):
         context = get_forward_context()
         finalizers = getattr(context, "_graph_capture_finalizers", None)
         if context.capturing and finalizers is not None and not getattr(context, "_dsa_prefetch_finalizer", False):
             finalizers.callback(self._join_pending)
             context._dsa_prefetch_finalizer = True
-        # Every previous group's reader precedes this leader SFA. Its event
-        # protects reuse of all follower ready plans, each with separate storage.
-        self.stream.wait_event(torch_npu.npu.current_stream().record_event())
         for tensor in (plan.topk, plan.membership, *plan.common_inputs):
             tensor.record_stream(self.stream)
-        for ordinal, follower in enumerate(plan.group[1:]):
+        for ordinal in ordinals:
+            follower = plan.group[ordinal + 1]
             self.pending[follower] = (None, None)
             wait_for_kv_layer_from_connector(follower)
+            # Fork after the connector dependency, the plan producer and every
+            # previous-group reader of this ordinal's private ready buffer.
+            self.stream.wait_event(torch_npu.npu.current_stream().record_event())
             layer = self.manager._get_offload_layer_id(follower)
             host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(follower)
             with torch_npu.npu.stream(self.stream):

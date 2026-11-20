@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -18,6 +20,7 @@ class SfaSnapshotRestore:
         self.num_blocks = kv_config.num_blocks
         self.main_group, self.indexer_group = infer_sfa_component_group_ids(kv_config)
         self.block_sizes = [group.kv_cache_spec.block_size for group in kv_config.kv_cache_groups]
+        self._verified_files = {}
         self.targets = {}
         for layer_id, name in enumerate(manager.offload_layer_names):
             components = {"k": manager.k_caches_cpu[layer_id]}
@@ -71,25 +74,37 @@ class SfaSnapshotRestore:
                 raise ValueError("Invalid SFA snapshot destination block IDs")
             blocks[group] = selected
 
-        for layer_id, (name, targets) in enumerate(self.targets.items()):
-            entry = entries[name]
-            filename = entry["file"]
-            if Path(filename).name != filename:
-                raise ValueError("Invalid SFA snapshot layer filename")
-            path = snapshot / filename
-            with path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != entry["file_sha256"]:
-                    raise ValueError(f"SFA snapshot file checksum does not match: {name}")
-            source = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            if source.keys() != targets.keys() or entry["components"].keys() != targets.keys():
-                raise ValueError(f"SFA snapshot components do not match: {name}")
-            for key, target in targets.items():
-                main = key in ("k", "v")
-                group = self.main_group if main else self.indexer_group
-                self._restore_component(
-                    layer_id, key, target, source[key], entry["components"][key], group, blocks[group]
-                )
-        torch.npu.current_stream().synchronize()
+        storage = getattr(self.manager, "urma_storage", None)
+        shared = storage is not None and getattr(storage, "shared_layout", None) is not None
+        if shared and not request.snapshot_share_main:
+            raise ValueError("The shared UBC layout requires a verified common-prefix snapshot")
+        context = storage.shared_snapshot(digest, request.prompt_tokens) if shared else nullcontext(True)
+        with context as write_main:
+            for layer_id, (name, targets) in enumerate(self.targets.items()):
+                entry = entries[name]
+                filename = entry["file"]
+                if Path(filename).name != filename:
+                    raise ValueError("Invalid SFA snapshot layer filename")
+                path = snapshot / filename
+                with path.open("rb") as stream:
+                    stat = os.fstat(stream.fileno())
+                    identity = (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size, entry["file_sha256"])
+                    if self._verified_files.get(path) != identity:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != entry["file_sha256"]:
+                            raise ValueError(f"SFA snapshot file checksum does not match: {name}")
+                        self._verified_files[path] = identity
+                source = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+                if source.keys() != targets.keys() or entry["components"].keys() != targets.keys():
+                    raise ValueError(f"SFA snapshot components do not match: {name}")
+                for key, target in targets.items():
+                    main = key in ("k", "v")
+                    if main and target.device.type == "meta" and not write_main:
+                        continue
+                    group = self.main_group if main else self.indexer_group
+                    self._restore_component(
+                        layer_id, key, target, source[key], entry["components"][key], group, blocks[group]
+                    )
+            torch.npu.current_stream().synchronize()
 
     def _restore_component(self, layer_id, key, target, source, info, group, block_ids):
         scale, extra = divmod(target.shape[0], self.num_blocks)
