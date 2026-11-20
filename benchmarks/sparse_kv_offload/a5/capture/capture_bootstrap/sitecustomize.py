@@ -1,5 +1,6 @@
 """Isolated acceptance hook: save computed Prefill KV for the staged replay."""
 
+import hashlib
 import importlib.abc
 import importlib.machinery
 import json
@@ -52,13 +53,7 @@ def save(worker, req):
     import torch
     from vllm.distributed import get_tensor_model_parallel_rank
 
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
-        infer_sfa_component_group_ids,
-    )
-    from vllm_ascend.distributed.kv_transfer.utils.kvio_transfer_engine import (
-        KVIO_INDEXER_LAYER_OFFSET,
-        KVIOTransferEngine,
-    )
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import infer_sfa_component_group_ids
 
     torch.npu.synchronize()
     runner = worker.model_runner
@@ -81,122 +76,58 @@ def save(worker, req):
             indent=2,
         )
     )
-
-    # ---- Collect main K/V tensors and indexer tensors per layer ----
-    main_layers = []          # list of (layer_name, layer_idx, (k_tensor, v_tensor), block_size, block_ids)
-    indexer_layers = []       # list of (layer_name, layer_idx, indexer_tensor, block_size, block_ids, scale_tensor)
+    layers = []
     for name in caches:
         if "indexer" in name:
             continue
-        layer_idx = int(name.split(".layers.")[1].split(".")[0])
         tensors = caches[name]
         tensors = tensors if isinstance(tensors, (tuple, list)) else (tensors,)
-        k_tensor = tensors[0]
-        v_tensor = tensors[1] if len(tensors) > 1 and tensors[1].numel() else None
-        main_group = groups[0]
-        main_block_size = config.kv_cache_groups[main_group].kv_cache_spec.block_size
-        main_count = 65536 // main_block_size
-        main_ids = list(req.block_ids[main_group][:main_count])
-        assert len(main_ids) == main_count, (name, len(main_ids), main_count)
-        planes = (k_tensor, v_tensor) if v_tensor is not None else (k_tensor,)
-        main_layers.append((name, layer_idx, planes, main_block_size, main_ids))
-
-        index_name = indexer_by_layer.get(layer_idx)
+        entries = {"k": tensors[0]}
+        if len(tensors) > 1 and tensors[1].numel():
+            entries["v"] = tensors[1]
+        index_name = indexer_by_layer.get(int(name.split(".layers.")[1].split(".")[0]))
         if index_name in caches:
             values = caches[index_name]
             values = values if isinstance(values, (tuple, list)) else (values,)
-            indexer_tensor = values[0]
-            scale_tensor = values[1] if len(values) > 1 else None
-            indexer_group = groups[1]
-            indexer_block_size = config.kv_cache_groups[indexer_group].kv_cache_spec.block_size
-            indexer_count = 65536 // indexer_block_size
-            indexer_ids = list(req.block_ids[indexer_group][:indexer_count])
-            assert len(indexer_ids) == indexer_count, (name, len(indexer_ids), indexer_count)
-            indexer_layers.append(
-                (name, layer_idx, indexer_tensor, indexer_block_size, indexer_ids, scale_tensor)
+            entries["indexer"] = values[0]
+            if len(values) > 1:
+                entries["scale"] = values[1]
+        payload, components = {}, {}
+        for key, tensor in entries.items():
+            group = groups[0 if key in ("k", "v") else 1]
+            external = config.kv_cache_groups[group].kv_cache_spec.block_size
+            scale = tensor.shape[0] // config.num_blocks
+            count = 65536 // external
+            ids = req.block_ids[group][:count]
+            assert len(ids) == count, (name, key, len(ids), count)
+            rows = [block * scale + offset for block in ids for offset in range(scale)]
+            index = torch.tensor(rows, dtype=torch.int64, device=tensor.device)
+            data = tensor.view(torch.uint8).index_select(0, index).cpu().contiguous().view(tensor.dtype)
+            digest = hashlib.sha256(data.view(torch.uint8).numpy().tobytes()).hexdigest()
+            payload[key] = data
+            components[key] = dict(
+                external_block_size=external, scale=scale, shape=list(data.shape), dtype=str(data.dtype), sha256=digest
             )
-
-    # ---- PUT main K/V and indexer to remote storage via one NIDS UB engine ----
-    # aiv_init is a process-wide singleton, so a second engine would skip
-    # registration and its MRs would never reach the runtime. One engine covers
-    # both; the runtime's single remote stride is the largest layer block.
-    engine = KVIOTransferEngine(kvio_model_id=rank)
-    for _name, layer_idx, planes, block_size, _ids in main_layers:
-        engine.register_put_cache(
-            layer_id=layer_idx, block_size=block_size, cache_planes=planes
-        )
-    for _name, layer_idx, indexer_tensor, block_size, _ids, scale_tensor in indexer_layers:
-        planes = (indexer_tensor, scale_tensor) if scale_tensor is not None else (indexer_tensor,)
-        engine.register_put_cache(
-            layer_id=layer_idx + KVIO_INDEXER_LAYER_OFFSET,
-            block_size=block_size,
-            cache_planes=planes,
-        )
-    engine.finalize_registration()
-    for _name, layer_idx, _planes, _block_size, ids in main_layers:
-        block_ids_t = torch.tensor(ids, dtype=torch.int64, device=runner.device)
-        engine.put_blocks(
-            layer_id=layer_idx, storage_ids=block_ids_t.clone(), source_block_ids=block_ids_t
-        )
-    for _name, layer_idx, _tensor, _block_size, ids, _scale in indexer_layers:
-        block_ids_t = torch.tensor(ids, dtype=torch.int64, device=runner.device)
-        engine.put_blocks(
-            layer_id=layer_idx + KVIO_INDEXER_LAYER_OFFSET,
-            storage_ids=block_ids_t.clone(),
-            source_block_ids=block_ids_t,
-        )
-    slot_map = engine.export_block_slots()
-    engine.close()
-
-    # ---- Write manifest with block_ids index (no .pt data files) ----
-    layers = []
-    for name, layer_idx, planes, block_size, ids in main_layers:
-        components = {}
-        k_tensor = planes[0]
-        main_group = groups[0]
-        external = config.kv_cache_groups[main_group].kv_cache_spec.block_size
-        scale = k_tensor.shape[0] // config.num_blocks
-        components["k"] = dict(
-            external_block_size=external, scale=scale,
-            shape=list(k_tensor.shape), dtype=str(k_tensor.dtype),
-        )
-        if len(planes) > 1:
-            v_tensor = planes[1]
-            components["v"] = dict(
-                external_block_size=external, scale=v_tensor.shape[0] // config.num_blocks,
-                shape=list(v_tensor.shape), dtype=str(v_tensor.dtype),
-            )
-        entry = dict(layer=name, block_ids=ids, components=components)
-        # Attach indexer info to the same layer entry
-        for _iname, _iidx, itensor, ibs, iids, iscale in indexer_layers:
-            if _iidx == layer_idx:
-                indexer_group = groups[1]
-                iexternal = config.kv_cache_groups[indexer_group].kv_cache_spec.block_size
-                iscale_factor = itensor.shape[0] // config.num_blocks
-                components["indexer"] = dict(
-                    external_block_size=iexternal, scale=iscale_factor,
-                    shape=list(itensor.shape), dtype=str(itensor.dtype),
-                )
-                if iscale is not None:
-                    components["scale"] = dict(
-                        external_block_size=iexternal, scale=iscale.shape[0] // config.num_blocks,
-                        shape=list(iscale.shape), dtype=str(iscale.dtype),
-                    )
-                entry["indexer_block_ids"] = iids
-                break
-        layers.append(entry)
+        filename = f"layer{len(layers):03d}.pt"
+        if rank == 0:
+            torch.save(payload, folder / filename)
+            file_hash = hashlib.sha256((folder / filename).read_bytes()).hexdigest()
+        else:
+            file_hash = None
+        layers.append(dict(layer=name, file=filename, file_sha256=file_hash, components=components))
     assert len(layers) == 79, len(layers)
+    indexer_count = sum("indexer" in x["components"] for x in layers)
+    assert indexer_count == len(indexer_by_layer) and indexer_count > 0, (
+        "Incomplete indexer KV",
+        indexer_count,
+        len(indexer_by_layer),
+    )
     manifest = dict(
         prompt_tokens=65536,
         tp_rank=rank,
         layers=layers,
-        source="real Prefill KV via NIDS UB put",
+        source="real Prefill with full GLM-5.2 MXFP4 FP8 KV",
         request_id=req.req_id,
-        storage_backend="kvio_ub",
-        # Remote slots are process-local; the decoder must restore this exact
-        # map instead of re-deriving it from its own call order.
-        slot_map=slot_map,
-        indexer_layer_offset=KVIO_INDEXER_LAYER_OFFSET,
     )
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2))
     print("REAL_KV_CAPTURE_COMPLETE", rank, len(layers), flush=True)

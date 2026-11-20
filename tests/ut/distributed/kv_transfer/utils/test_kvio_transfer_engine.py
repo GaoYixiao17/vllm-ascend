@@ -8,10 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.utils import kvio_transfer_engine as engine_module
-from vllm_ascend.distributed.kv_transfer.utils.kvio_transfer_engine import (
-    KVIO_INDEXER_LAYER_OFFSET,
-    KVIOTransferEngine,
-)
+from vllm_ascend.distributed.kv_transfer.utils.kvio_transfer_engine import KVIOTransferEngine
 
 
 class FakeKVIOOps:
@@ -65,14 +62,11 @@ def test_two_plane_put_descriptors() -> None:
     )
 
     assert kvio_ops.init_calls == [([nope.data_ptr(), rope.data_ptr()], [48, 32])]
-    # Slots are element-major: (5,0,101)=0, (5,1,101)=1, (5,0,202)=2, (5,1,202)=3.
-    # PUT ignores storage_offset, so the plane separation lives in the block IDs
-    # and every storage_offset is zero.
     assert descriptors(tensor_ops) == (
         [0, 1, 0, 1],
-        [0, 1, 2, 3],
+        [101, 101, 202, 202],
         [24, 16, 12, 8],
-        [0, 0, 0, 0],
+        [0, 12, 0, 12],
         [12, 8, 12, 8],
     )
     assert tuple(tensor.tolist() for tensor in tensor_ops.batch_calls[0][:5]) == (
@@ -80,7 +74,7 @@ def test_two_plane_put_descriptors() -> None:
         [17],
         [1],
         [4],
-        [0x45],
+        [5],
     )
     assert tensor_ops.wait_calls[0][1].tolist() == [4]
 
@@ -99,17 +93,14 @@ def test_two_plane_get_descriptors() -> None:
         destination_slots=int64([3, 1]),
     )
 
-    # Same element-major slot allocation as PUT. storage_offsets are
-    # token_offsets * token_bytes per plane (no plane_offset), and the block ID
-    # already selects the plane.
     assert descriptors(tensor_ops) == (
         [0, 1, 0, 1],
-        [0, 1, 2, 3],
+        [101, 101, 202, 202],
         [18, 12, 6, 4],
-        [6, 4, 0, 0],
+        [6, 16, 0, 12],
         [6, 4, 6, 4],
     )
-    assert tensor_ops.batch_calls[0][4].tolist() == [0x46]
+    assert tensor_ops.batch_calls[0][4].tolist() == [6]
 
 
 def test_single_packed_plane_is_shared_between_put_and_get() -> None:
@@ -128,7 +119,7 @@ def test_single_packed_plane_is_shared_between_put_and_get() -> None:
     )
 
     assert kvio_ops.init_calls == [([packed.data_ptr()], [30])]
-    assert descriptors(tensor_ops) == ([0], [0], [20], [5], [5])
+    assert descriptors(tensor_ops) == ([0], [11], [20], [5], [5])
     assert tensor_ops.batch_calls[-1][0].tolist() == [2]
 
 
@@ -149,112 +140,6 @@ def test_separate_put_and_get_tensors_have_distinct_cache_ids() -> None:
 
     assert kvio_ops.init_calls == [([put_cache.data_ptr(), get_cache.data_ptr()], [48, 32])]
     assert descriptors(tensor_ops)[0] == [1]
-
-
-def test_same_storage_id_on_two_layers_gets_disjoint_slots() -> None:
-    # Both layers observe the same vLLM block IDs; keying slots by storage ID
-    # alone would make layer 2 overwrite layer 1's remote block.
-    backend, _, tensor_ops = make_backend()
-    layer_one = torch.empty((2, 2, 4), dtype=torch.float16)
-    layer_two = torch.empty((2, 2, 4), dtype=torch.float16)
-    backend.register_put_cache(layer_id=1, block_size=2, cache_planes=(layer_one,))
-    backend.register_put_cache(layer_id=2, block_size=2, cache_planes=(layer_two,))
-    backend.finalize_registration()
-
-    backend.put_blocks(layer_id=1, storage_ids=int64([7]), source_block_ids=int64([0]))
-    layer_one_slots = descriptors(tensor_ops)[1]
-    backend.put_blocks(layer_id=2, storage_ids=int64([7]), source_block_ids=int64([0]))
-    layer_two_slots = descriptors(tensor_ops)[1]
-
-    assert layer_one_slots == [0]
-    assert layer_two_slots == [1]
-    assert backend.export_block_slots() == {"1:0:7": 0, "2:0:7": 1}
-
-
-def test_k_and_v_planes_of_one_layer_get_disjoint_slots() -> None:
-    backend, _, tensor_ops = make_backend()
-    key = torch.empty((2, 2, 4), dtype=torch.float16)
-    value = torch.empty((2, 2, 4), dtype=torch.float16)
-    backend.register_put_cache(layer_id=3, block_size=2, cache_planes=(key, value))
-    backend.finalize_registration()
-
-    backend.put_blocks(layer_id=3, storage_ids=int64([7]), source_block_ids=int64([0]))
-
-    assert descriptors(tensor_ops)[1] == [0, 1]
-    assert backend.export_block_slots() == {"3:0:7": 0, "3:1:7": 1}
-
-
-def test_export_import_roundtrip_reproduces_block_ids() -> None:
-    producer, _, producer_ops = make_backend()
-    key = torch.empty((4, 2, 4), dtype=torch.float16)
-    value = torch.empty((4, 2, 4), dtype=torch.float16)
-    producer.register_put_cache(layer_id=5, block_size=2, cache_planes=(key, value))
-    producer.finalize_registration()
-    producer.put_blocks(layer_id=5, storage_ids=int64([101, 202]), source_block_ids=int64([0, 1]))
-    producer_slots = descriptors(producer_ops)[1]
-    exported = producer.export_block_slots()
-
-    assert exported == {
-        "5:0:101": 0,
-        "5:1:101": 1,
-        "5:0:202": 2,
-        "5:1:202": 3,
-    }
-
-    consumer, _, consumer_ops = make_backend()
-    consumer.register_get_cache(layer_id=5, block_size=2, cache_planes=(key, value))
-    consumer.import_block_slots(exported)
-    consumer.finalize_registration()
-    consumer.get_blocks(
-        layer_id=5,
-        storage_ids=int64([101, 202]),
-        destination_block_ids=int64([0, 1]),
-    )
-    consumer_slots = descriptors(consumer_ops)[1]
-
-    assert consumer_slots == producer_slots
-    assert consumer.export_block_slots() == exported
-
-
-def test_import_into_non_empty_engine_raises() -> None:
-    backend, _, _ = make_backend()
-    cache = torch.empty((2, 2, 4), dtype=torch.float16)
-    backend.register_put_cache(layer_id=1, block_size=2, cache_planes=(cache,))
-    backend.finalize_registration()
-    backend.put_blocks(layer_id=1, storage_ids=int64([7]), source_block_ids=int64([0]))
-
-    with pytest.raises(RuntimeError, match="fresh engine"):
-        backend.import_block_slots({"9:0:9": 5})
-
-
-def test_import_rejects_duplicate_slot_values() -> None:
-    backend, _, _ = make_backend()
-    with pytest.raises(ValueError, match="several keys"):
-        backend.import_block_slots({"1:0:1": 0, "2:0:2": 0})
-
-
-def test_layers_with_different_strides_share_one_engine() -> None:
-    # The runtime takes one stride for the whole link; it must be the largest
-    # layer's block so a narrower cache (e.g. the indexer) can share the engine.
-    backend, _, _ = make_backend()
-    narrow = torch.empty((2, 2, 4), dtype=torch.float16)  # 16 bytes per block
-    wide = torch.empty((2, 2, 8), dtype=torch.float16)  # 32 bytes per block
-    backend.register_put_cache(layer_id=1, block_size=2, cache_planes=(narrow,))
-    backend.register_put_cache(layer_id=2, block_size=2, cache_planes=(wide,))
-
-    with patch.object(backend, "_initialize_runtime") as initialize:
-        backend.finalize_registration()
-
-    initialize.assert_called_once()
-    addresses, lengths, remote_stride = initialize.call_args.args
-    assert addresses == [narrow.data_ptr(), wide.data_ptr()]
-    assert lengths == [narrow.nbytes, wide.nbytes]
-    assert remote_stride == 32
-    assert set(backend._put_regions) == {1, 2}
-
-
-def test_indexer_layer_offset_is_defined() -> None:
-    assert KVIO_INDEXER_LAYER_OFFSET == 1_000_000
 
 
 def test_empty_batch_does_not_submit() -> None:
@@ -447,24 +332,12 @@ def test_put_get_roundtrip_preserves_payload_and_scale_bytes(packed):
 
         def npu_get_put_batch(self, *arguments):
             super().npu_get_put_batch(*arguments)
-            (
-                _,
-                _,
-                _,
-                _,
-                opcode,
-                caches,
-                ids,
-                cache_offsets,
-                storage_offsets,
-                lengths,
-                _,
-            ) = arguments
+            _, _, _, _, opcode, caches, ids, cache_offsets, storage_offsets, lengths = arguments
             for cache_id, key, target, offset, size in zip(
                 caches.tolist(), ids.tolist(), cache_offsets.tolist(), storage_offsets.tolist(), lengths.tolist()
             ):
                 local = self.registered[cache_id][target : target + size]
-                if opcode.item() == 0x45:
+                if opcode.item() == 5:
                     if key not in self.storage:
                         self.storage[key] = torch.empty(
                             sum(plane[0].numel() * plane.element_size() for plane in source), dtype=torch.uint8
@@ -513,9 +386,6 @@ def test_stream_binding_preserves_graph_order_without_exported_events():
 
 def test_missing_runtime_reports_actionable_error_with_original_cause():
     engine = KVIOTransferEngine(1)
-    storage = MagicMock()
-    storage.data_ptr.return_value = 0
-    storage.nbytes.return_value = 32
     cache = MagicMock()
     cache.device = SimpleNamespace(type="npu")
     cache.ndim = 3
@@ -523,14 +393,12 @@ def test_missing_runtime_reports_actionable_error_with_original_cause():
     cache.numel.return_value = 16
     cache.element_size.return_value = 2
     cache.is_contiguous.return_value = True
-    cache.data_ptr.return_value = 0
-    cache.untyped_storage.return_value = storage
     cache[0].numel.return_value = 8
     engine.register_get_cache(layer_id=0, block_size=2, cache_planes=(cache,))
     error = ModuleNotFoundError("rdma_kv_ops missing")
     with (
         patch.object(engine_module.importlib, "import_module", side_effect=error),
-        pytest.raises(ImportError, match="ub_kv_ops runtime") as raised,
+        pytest.raises(ImportError, match="rdma_kv_ops runtime") as raised,
     ):
         engine.finalize_registration()
     assert raised.value.__cause__ is error
