@@ -1348,6 +1348,7 @@ class SparseKVOffloadManager:
             return
         from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
 
+        num_decodes = min(common.num_decodes, sampled_token_ids.shape[0])
         commit_completed_tail_blocks(
             self.tail_addresses,
             self.tail_tags,
@@ -1357,7 +1358,7 @@ class SparseKVOffloadManager:
             self.tail_host_blocks,
             self.tail_confirmed,
             sampled_token_ids,
-            common.num_decodes,
+            num_decodes,
             self.topk_buffers_k[0],
             self.topk_buffers_v[0].shape[-1],
             self.block_size,

@@ -13,6 +13,9 @@ import torch
 
 from vllm_ascend.ops.urma_gather import RemotePlane, UrmaGatherPool
 
+_SNAPSHOT_STAGING_BYTES = 8 * 1024 * 1024
+_URMA_WRITE = 0x45
+
 
 class UrmaModelStorage:
     def __init__(self, manager, caches):
@@ -47,6 +50,10 @@ class UrmaModelStorage:
                 if manager.tp_rank == 0 and tensor is not None and tensor.numel():
                     self.source_ids[(layer, plane)] = len(regions)
                     regions.append(tensor)
+        self.snapshot_staging_id = None
+        if not manager.sparse_kv_offload_config.keep_device_kv_cache:
+            self.snapshot_staging_id = len(regions)
+            regions.append(torch.empty(_SNAPSHOT_STAGING_BYTES, dtype=torch.uint8, device=regions[0].device))
         if manager.tp_size > 1:
             layout = [(row[1], row[2], row[3]) for row in geometry]
             layouts = [None] * manager.tp_size
@@ -132,6 +139,46 @@ class UrmaModelStorage:
         if self.prefetch_pool is not None:
             error = self.pool.workspace[7]
             error.copy_(torch.where(error != 0, error, self.prefetch_pool.workspace[7]))
+
+    def put_snapshot_blocks(self, layer, plane, block_ids, payload):
+        """Restore complete prompt blocks before publishing the request to Decode."""
+        if self.snapshot_staging_id is None:
+            raise RuntimeError("Snapshot ingress requires a Decode-only URMA arena")
+        remote = self.remote[layer, plane]
+        staging = self.pool.regions[self.snapshot_staging_id]
+        blocks = len(block_ids)
+        if not blocks or payload.device.type != "cpu" or not payload.is_contiguous():
+            raise ValueError("Snapshot PUT requires contiguous CPU blocks")
+        payload = payload.view(torch.uint8).reshape(blocks, -1)
+        block_bytes = payload.shape[1]
+        if (
+            block_bytes <= 0
+            or block_bytes > staging.numel()
+            or len(set(block_ids)) != blocks
+            or min(block_ids) <= 0
+            or max(block_ids) >= remote.pages
+        ):
+            raise ValueError("Invalid URMA snapshot block range or size")
+
+        batch_size = min(staging.numel() // block_bytes, self.ws.mr_ids.numel())
+        # A synchronous pool check makes the staging buffer reusable and
+        # prevents the connector from publishing a failed remote write.
+        for start in range(0, blocks, batch_size):
+            stop = min(start + batch_size, blocks)
+            count = stop - start
+            with self.pool.transaction():
+                staging[: count * block_bytes].copy_(payload[start:stop].reshape(-1))
+                self.ws.io_nums[0].fill_(count)
+                self.ws.io_nums[1].zero_()
+                self.ws.error_code.zero_()
+                self.ws.mr_ids[:count].fill_(self.snapshot_staging_id)
+                offsets = torch.arange(count, dtype=torch.int64) * block_bytes
+                self.ws.mr_offsets[:count].copy_(offsets)
+                self.ws.block_lengths[:count].fill_(block_bytes)
+                destinations = torch.tensor(block_ids[start:stop], dtype=torch.int64) * block_bytes + remote.offset
+                self.ws.remote_offsets[:count].copy_(destinations)
+                self.pool.transfer(_URMA_WRITE)
+                self.pool.check()
 
     def __call__(
         self, query, membership, prefix, table, key, value, host_key, host_value, ready, page_size, control, cores
@@ -229,7 +276,10 @@ class UrmaModelStorage:
         from vllm_ascend.ops.triton.kvio_writeback import commit_writeback, plan_writeback, validate_writeback
 
         m = self.manager
-        if metadata.num_decodes:
+        # Graph metadata counts padded request rows. The sampler only returns
+        # actual request rows, in the same decode-first order.
+        num_decodes = min(metadata.num_decodes, sampled.shape[0]) if metadata.num_decodes else 0
+        if num_decodes:
             with self.pool.transaction():
                 plan_writeback(
                     self.geometry,
@@ -245,7 +295,7 @@ class UrmaModelStorage:
                     m.npu_pool_capacity,
                     m.num_layers,
                     m.block_size,
-                    metadata.num_decodes,
+                    num_decodes,
                 )
                 validate_writeback(
                     self.snapshot,

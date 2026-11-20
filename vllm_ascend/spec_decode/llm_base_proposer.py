@@ -2088,13 +2088,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # For data integrity when async scheduling, we shouldn't use in place
         # operations in case they are modified in next step's `prepare_input`
         # of main model.
-        # Increment the sequence lengths.
-        if advance_draft_positions:
-            common_attn_metadata.seq_lens[:batch_size] += 1
-        # For the requests that exceed the max model length, we set the
-        # sequence length to 1 to minimize their overheads in attention.
-        exceeds_mask = common_attn_metadata.seq_lens[:batch_size] > self.max_model_len
-        common_attn_metadata.seq_lens[:batch_size].masked_fill_(exceeds_mask, 1)
+        # Padded verification retains rejected lanes in seq_lens, but MTP
+        # positions select the last sampled lane before advancing. Sparse tail
+        # preparation and attention must use the same prefix as the KV slots.
+        if positions_fused and self.method == "mtp":
+            common_attn_metadata.seq_lens[:batch_size].copy_(clamped_positions + 1)
+        else:
+            if advance_draft_positions:
+                common_attn_metadata.seq_lens[:batch_size] += 1
+            # Use a single-token sequence when drafting beyond the model limit.
+            exceeds_mask = common_attn_metadata.seq_lens[:batch_size] > self.max_model_len
+            common_attn_metadata.seq_lens[:batch_size].masked_fill_(exceeds_mask, 1)
         if common_attn_metadata.seq_lens_cpu is not None:
             if advance_draft_positions:
                 common_attn_metadata.seq_lens_cpu[:batch_size] = common_attn_metadata.seq_lens_cpu[:batch_size] + 1

@@ -147,6 +147,8 @@ class SfaPDConsumerReqMeta:
     req_id: str
     main_block_ids: list[int]
     indexer_block_ids: list[int]
+    snapshot_digest: str | None = None
+    prompt_tokens: int = 0
 
 
 class SfaPDConsumerMetadata(KVConnectorMetadata):
@@ -158,12 +160,16 @@ class SfaPDConsumerMetadata(KVConnectorMetadata):
         request_id: str,
         main_block_ids: list[int],
         indexer_block_ids: list[int],
+        snapshot_digest: str | None = None,
+        prompt_tokens: int = 0,
     ) -> None:
         self.requests.append(
             SfaPDConsumerReqMeta(
                 req_id=request_id,
                 main_block_ids=list(main_block_ids),
                 indexer_block_ids=list(indexer_block_ids),
+                snapshot_digest=snapshot_digest,
+                prompt_tokens=prompt_tokens,
             )
         )
 

@@ -12,6 +12,8 @@ P (``kv_producer``): build metadata for layer-wise READ_READY notifications.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -272,6 +274,8 @@ class SFAPDRD2HScheduler:
         # time, forwarded to the worker via build_connector_meta, and dropped
         # when the request finishes (vLLM owns the blocks themselves).
         self._request_trackers: dict[str, tuple[list[int], list[int]]] = {}
+        self._snapshot_requests: dict[str, tuple[str, int]] = {}
+        self._snapshot_mode = bool((vllm_config.kv_transfer_config.kv_connector_extra_config or {}).get("snapshot_dir"))
         # req_ids awaiting their first build_connector_meta seed (so the worker
         # can build request_map for get_finished even while async-waiting KV).
         self._reqs_need_recv: set[str] = set()
@@ -316,6 +320,19 @@ class SFAPDRD2HScheduler:
         indexer_block_ids = list(block_ids_by_group[self.indexer_group_idx])
         self._request_trackers[request.request_id] = (main_block_ids, indexer_block_ids)
         self._reqs_need_recv.add(request.request_id)
+
+        if self._snapshot_mode:
+            tokens = request.prompt_token_ids
+            if (
+                num_external_tokens != len(tokens)
+                or any(len(tokens) % size for size in self.block_size)
+                or params.get("metaserver") is not None
+            ):
+                raise ValueError("SFA snapshots require a full, block-aligned prompt and a local snapshot source")
+            digest = hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest()
+            self._snapshot_requests[request.request_id] = (digest, len(tokens))
+            params["do_remote_prefill"] = False
+            return
 
         # Notify P via the metaserver rendezvous that D is ready to pull this
         # request. D does NOT send its block ids to P — D keeps them (passed to
@@ -367,7 +384,11 @@ class SFAPDRD2HScheduler:
             if tracker is None:
                 continue
             main_block_ids, indexer_block_ids = tracker
-            meta.add_request(req_id, main_block_ids, indexer_block_ids)
+            snapshot = self._snapshot_requests.pop(req_id, None)
+            if snapshot is None:
+                meta.add_request(req_id, main_block_ids, indexer_block_ids)
+            else:
+                meta.add_request(req_id, main_block_ids, indexer_block_ids, *snapshot)
         self._reqs_need_recv.clear()
         return meta
 
@@ -381,6 +402,7 @@ class SFAPDRD2HScheduler:
     ) -> tuple[bool, dict[str, Any] | None]:
         # vLLM owns the block lifecycle; the connector only drops its lookup.
         self._request_trackers.pop(request.request_id, None)
+        self._snapshot_requests.pop(request.request_id, None)
         self._reqs_need_recv.discard(request.request_id)
         with self._metaserver_lock:
             self._cancelled_metaserver_requests.add(request.request_id)

@@ -962,6 +962,7 @@ def test_consumer_scheduler_closes_remote_prefill_before_rendezvous():
         )
     )
     scheduler._request_trackers = {}
+    scheduler._snapshot_mode = False
     scheduler._reqs_need_recv = set()
     scheduler._metaserver_lock = threading.Lock()
     scheduler._cancelled_metaserver_requests = set()
@@ -982,6 +983,31 @@ def test_consumer_scheduler_closes_remote_prefill_before_rendezvous():
 
     assert params["do_remote_prefill"] is False
     scheduler._submit_metaserver_request.assert_called_once()
+
+
+def test_consumer_scheduler_records_snapshot_prompt_and_blocks():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler.block_size = [2, 2]
+    scheduler._request_trackers = {}
+    scheduler._snapshot_mode = True
+    scheduler._snapshot_requests = {}
+    scheduler._reqs_need_recv = set()
+    request = SimpleNamespace(
+        request_id="snapshot", kv_transfer_params={"do_remote_prefill": True}, prompt_token_ids=[1, 2, 3, 4]
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([2, 3], [4, 5])
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=4)
+    metadata = scheduler.build_connector_meta(None)
+    (restored,) = metadata.requests
+    assert restored.main_block_ids == [2, 3]
+    assert restored.indexer_block_ids == [4, 5]
+    assert restored.prompt_tokens == 4
+    assert len(restored.snapshot_digest) == 64
+    assert not request.kv_transfer_params["do_remote_prefill"]
+    assert not scheduler.build_connector_meta(None).requests
 
 
 def test_metaserver_treats_legacy_http_error_as_delivered():
@@ -1115,7 +1141,7 @@ def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expecte
         num_blocks=8,
     )
     vllm_config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_port=kv_port, engine_id="d0"),
+        kv_transfer_config=SimpleNamespace(kv_port=kv_port, engine_id="d0", kv_connector_extra_config={}),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
             data_parallel_rank=dp_rank,

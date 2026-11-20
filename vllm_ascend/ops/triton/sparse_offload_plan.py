@@ -397,7 +397,7 @@ def store_current(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["MR", "REMOTE"])
 def _prepare_tail_pages(
     cache,
     host_address,
@@ -423,8 +423,8 @@ def _prepare_tail_pages(
     NATIVE: tl.constexpr,
     DIRECT: tl.constexpr,
     TASKS: tl.constexpr,
-    MR: tl.constexpr,
-    REMOTE: tl.constexpr,
+    MR,
+    REMOTE,
     BYTES: tl.constexpr,
     CAPACITY: tl.constexpr,
     HOST_PAGES: tl.constexpr,

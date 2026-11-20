@@ -78,6 +78,7 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
     sourcev = [torch.zeros(8, 4, 1, vdim, dtype=torch.uint8) for _ in range(2)]
     m = SimpleNamespace(
         sparse_kv_offload_config=SimpleNamespace(
+            keep_device_kv_cache=True,
             urma_config=dict(
                 library="lib",
                 kernel="kernel",
@@ -85,7 +86,7 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
                 device_names={"7": "physical7"},
                 completion_interval=4,
                 max_inflight=64,
-            )
+            ),
         ),
         offload_layer_names=["a", "b"],
         topk_buffers_k=keys,
@@ -249,3 +250,58 @@ def test_tail_wrapper_uses_byte_view_for_packed_payload(monkeypatch, dtype):
     assert (
         actual.shape == cache.shape and actual.numel() * actual.element_size() == cache.numel() * cache.element_size()
     )
+
+
+def test_restore_snapshot_uses_assigned_remote_blocks(api):
+    storage = api.UrmaModelStorage.__new__(api.UrmaModelStorage)
+    storage.snapshot_staging_id = 0
+    storage.remote = {(2, 0): api.RemotePlane(1000, 16)}
+    staging = torch.empty(8, dtype=torch.uint8)
+    storage.pool = api.UrmaGatherPool([staging], max_io=4)
+    count, ids, offsets, lengths, remote, error, *_ = storage.pool.workspace
+    storage.ws = SimpleNamespace(
+        io_nums=count, mr_ids=ids, mr_offsets=offsets, block_lengths=lengths, remote_offsets=remote, error_code=error
+    )
+    sent = []
+
+    def transfer(opcode):
+        sent.append((opcode, remote[: count[0]].tolist(), staging[: count[0] * 4].tolist()))
+
+    storage.pool.transfer = transfer
+    storage.put_snapshot_blocks(2, 0, [6, 3, 7], torch.arange(12, dtype=torch.uint8).reshape(3, 4))
+    assert sent == [(0x45, [1024, 1012], list(range(8))), (0x45, [1028], list(range(8, 12)))]
+    with pytest.raises(ValueError, match="block range"):
+        storage.put_snapshot_blocks(2, 0, [1, 1], torch.zeros((2, 4), dtype=torch.uint8))
+
+
+def test_writeback_ignores_graph_padding(api, monkeypatch):
+    storage = api.UrmaModelStorage.__new__(api.UrmaModelStorage)
+    storage.manager = SimpleNamespace(
+        tail_tags=None,
+        tail_valid=None,
+        tail_dirty=None,
+        tail_request_pools=None,
+        tail_host_blocks=None,
+        tail_confirmed=None,
+        npu_pool_capacity=16,
+        num_layers=1,
+        block_size=128,
+        tp_rank=0,
+    )
+    storage.geometry = storage.snapshot = storage.ws = storage.counters = None
+    storage.pool = api.UrmaGatherPool([torch.zeros(1)], max_io=2)
+    storage._agree = lambda: None
+    rows = []
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.triton.kvio_writeback",
+        SimpleNamespace(
+            plan_writeback=lambda *args: rows.append(args[-1]),
+            validate_writeback=lambda *args: None,
+            commit_writeback=lambda *args, **kwargs: None,
+        ),
+    )
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: SimpleNamespace(record_event=lambda: None), raising=False)
+    storage.writeback(SimpleNamespace(num_decodes=16), torch.zeros((1, 4), dtype=torch.int32))
+    assert rows == [1]
+    assert storage.pool.transfers == [0x45]

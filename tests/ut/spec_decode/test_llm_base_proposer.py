@@ -74,6 +74,61 @@ def test_fused_draft_positions_preserve_source_dtype(backend, source_dtype):
     )
 
 
+@pytest.mark.parametrize("fused", [True, False])
+def test_sparse_mtp_followup_aligns_sequence_lengths_with_selected_slots(fused):
+    proposer = AscendSpecDecodeBaseProposer.__new__(AscendSpecDecodeBaseProposer)
+    proposer.method = "mtp"
+    proposer.runner = SimpleNamespace(sparse_kv_offload_enabled=True)
+    proposer.uses_mrope = False
+    proposer.has_gdn = False
+    proposer.use_compress = False
+    proposer.sliding_window = None
+    proposer.block_size = 128
+    proposer.max_model_len = 67584
+    proposer.arange = torch.arange(9)
+    proposer.token_arange_np = proposer.arange.numpy()
+    proposer.slot_mapping_group = [None] + [torch.empty(8, dtype=torch.int32) for _ in range(2)]
+    proposer.seq_lens_group = [None] + [torch.empty(8, dtype=torch.int32) for _ in range(2)]
+    proposer.query_start_loc_group = [None] + [torch.empty(9, dtype=torch.int32) for _ in range(2)]
+
+    def prepare_fused_positions(common, source, output, tokens, draft_index, **kwargs):
+        if not fused:
+            return None
+        source.add_(1)
+        result = torch.empty_like(common.positions, dtype=source.dtype)
+        result[: source.numel()] = source.masked_fill(source >= proposer.max_model_len, 0)
+        return result
+
+    proposer._fuse_offload_positions = prepare_fused_positions
+    builder = MagicMock()
+    attn_group = SimpleNamespace(get_metadata_builder=lambda: builder)
+    verify_lengths = torch.tensor([67328, 67328, 67328, 67328, 67584], dtype=torch.int32)
+    common = SimpleNamespace(
+        positions=torch.zeros(8, dtype=torch.int64),
+        seq_lens=verify_lengths,
+        seq_lens_cpu=verify_lengths.clone(),
+        _seq_lens_cpu=verify_lengths.clone(),
+        num_computed_tokens_cpu=None,
+        block_table_tensor=torch.arange(529, dtype=torch.int32).repeat(5, 1),
+    )
+    selected_positions = torch.tensor([67324, 67325, 67326, 67327, 67583], dtype=torch.int32)
+
+    for draft_index, fused_lengths in (
+        (1, [67326, 67327, 67328, 67329, 1]),
+        (2, [67327, 67328, 67329, 67330, 1]),
+    ):
+        common, _ = proposer.attn_update_stack_num_spec_norm(
+            draft_index, common, 5, 8, selected_positions, CUDAGraphMode.NONE, attn_group=attn_group
+        )
+        old_lengths = [67328 + draft_index] * 4 + [draft_index]
+        assert common.seq_lens.tolist() == (fused_lengths if fused else old_lengths)
+        assert common.seq_lens_cpu.tolist() == old_lengths
+        assert common._seq_lens_cpu.tolist() == old_lengths
+        if fused:
+            assert (common.positions[:5] + 1).tolist() == fused_lengths
+    assert verify_lengths.tolist() == [67328, 67328, 67328, 67328, 67584]
+
+
 def test_query_start_loc_arange_expands_to_required_capacity():
     proposer = AscendSpecDecodeBaseProposer.__new__(AscendSpecDecodeBaseProposer)
     proposer.max_batch_size = 2

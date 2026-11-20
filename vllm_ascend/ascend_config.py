@@ -1506,10 +1506,6 @@ class SparseKVOffloadConfig:
         if self.transfer_backend == "urma_fused":
             if self.attention_backend != "gather_sfa" or self.lookup_backend != "turbo_lookup":
                 raise ValueError("urma_fused requires gather_sfa and turbo_lookup")
-            if not self.keep_device_kv_cache:
-                raise ValueError(
-                    "urma_fused currently requires colocated prefill; PD snapshot ingress is not connected"
-                )
             required = {"library", "kernel", "endpoint", "device_names"}
             if not required.issubset(self.urma_config):
                 raise ValueError("urma_config requires library, kernel, endpoint and explicit physical device_names")
@@ -1542,6 +1538,25 @@ class SparseKVOffloadConfig:
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
+
+        transfer = vllm_config.kv_transfer_config
+        snapshot_dir = (transfer.kv_connector_extra_config or {}).get("snapshot_dir") if transfer else None
+        if snapshot_dir is not None:
+            if (
+                not isinstance(snapshot_dir, str)
+                or not snapshot_dir
+                or transfer.kv_connector != "SfaRemoteD2HConnector"
+                or transfer.kv_role != "kv_consumer"
+                or self.keep_device_kv_cache
+                or vllm_config.parallel_config.tensor_parallel_size != 1
+                or vllm_config.cache_config.enable_prefix_caching
+            ):
+                raise ValueError(
+                    "SFA snapshot replay requires a snapshot directory, SfaRemoteD2HConnector in consumer mode, "
+                    "TP1, and device main KV and prefix caching disabled"
+                )
+        elif self.transfer_backend == "urma_fused" and not self.keep_device_kv_cache:
+            raise ValueError("urma_fused without device main KV requires SFA snapshot replay")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:

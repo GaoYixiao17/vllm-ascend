@@ -346,3 +346,22 @@ For multi-node deployment, advertise reachable addresses instead of
 - Layerwise buffer reuse cannot currently be combined with
   `MooncakeLayerwiseConnector` because per-buffer transfer completion gating is
   not yet implemented. Support is planned in a follow-up update.
+
+### Replay a Prefill snapshot on a Decode worker
+
+For offline Decode benchmarks, configure the `SfaRemoteD2HConnector` as
+`kv_consumer` and provide `snapshot_dir` in `kv_connector_extra_config`.
+Use TP1, disable prefix caching, and set `keep_device_kv_cache=false`.
+Submit block-aligned token IDs with `kv_transfer_params.do_remote_prefill=true`.
+The worker selects the snapshot using the SHA-256 of the compact JSON token-ID
+array. Use a trusted snapshot directory with a `complete` marker per prompt
+digest and a `rank0/manifest.json` recording the prompt digest, model, page
+layout, component types, and layer file checksums. Each layer file carries the
+packed main KV and its indexer and scale tensors where present.
+
+The worker restores each snapshot into the main and indexer blocks allocated by
+the scheduler. With `transfer_backend=urma_fused`, the main blocks are written
+to the configured remote arena before Decode can consume them. With MemFabric,
+the main blocks are written to its mapped host pool. This fixture exercises the
+Decode path using real Prefill data. Snapshot preparation and restoration happen
+before the steady-state measurement.
