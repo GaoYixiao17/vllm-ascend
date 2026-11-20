@@ -1,5 +1,6 @@
 import typing
 from dataclasses import dataclass
+from math import gcd
 from zlib import adler32
 
 import numpy as np
@@ -52,6 +53,8 @@ from vllm_ascend.utils import AscendDeviceType, enable_sparse_kv_offload_custom_
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
 # Packed C8 stores the complete main KV row in K and uses an empty V tensor.
 # Sparse LI C8 indexer caches remain device-resident and are registered separately.
+_MEMFABRIC_COPY_ALIGNMENT_BYTES = 32
+
 OFFLOAD_KV_CACHE_TUPLE_LEN = 6
 OFFLOAD_K_CACHE_NPU_INDEX = 0
 OFFLOAD_V_CACHE_NPU_INDEX = 1
@@ -1309,6 +1312,7 @@ class SparseKVOffloadManager:
                     self.tail_host_blocks,
                     self.block_size,
                     layer_name == self.offload_layer_names[0],
+                    host_address=self.tail_addresses[plane + 2, layer : layer + 1],
                 )
 
     def writeback_completed_blocks(self, common, sampled_token_ids) -> None:
@@ -1657,11 +1661,27 @@ class SparseKVOffloadManager:
         capacity = host_cache.numel() // row_bytes
         if capacity <= 0:
             raise ValueError("Packed C8 Prefill cache is empty")
+        # SparseCopy requires aligned addresses and lengths. Packed C8 has
+        # 656-byte rows, so copy adjacent selected pairs together. An unselected
+        # neighbor may contain accepted Decode history absent from the main HBM
+        # cache; never overwrite it just to align a Prefill transfer.
+        copy_rows = _MEMFABRIC_COPY_ALIGNMENT_BYTES // gcd(row_bytes, _MEMFABRIC_COPY_ALIGNMENT_BYTES)
         valid = (slots >= 0) & (slots < capacity)
-        offsets = slots.clamp(0, capacity - 1) * row_bytes
+        safe_slots = slots.clamp(0, capacity - 1)
+        bulk = valid
+        partial = torch.zeros_like(valid)
+        if copy_rows != 1:
+            paired = torch.zeros_like(valid)
+            if copy_rows == 2 and count > 1:
+                neighbors = valid[1:] & valid[:-1] & ((safe_slots[1:] ^ safe_slots[:-1]) == 1)
+                paired[1:] |= neighbors
+                paired[:-1] |= neighbors
+            bulk = valid & paired & (safe_slots % copy_rows == 0)
+            partial = valid & ~paired
+        offsets = (safe_slots // copy_rows) * (copy_rows * row_bytes)
         self.d2h_src_ptrs_npu[:count].copy_(offsets + device_cache.data_ptr())
         self.d2h_dst_ptrs_npu[:count].copy_(offsets + host_cache.data_ptr())
-        self.d2h_lengths_npu[:count].fill_(row_bytes).masked_fill_(~valid, 0)
+        self.d2h_lengths_npu[:count].fill_(copy_rows * row_bytes).masked_fill_(~bulk, 0)
         self.d2h_size_npu.fill_(count)
         result = self.offload.sparse_copy(
             self.d2h_src_ptrs_npu,
@@ -1672,6 +1692,16 @@ class SparseKVOffloadManager:
         )
         if result not in (None, 0):
             raise RuntimeError(f"memfabric packed C8 D2H failed with result={result}")
+        if copy_rows != 1:
+            boundary_slots = slots[partial]
+            if boundary_slots.numel():
+                # Colocated Prefill only: use an exact-byte Host copy for the
+                # few unpaired boundary rows unsupported by SparseCopy. Main
+                # Decode and fully paired transfers remain on their native path.
+                source_rows = device_cache.view(torch.int8).view(-1, row_bytes)
+                host_rows = host_cache.view(torch.int8).view(-1, row_bytes)
+                payload = source_rows.index_select(0, boundary_slots).cpu()
+                host_rows.index_copy_(0, boundary_slots.cpu(), payload)
 
     def onload_topk_kv(
         self,

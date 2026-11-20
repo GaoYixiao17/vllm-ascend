@@ -410,3 +410,152 @@ our unused exporter was also stopped. Evidence: `urma/service.log`,
 `urma/guard-result.json`, `stopped-resource-change.json` and the resident monitor
 files. Starting a later retry requires a fresh endpoint/exporter and another
 idle/memory check; do not reuse the stopped exporter's registration.
+
+## 2026-11-18: both backends on node03
+
+The user moved both fused UBC and MemFabric to **node03**, sequentially on
+physical cards 0–7 in the existing Docker `kvio-test`. The node05 waiting gate
+was cancelled; it has no active experiment. No new container was created.
+A fresh one-minute preflight (five samples, 15-second intervals) found zero
+utilization on all eight node03 cards and at least 91.34 GiB free per card.
+
+The shared frozen package and run metadata are under:
+
+```text
+/mnt/sfs_turbo/kvio/experiments/ubc-fuse-20261117/model10l/node03-ubc-node05-mf-20261118-003138/
+```
+
+Despite the historical directory name, the current `run-context.json` places
+both cases on node03. The active run directory is `node03-retry2/`, containing
+`host-driver.py`, `supervise.py`, `client.py`, `urma/launch.sh` and
+`memfabric/launch.sh`. Node IP is `192.168.0.214`; interface `enp39s0f3`, API
+port 19025, HCCL base 63520, vLLM ports 61520/61530. Both launchers retain TP8,
+EP8, 10 layers, 64K input, 128 output, MTP3, main Decode Graph, two warmups,
+one formal round, 1024-token Prefill chunks, HCCL buffer 128 MiB, 540 KV blocks,
+explicit 640 MiB KV budget and `multistream_overlap_shared_expert=true`.
+Turbo Lookup is the default and is explicitly selected in both launchers.
+UBC uses `gather_sfa`; MemFabric uses the direct `sfa_offload` C8 kernel.
+The MemFabric 1.3 CANN 9.1 SDK and the two-directory OPP union described above
+are required. The package working directory must be the frozen `runtime/`.
+
+From node03, with idle cards and no experiment still running, reproduce
+MemFabric using the existing container:
+
+```bash
+R=/mnt/sfs_turbo/kvio/experiments/ubc-fuse-20261117/model10l/node03-ubc-node05-mf-20261118-003138/node03-retry2
+python "$R/host-driver.py" "$R" memfabric
+```
+
+Archive the previous case logs before a retry. The driver checks free memory
+and utilization before starting. During execution it monitors NPU device-file
+owners with `fuser`, stopping only its own API/client groups if a new external
+owner appears. Do not poll `npu-smi` every second while Prefill kernels run:
+on node03 a query blocked beyond the old six-second monitor TTL, producing a
+false resource-stop in the earlier `node03/` attempt. The resident monitoring
+method and its samples are recorded in the active directory.
+
+UBC initialization exposed an FP8 tail-clear compilation error: Triton cannot
+store an integer zero through an FP8 pointer. `prepare_tail_pages` now passes
+an INT8 byte view for one-byte caches, preserving the complete packed C8
+payload, pointer and strides. Its BF16/INT8/FP8 regressions pass; the related
+CPU suite reports **373 passed** in `model10l/fp8-tail-cpu.log`. UBC then passed
+Decode Graph capture, accepted its first 64K request, but produced no token
+for more than eight minutes. TP0/TP7 host stacks waited on the shared-expert
+`router_output_ready` event. This is a stall observation, not proof of a
+transport failure. Our service was stopped, with stacks and `stall-note.txt`
+retained under `node03-retry2/`.
+
+UBC exporters from interrupted live Prefill are quarantined with their remote
+registrations retained (ports 29991 and 29992). Do not reuse those endpoints
+or free their memory without proving in-flight DMA retirement. A further UBC
+retry needs a fresh exporter, endpoint and port; update `host-driver.py` and
+`urma/launch.sh` together. These quarantine records are in `node03/` and
+`node03-retry2/`. MemFabric does not use either exporter.
+
+MemFabric initially failed Graph initialization because the C++ offload
+adapter and Meta dispatch recognized packed INT8 but not FP8. Both now route
+`float8_e4m3fn` to the existing C8 specialization without changing its dtype.
+The real compiled extension passes all **8 native Meta tests** (INT8/FP8,
+compact/full plans, output padding) in `model10l/fp8-sfa-meta.log`. A subsequent
+model attempt exposed one more INT8-only check in the inner C8 adapter; that
+check now also accepts FP8. The rebuilt final extension passes 17 native Meta
+and tail-layout regressions in `model10l/fp8-final-regression.log`. Its SHA-256
+is `8e7d0ce9a61d76a8e1ca8debecb6f0481ab13de21a82c585413d35fd53e9f9aa`.
+The model retry with this final extension passed the FP8 adapter checks but
+failed to find `aclnnSfaOffloadC8`. Inspection showed the previous selective
+OPP package did not contain this operator. Select **`sfa_offload`**, the
+parent directory, rather than only `sfa_offload_c8`/`sfa_offload_c16`: the
+attention CMake filter visits parent directories before their children.
+A private replacement was successfully built in `opp-build-c8/` with the
+parent selection and installed into `opp-c8/`. Both C8 ACLNN symbols were
+verified by actually loading its shared library. The MemFabric launcher
+prepends `opp-c8/vendors/custom_transformer` to the earlier two-directory
+OPP union. The build script/log and installer log are in
+`model10l/build-opp-c8.sh`, `model10l/build-opp-c8.log` and
+`model10l/install-opp-c8.log`. Set `CMAKE_BUILD_PARALLEL_LEVEL=8` for the
+nested dependency build as well as `--parallel 8` for the outer build.
+No global CANN files were replaced.
+
+The next attempt exposed a capture-time Host-to-device copy in mapped
+tail-page preparation. The manager now passes a one-element view of its
+existing `tail_addresses[plane + 2]` device row instead of allocating and
+copying an address tensor during Graph capture. Packed C8 skips its empty
+V plane; C16 independently uses the correct K/V address rows. All 28 tests
+in the manager/tail-layout regression run pass (`model10l/tail-address-cpu.log`).
+The latest node03 MemFabric retry includes this fix and the private C8 OPP. MemFabric acceptance is now complete as recorded below. UBC model Decode
+and its direct performance comparison remain pending; failed attempts are
+excluded.
+
+The private full binding is built in `binding-build-fp8/`; build logs are
+`model10l/build-binding-fp8*.log`. It is installed only into the experiment
+source/frozen package, with no global package replacement. Native Meta
+regression command, after sourcing the CANN environment and using the source
+working directory:
+
+```bash
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_sfa_offload_meta.py
+```
+
+
+### Node03 MemFabric: completed final implementation
+
+The final model run completed two warmups and **one formal round**. The exact
+result is `model10l/node03-memfabric-final.json`; per-request token IDs, SSE
+events, usage and MTP counters are in `node03-retry2/memfabric/round-1.json`.
+
+| Metric | Final formal round |
+| --- | --- |
+| Input / output | 65,536 / 128 tokens |
+| TTFT | 3.907072 s |
+| Client TPOT | 29.113069 ms/token |
+| Repeatability | Both warmups and formal round agree |
+| HBM reference | All 128 output token IDs match |
+
+The HBM token reference is from node04; it is not a same-node performance
+baseline. No fused-UBC speedup can be claimed because that case has not
+completed model Decode. The final MemFabric run keeps TP8/EP8, MTP3, main
+Decode Graph, Turbo Lookup and shared-expert multistream enabled. The guard
+reports `client exited 0`; our API/client groups exited normally and the
+original container remains available.
+
+The Prefill error before this run was identified in the worker's CANN log as
+`OffloadSparseCopyOps_0`: its MTE requires 32-byte-aligned addresses and
+lengths, while one packed C8 row is 656 bytes. The final fix sends only fully
+selected adjacent row pairs through SparseCopy. Unpaired boundary rows use
+an exact-byte Host copy during colocated Prefill, preserving unselected
+neighbor history, including history no longer authoritative in the main HBM
+cache after Decode. This fallback does not run in main Decode. Earlier
+versions and their measurements are archived under
+`memfabric/attempt-8-before-exact-boundary/` and are excluded from final stats.
+
+The final CPU suite has **35 passing regressions**, including INT8/FP8,
+negative/out-of-range padding, aligned row pairs and exact boundary writes:
+`model10l/mf-alignment-exact-cpu.log`. Actual node03 NPU tests pass for both
+INT8 and FP8 with the real MemFabric 1.3/CANN 9.1 SDK, validating 1312-byte
+aligned pair transfers and unchanged unselected neighbors. Evidence:
+`node03-retry2/memfabric-alignment-npu.json`, `probe-mf-alignment.py`,
+`probe-mf-alignment.sh` and `model10l/mf-alignment-exact-npu.log`.
+
+Ruff check/format and `git diff --check` pass for these changes. The full
+`format.sh ci` check remains unavailable because this container lacks
+`pre-commit`; the exact failure is in `model10l/format-fp8-final.log`.

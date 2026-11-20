@@ -97,3 +97,51 @@ def test_rank_arenas_are_disjoint_and_sources_registered(api, widths, rank):
             assert storage.pool.regions[storage.source_ids[layer, plane]] is source
             assert storage.by_pointer[(keys, values)[plane][layer].data_ptr()] == (layer, plane)
     assert len(storage.pool.regions) == (4 if not vdim else 8)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn, torch.bfloat16])
+def test_tail_wrapper_uses_byte_view_for_packed_payload(monkeypatch, dtype):
+    from vllm_ascend.ops.triton import sparse_offload_plan as tail_module
+
+    observed = {}
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                observed["cache"] = args[0]
+
+            return launch
+
+    monkeypatch.setattr(tail_module, "_prepare_tail_pages", Kernel())
+    cache = torch.empty((1, 16, 1, 16), dtype=dtype)
+    host = torch.empty((8, 4, 1, 16), dtype=dtype)
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        req_ids_tensor=torch.ones(1, dtype=torch.int32),
+        seq_lens=torch.ones(1, dtype=torch.int32),
+        cum_query_lens=torch.ones(1, dtype=torch.int32),
+        block_table=torch.zeros((1, 2), dtype=torch.int32),
+    )
+    state = torch.zeros(1, dtype=torch.int32)
+    tail_module.prepare_tail_pages(
+        cache,
+        host,
+        metadata,
+        state,
+        state,
+        state,
+        state,
+        state,
+        state,
+        state,
+        state,
+        4,
+        True,
+        host_address=torch.zeros(1, dtype=torch.int64),
+    )
+    actual = observed["cache"]
+    assert actual.dtype == (torch.int8 if cache.element_size() == 1 else dtype)
+    assert actual.data_ptr() == cache.data_ptr()
+    assert (
+        actual.shape == cache.shape and actual.numel() * actual.element_size() == cache.numel() * cache.element_size()
+    )

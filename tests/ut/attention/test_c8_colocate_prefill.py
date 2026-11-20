@@ -18,6 +18,7 @@ ATTENTION = "vllm_ascend.attention.sfa_kv_offload"
 def make_manager(row_bytes=16):
     manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
     manager.tp_rank = 0
+    manager.block_size = 4
     manager.max_num_tokens = 8
     manager.max_num_topk_rows = 4
     manager.token_size_bytes_k = row_bytes
@@ -42,16 +43,23 @@ def make_manager(row_bytes=16):
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_packed_prefill_preserves_bytes_and_masks_padding(dtype):
-    manager = make_manager()
-    source = torch.arange(128, dtype=torch.uint8).reshape(8, 16).view(dtype)
-    target = torch.zeros(8, 16, dtype=torch.uint8).view(dtype)
+@pytest.mark.parametrize("row_bytes", [16, 32, 656])
+def test_packed_prefill_preserves_bytes_and_masks_padding(dtype, row_bytes):
+    manager = make_manager(row_bytes)
+    source = (torch.arange(8 * row_bytes) % 256).to(torch.uint8).reshape(8, row_bytes).view(dtype)
+    target = torch.zeros(8, row_bytes, dtype=torch.uint8).view(dtype)
     slots = torch.tensor([5, -1, 2, 7, 8])
     manager._offload_packed_prefill(slots, target, source, True)
-    expected = torch.zeros(8, 16, dtype=torch.uint8)
-    expected[[5, 2, 7]] = source.view(torch.uint8)[[5, 2, 7]]
+    expected = torch.zeros(8, row_bytes, dtype=torch.uint8)
+    copied = [5, 2, 7]
+    expected[copied] = source.view(torch.uint8)[copied]
     assert torch.equal(target.view(torch.uint8), expected)
-    assert manager.d2h_lengths_npu[:5].tolist() == [16, 0, 16, 16, 0]
+    copy_bytes = row_bytes if row_bytes % 32 == 0 else 2 * row_bytes
+    expected_lengths = [copy_bytes, 0, copy_bytes, copy_bytes, 0] if row_bytes % 32 == 0 else [0] * 5
+    assert manager.d2h_lengths_npu[:5].tolist() == expected_lengths
+    live = manager.d2h_lengths_npu[:5] > 0
+    assert (manager.d2h_src_ptrs_npu[:5][live] % 32 == 0).all()
+    assert (manager.d2h_dst_ptrs_npu[:5][live] % 32 == 0).all()
     assert manager.d2h_size_npu.item() == 5
 
 
@@ -145,3 +153,13 @@ def test_native_prefill_writes_paged_packed_kv_before_offload(dtype):
         impl.exec_kv(torch.empty(2, 12), None, None, (device_cache,), slots, SimpleNamespace())
     assert torch.equal(device_cache.view(torch.uint8)[slots], packed)
     assert torch.equal(host_cache.view(torch.uint8)[slots], packed)
+
+
+def test_packed_prefill_suppresses_adjacent_duplicate_groups():
+    manager = make_manager(656)
+    source = torch.ones(8, 656, dtype=torch.int8)
+    target = torch.zeros_like(source)
+    manager._offload_packed_prefill(torch.tensor([0, 1, 2, 3, -1, 7]), target, source, True)
+    assert manager.d2h_lengths_npu[:6].tolist() == [1312, 0, 1312, 0, 0, 0]
+    assert torch.equal(target[[0, 1, 2, 3, 7]], source[[0, 1, 2, 3, 7]])
+    assert torch.equal(target[[4, 5, 6]], torch.zeros(3, 656, dtype=torch.int8))

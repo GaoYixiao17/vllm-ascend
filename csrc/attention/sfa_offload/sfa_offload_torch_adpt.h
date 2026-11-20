@@ -47,7 +47,7 @@ inline at::Tensor sfa_offload(
                 "sfa_offload requires contiguous mapped Host KV of the cache dtype");
     TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.size(0) == query.size(0),
                 "sfa_offload TopK must have shape [query_rows, topk]");
-    if (kv_cache.scalar_type() == at::kChar) {
+    if (kv_cache.scalar_type() == at::kChar || kv_cache.scalar_type() == at::kFloat8_e4m3fn) {
         TORCH_CHECK(!query_rope.has_value() && (compact || resident_indices) && resident_seq_lengths,
                     "packed C8 requires combined query and resident slot metadata");
         auto key = kv_cache.unsqueeze(2);

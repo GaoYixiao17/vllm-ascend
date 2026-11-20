@@ -530,7 +530,7 @@ at::Tensor sfa_offload_meta(
                 "sfa_offload expects TND query and paged KV");
     TORCH_CHECK(output_tokens >= 0 && (output_tokens == 0 || output_tokens >= query.sym_size(0)),
                 "output_tokens must cover all TND query rows");
-    const bool packed = kv_cache.scalar_type() == at::kChar;
+    const bool packed = kv_cache.scalar_type() == at::kChar || kv_cache.scalar_type() == at::kFloat8_e4m3fn;
     TORCH_CHECK(packed || kv_cache.scalar_type() == at::kHalf || kv_cache.scalar_type() == at::kBFloat16,
                 "sfa_offload supports packed C8, FP16 and BF16 KV");
     TORCH_CHECK((query.scalar_type() == at::kHalf || query.scalar_type() == at::kBFloat16) &&
@@ -546,7 +546,8 @@ at::Tensor sfa_offload_meta(
     if (packed) {
         TORCH_CHECK(query.sym_size(2) == 576 && query.sym_size(1) <= 64 && kv_cache.sym_size(2) == 656 &&
                     topk_indices.sym_size(1) == 2048,
-                    "Unsupported packed C8 offload layout");
+                    "Unsupported packed C8 offload layout: query=", query.sym_sizes(),
+                    ", KV=", kv_cache.sym_sizes(), ", TopK=", topk_indices.sym_sizes());
     } else {
         TORCH_CHECK(kv_cache_rope->dim() == 3 && host_kv_cache_rope->dim() == 3 &&
                     kv_cache_rope->scalar_type() == kv_cache.scalar_type() &&

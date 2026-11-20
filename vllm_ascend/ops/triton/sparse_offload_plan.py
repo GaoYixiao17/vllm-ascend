@@ -568,6 +568,10 @@ def prepare_tail_pages(
     pool address. A5's bishengir cannot lower ``hivm.hir.pointer_cast`` of a
     runtime i64 scalar, so the address has to arrive as device memory.
     """
+    # Packed C8 is a byte payload, including its BF16 RoPE and scale fields.
+    # Reinterpret FP8 before Triton tail clears/copies rather than casting values.
+    if cache.element_size() == 1:
+        cache = cache.view(torch.int8)
     if host_address is None:
         host_address = torch.tensor([host.data_ptr()], dtype=torch.int64, device=cache.device)
     elif isinstance(host_address, int):
