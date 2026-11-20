@@ -82,6 +82,21 @@ _HIDDEN_STATE_DRAFTER_TYPES = (
 )
 
 
+_LM_HEAD_COMPARE_ROWS = 128
+
+
+def _lm_head_weights_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Bound startup comparison temporaries without changing head-sharing semantics."""
+    if left.shape != right.shape:
+        return False
+    if left.ndim == 0:
+        return torch.equal(left, right)
+    for start in range(0, left.shape[0], _LM_HEAD_COMPARE_ROWS):
+        if not torch.equal(left[start : start + _LM_HEAD_COMPARE_ROWS], right[start : start + _LM_HEAD_COMPARE_ROWS]):
+            return False
+    return True
+
+
 def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     tp_group = get_tp_group()
     B, V_local = logits.shape
@@ -624,7 +639,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 # comparison.
                 draft_owns_head = getattr(self.model, "has_own_lm_head", None)
                 for _, layer_module in self.model.model.layers.items():
-                    if draft_owns_head is False or torch.equal(
+                    if draft_owns_head is False or _lm_head_weights_equal(
                         layer_module.shared_head.head.weight, target_lm_head.weight
                     ):
                         layer_module.shared_head.head = target_lm_head

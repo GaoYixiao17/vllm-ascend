@@ -30,6 +30,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.spec_decode.llm_base_proposer import (
     AscendSpecDecodeBaseProposer,
     _draft_embed_accepts_mm,
+    _lm_head_weights_equal,
 )
 
 # CUDAGraphMode values whose ``has_full_cudagraphs()`` is True: FULL plus the
@@ -441,3 +442,35 @@ class TestDraftEmbedMmSupport:
             fake_inspect.signature.side_effect = error
 
             assert _draft_embed_accepts_mm(embed_input_ids) is False
+
+
+@pytest.mark.parametrize("changed_row", [None, 0, 128, 256])
+def test_lm_head_equality_survives_bounded_comparison_workspace(monkeypatch, changed_row):
+    left = torch.ones(257, 2)
+    right = left.clone()
+    if changed_row is not None:
+        right[changed_row, 1] = 2
+    equal = torch.equal
+    expected = equal(left, right)
+
+    def limited_equal(a, b):
+        if a.numel() > 256:
+            raise MemoryError("comparison workspace exceeded")
+        return equal(a, b)
+
+    monkeypatch.setattr(torch, "equal", limited_equal)
+    assert _lm_head_weights_equal(left, right) is expected
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (torch.tensor(1), torch.tensor(1.0)),
+        (torch.empty(0, 2), torch.empty(0, 2)),
+        (torch.ones(2, 3), torch.ones(3, 2)),
+        (torch.tensor([[float("nan")]]), torch.tensor([[float("nan")]])),
+        (torch.arange(12).reshape(3, 4).T, torch.arange(12).reshape(3, 4).T),
+    ],
+)
+def test_lm_head_equality_matches_torch_equal(left, right):
+    assert _lm_head_weights_equal(left, right) is torch.equal(left, right)

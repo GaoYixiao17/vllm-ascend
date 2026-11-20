@@ -360,3 +360,53 @@ the dedicated Host exporter and endpoint before retrying; the previous one
 has been stopped. Complete UBC model Decode and performance acceptance are
 still pending. Node04 is not running our model experiment. Failed attempts
 are not included as performance samples.
+
+## 2026-11-18: low-memory retry and node08 start
+
+The node05 low-memory retry kept MTP3, main Decode Graph, shared-expert
+multistream and 540 blocks, with 256-token Prefill chunks, HCCL buffer 32 MiB,
+`gpu_memory_utilization=0.085` and `kv_cache_memory_bytes=671088640`.
+`model10l/node05-ubc-lowmem-20261117-234951/` failed during MTP head sharing:
+whole-matrix `torch.equal` requested a temporary 924 MiB allocation.
+
+MTP head equality is now compared in 128-row chunks. It preserves checkpoint
+ownership, equality-based sharing, different-head retention and `torch.equal`
+behavior for NaNs, empty/scalar inputs and strides. Its CPU suite passes 51
+tests: `model10l/mtp-bounded-compare-cpu.log`. The subsequent NPU retry at
+`model10l/node05-ubc-lowmem-mtp-20261117-235918/` passed model loading/head
+comparison and reached KV allocation. It then failed a 44 MiB allocation with
+only 40.63 MiB free on card0. This confirms removal of the observed head-compare
+startup allocation; it does not establish model Decode acceptance. Failed test
+processes and unused exporters were stopped, preserving the original container
+and resident service.
+
+The user then explicitly authorized node08. One-minute fleet samples initially
+showed eight idle cards with 31.92 GiB free each and an existing `kvio-test`
+(`kvio:1115`, only `sleep infinity` inside). The resident GPU worker processes
+were outside this Docker container. New experiment directory:
+`model10l/node08-ubc-20261118-001332/`.
+
+Node08 parameters restore 1024-token Prefill chunks, HCCL buffer 128 MiB and
+memory utilization 0.15, retain the explicit 640 MiB KV planning budget,
+540 blocks, MTP3, shared-expert multistream, main Decode Graph, two warmups and
+one formal round. Node IP is `192.168.0.26`, interface `enp39s0f3`; the private
+Host exporter uses port 29991 and `endpoint.yaml`. All other model/SDK/OPP/native
+artifacts follow the earlier reproduction instructions.
+
+The existing node08 `kvio-test` was reused; no new container was created.
+`host-driver.py` owns the exporter and invokes `supervise.py urma` through
+`docker exec`. It monitors the resident API on port 8666 when available and
+resident worker CPU activity/restarts when the API is not listening, recording
+`resident-activity.json` and `resident-samples.jsonl`. CPU activity is a
+conservative heuristic, not per-process NPU utilization. The experiment
+supervisor stops only its own API/client groups on activity or stale monitoring.
+
+At launch the resident workers restarted, then continued allocating HBM. Our
+API startup began, but the monitor detected resident initialization activity
+and stopped it before our NPU model started. Free HBM then fell from about
+31.92 GiB to 5.48 GiB per card. This was a changing resident allocation, not a
+UBC Decode result. The Docker container again contains only `sleep infinity`;
+our unused exporter was also stopped. Evidence: `urma/service.log`,
+`urma/guard-result.json`, `stopped-resource-change.json` and the resident monitor
+files. Starting a later retry requires a fresh endpoint/exporter and another
+idle/memory check; do not reuse the stopped exporter's registration.
