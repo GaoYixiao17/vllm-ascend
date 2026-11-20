@@ -68,6 +68,12 @@ public:
         if (d.vBytes != 0) { DataCopyPad(v[slot * d.vBytes], local[ropeOffset], ropeCopy); }
         SetFlag<HardEvent::MTE3_MTE2>(event);
     }
+    __aicore__ inline void PublishHeader(LocalTensor<int16_t> header, uint64_t base, bool compactPrefix) {
+        header.SetValue(7, PRIVATE_PLAN);
+        SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
+        DataCopy(out[base + d.control], header, 16);
+        if (compactPrefix) { DataCopy(out[base], header[16], 32); }
+    }
     __aicore__ inline void Process() {
         auto codes = meta.Get<int16_t>();
         auto tokens = meta.Get<int32_t>()[BUFFER_BYTES / sizeof(int32_t)];
@@ -84,16 +90,23 @@ public:
             // Each lane owns disjoint prefix and signed-route ranges. No
             // shared plan mutation, global barrier or preparation kernel.
             const uint32_t prefixWords = begin / LANES;
-            CopyBytes(readyBytes[(base + lane * prefixWords) * 2],
-                      memberBytes[(base + lane * prefixWords) * 2], prefixWords * 2);
+            // Narrow plans have a single aligned 64-byte prefix. Lane zero
+            // stages it beside the header while MTE2 fetches the route blocks.
+            const bool compactPrefix = Remote::ENABLED && begin == 32;
+            auto prefix = meta.Get<int16_t>()[1024 + 16];
+            if (compactPrefix) {
+                if (lane == 0) { DataCopy(prefix, m[base], 32); }
+            } else {
+                CopyBytes(readyBytes[(base + lane * prefixWords) * 2],
+                          memberBytes[(base + lane * prefixWords) * 2], prefixWords * 2);
+            }
             DataCopy(header, m[base + d.control], 16);
-            SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
-            const int32_t pool = header.GetValue(4), stride = header.GetValue(6);
-            if (lane == 0) {
-                header.SetValue(7, PRIVATE_PLAN);
-                SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
-                DataCopy(out[base + d.control], header, 16);
-                Drain();
+            if constexpr (!Remote::ENABLED) {
+                SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
+                if (lane == 0) {
+                    PublishHeader(header, base, false);
+                    Drain();
+                }
             }
             // Interleave aligned 16-rank blocks: misses clustered at the
             // end of TopK still use every lane, without overlapping stores.
@@ -118,6 +131,10 @@ public:
             GatherMask(missRanks.ReinterpretCast<float>(), rankIds.ReinterpretCast<float>(),
                        mask.ReinterpretCast<uint32_t>(), true, RANKS, gatherParams, missCount);
             SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
+            const int32_t pool = header.GetValue(4), stride = header.GetValue(6);
+            if constexpr (Remote::ENABLED) {
+                if (lane == 0) { PublishHeader(header, base, compactPrefix); }
+            }
             if (missCount != 0 && pool >= 0) {
                 DataCopyPad(pages, t[static_cast<uint64_t>(row) * d.columns],
                             DataCopyExtParams{1, static_cast<uint32_t>(d.columns * sizeof(int32_t)), 0, 0, 0},

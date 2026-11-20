@@ -30,8 +30,9 @@ def run(args):
         control.write((value + "\n").encode())
         return control.readline().decode().strip()
 
-    def exercise(kb, vb, rows):
-        width, tokens, hot = 2096, 2048, 4096 * rows
+    def exercise(kb, vb, rows, control=2080):
+        width, tokens, hot = control + 16, 2048, 4096 * rows
+        route = control - tokens
         keys = torch.full((hot * kb,), 0xA5, dtype=torch.uint8, device="npu")
         values = torch.full((hot * max(vb, 1),), 0xA5, dtype=torch.uint8, device="npu")
         cpu_k = (torch.arange(tokens * kb, dtype=torch.int64) * 17 + 31).remainder(251).byte()
@@ -77,15 +78,19 @@ def run(args):
         table = table_cpu.npu().reshape(1, -1).repeat(rows, 1)
         member = torch.zeros((rows, 1, width), dtype=torch.int16, device="npu")
         ready = torch.empty_like(member)
+        plan_prefix = torch.arange(rows * route, dtype=torch.int32, device="npu").reshape(rows, route).to(torch.int16)
         stream = torch.npu.Stream()
         stream.wait_stream(torch.npu.current_stream())
 
         def publish(n):
             member.zero_()
-            member[:, 0, 2084] = torch.arange(rows, dtype=torch.int32, device="npu").to(torch.int16)
-            member[:, 0, 2086] = 4096
+            member[:, 0, :route] = plan_prefix + n
+            member[:, 0, control + 4] = torch.arange(rows, dtype=torch.int32, device="npu").to(torch.int16)
+            member[:, 0, control + 6] = 4096
             if n:
-                member[:, 0, 32 : 32 + n] = (-torch.arange(33, 33 + n, dtype=torch.int32, device="npu")).to(torch.int16)
+                member[:, 0, route : route + n] = (-torch.arange(33, 33 + n, dtype=torch.int32, device="npu")).to(
+                    torch.int16
+                )
             keys.fill_(0xA5)
             values.fill_(0xA5)
 
@@ -101,7 +106,7 @@ def run(args):
                 api.RemotePlane(tokens * kb, tokens // 4) if vb else None,
                 ready,
                 4,
-                2080,
+                control,
                 8,
             )
 
@@ -122,11 +127,11 @@ def run(args):
             assert torch.equal(observed_k.cpu().reshape(hot, kb), expected_k), (kb, vb, mode, n, "key")
             assert torch.equal(observed_v.cpu().reshape(hot, max(vb, 1)), expected_v), (kb, vb, mode, n, "value")
             expected_ready = member.cpu()
-            expected_ready[..., 32 : 32 + n].neg_()
-            expected_ready[..., 2087] = 0x5A52
+            expected_ready[..., route : route + n].neg_()
+            expected_ready[..., control + 7] = 0x5A52
             assert torch.equal(observed_ready.cpu(), expected_ready), (kb, vb, mode, n, "routes")
             assert command("CRC") == crc
-            records.append(dict(kb=kb, vb=vb, rows=rows, mode=mode, misses=n, status="PASS"))
+            records.append(dict(kb=kb, vb=vb, rows=rows, control=control, mode=mode, misses=n, status="PASS"))
             print(records[-1], flush=True)
 
         for n in (0, 1, 17, 255, 2048):
@@ -220,15 +225,16 @@ def run(args):
             assert int(ws[5].cpu()[0]) == int(ws[7].cpu()[0]) == -99
             assert bool((keys.cpu() == 0xA5).all())
             assert bool((values.cpu() == 0xA5).all())
-            assert bool((ready.cpu()[:, 0, 2084] == -1).all())
-            assert bool((ready.cpu()[..., 32:2080] == 0).all())
+            assert bool((ready.cpu()[:, 0, control + 4] == -1).all())
+            assert bool((ready.cpu()[..., route:control] == 0).all())
             assert command("CRC") == crc
-        records.append(dict(kb=kb, vb=vb, rows=rows, mode="sticky_failure_no_dma", status="PASS"))
+        records.append(dict(kb=kb, vb=vb, rows=rows, control=control, mode="sticky_failure_no_dma", status="PASS"))
         torch.npu.synchronize()
         context.close()
 
     for kb, vb, rows in ((655, 0, 1), (656, 0, 1), (576, 64, 1), (1024, 128, 1), (656, 0, 3), (576, 64, 3)):
         exercise(kb, vb, rows)
+    exercise(576, 64, 3, control=16384)
     assert command("QUIT") == "OK"
     control.close()
     connection.close()

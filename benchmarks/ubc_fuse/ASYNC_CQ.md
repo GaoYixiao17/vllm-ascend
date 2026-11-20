@@ -131,3 +131,21 @@ Node05 measured against `67953f9a0` with 32 rows, TopK 2048, 100 misses per row,
 | Scattered | 576 + 64 | 160.42 | 138.98 | 78.93 | 150.35 |
 
 For this workload, set `aivs=16` at pool creation for a consistent gain across the four cases. Each extra queue costs approximately 3 MiB per pool in ring allocations. The default stays at eight. The benchmark checks complete output buffers, ready routes, per-queue SQ and CQ deltas, retirement and pending completions. These timings cover the Gather operator on a single NPU.
+
+## Captured GLM-5.3 Decode inputs
+
+The remote Gather kernel copies the aligned 64-byte prefix of a narrow membership plan on lane zero. It stages this prefix next to the header while MTE2 reads the signed routes. The row-end drain covers the header, prefix and route stores. Wide plans retain per-lane prefix copies.
+
+The capture at `6341a4689` contains 486 calls from TP ranks 0 and 4 during a 64K NarrativeQA request with BS1 and MTP3. Both ranks have identical inputs and expected routes. The three Decode steps provide 243 distinct calls. At each step, 78 main-model Graph calls have four query rows per call. The three MTP Eager calls have one row each. All three steps use packed 656-byte KV and 128-token pages.
+
+On node05 a single NPU replayed the 78 main-model Gathers in layer order inside one captured graph against a private node03 host pool. Every layer had its own local KV region and ready tensor. The table gives milliseconds per graph, using the median of 18 batches over forward and reverse configuration orders, with 16 replays per batch. The reference uses the archived native binary. Window 64, CQ interval 16 and inflight limit 2048 apply throughout.
+
+| Decode step | Reference 8 AIVs | Optimized 8 AIVs | Reference 16 AIVs | Optimized 16 AIVs |
+| --- | ---: | ---: | ---: | ---: |
+| 12 | 2.328 | 2.173 | 1.895 | 1.825 |
+| 32 | 2.452 | 2.294 | 2.019 | 1.941 |
+| 64 | 2.073 | 1.921 | 1.729 | 1.662 |
+
+The kernel change reduces graph latency by 6.4–7.3% at eight AIVs and 3.7–3.9% at sixteen. Explicitly configuring sixteen AIVs with the optimized kernel reduces latency by 19.8–21.6% relative to the captured eight-AIV configuration. These measurements cover Gather on one device. Full-model TPOT and MTP acceptance require a model run.
+
+Individual replay checked all 243 distinct calls in their captured Graph or Eager mode, including each queue's WQE/CQE deltas, retirement, complete local KV buffers and expected ready tensors. MTP calls two and three had zero WQEs at all three steps. The Eager measurements showed no consistent latency improvement. The lifecycle validator also exercises nonzero, changing prefix data for both supported control layouts.

@@ -1015,3 +1015,336 @@ URMA 对 HBM 的完整延迟差。六层、低接受率结果不外推至完整�
 - `tools/profile-client.py`、`tools/analyze-operators.py`：采样和窗口分析脚本。
 
 本轮模型进程均已退出，两台 kvio-test 容器保持运行，未停止其它驻留服务。
+
+## 2026-11-18：MTP3 Gather 的延迟归因
+
+仍使用六主层、TP16、64K→128、主模型 Decode Graph 和 MTP draft Eager。
+原始 14 步设备时间线在 rank0 测得三次 draft Gather 主内核平均
+2.554、0.821、0.767 ms，合计 4.141 ms。第一轮贡献约 62%。
+随后使用隔离的计数版原生库，在同配置模型上读取 WQE 与设备计时器。
+排除前 4 个 Decode step 后，rank0 和 rank8 各取 16 步，WQE 计数
+逐次与通过有效性检查的 miss 数吻合，诊断请求的 128 token 与 HBM 一致。
+
+| 调用 | Query 行数 | 每次平均实际 READ WQE | Miss 率 | CQ 循环占设备计时比例（rank0 / rank8） |
+| --- | ---: | ---: | ---: | ---: |
+| 主模型最后一层 | 4 | 76.6 | 0.94% | 58.4% / 62.8% |
+| MTP 第 1 次 | 4 | 4213.2 | 51.43% | 66.8% / 68.8% |
+| MTP 第 2 次 | 1 | 1392.8 | 68.01% | 66.6% / 68.6% |
+| MTP 第 3 次 | 1 | 1295.5 | 63.26% | 66.6% / 68.6% |
+
+每行 packed KV 为 656 B，一个有效 miss 对应一条 READ WQE。
+三次 draft 每 rank、每 step 平均约 6902 条 WQE，共 4.32 MiB。
+每次 miss 经过地址计算、SQE 构造、提交和 CQ 消费。首轮处理 4 行，
+将 target 验证后的输入带入 draft，后两轮按自回归依赖各处理 1 行。
+
+首轮捕获快照中，MTP 的 8189 个有效 TopK 项覆盖 7525 个不同位置，
+前两行只重叠 56 个位置。主模型最后一层的 8182 项覆盖 3017 个位置，
+前两行重叠 1634 个位置。这一组 draft 三轮合计访问 9805 个不同位置，
+超过每层 8192 个长期驻留槽位。MTP 使用独立的 Lookup 状态和 KV 热池，
+并在各轮重新计算 TopK。快照支持访问局部性差、缓存容量承压的解释，
+尚未逐项拆分容量淘汰与跨步访问变化的贡献。首轮 5051 条 WQE 中有
+4759 个不同源位置，单靠合并重复源读最多消除该快照约 5.8% 的 READ，
+还需处理不同目标槽的本地复制。
+
+原融合 Gather 使用 2 个 AIV，单队列窗口 16。每批提交后等待整批完成，
+每次轮询搬一个 CQE 并执行流水线屏障。MTP 三轮的 CQ 循环约占
+67%–69%，包含搬运、屏障、解析和空轮询。这是各核最大 CQ 计时与
+最大整核计时的比值，两个最大值可能来自不同核，无法直接换算为纯链路等待。
+
+对同一组捕获输入在单卡回放，每配置测量 3 组、每组 10 次，
+下表为三个调用各自中位数之和。校验热池 CRC 和路由一致，批量 CQ
+实验版本另通过 84 项硬件用例。
+
+| CQ 消费 | AIV | 窗口 | 模式 | 三次累计（ms） |
+| --- | ---: | ---: | --- | ---: |
+| 逐条 | 2 | 16 | Eager | 4.128 |
+| 逐条 | 2 | 16 | Graph | 4.118 |
+| 批量 | 2 | 16 | Eager | 2.998 |
+| 逐条 | 8 | 16 | Eager | 1.096 |
+| 批量 | 8 | 16 | Eager | 0.804 |
+| 逐条 | 2 | 4 | Eager | 7.848 |
+
+同输入切换 Eager/Graph 的差值约 0.01 ms。批量 CQ 在 2 AIV 下减少
+约 27% 的累计耗时，增至 8 AIV 的改善更大。TP16 上提高队列并发后的
+共享 exporter、链路及 AIV 资源竞争仍需实测。三个自回归 draft 之间
+有 token 依赖，主模型 IndexShare 预取覆盖的跟随层无法消除这些读取。
+
+原始证据位于共享根下的 `diagnostics/mtp-gather/`，包括
+`model/rank{0,8}/calls.jsonl`、`microbenchmark.json`、
+`bulk-validation.json` 和 `analysis.json`。诊断与批量 CQ 版本均为实验构建。
+
+## 2026-11-18：融合 Gather 批量 CQ 优化与 TP16 对照
+
+融合 Gather 按 CQ ring 边界批量读取候选完成项，顺序消费已完成前缀。
+无进展时只轮询队首。原 SQ 提交窗口、完成代际判断、超时与错误回传保持一致。
+独立原生构建通过 84 项硬件用例，包括 ring wrap、失败状态及 Graph replay。
+
+node04/node05 上以六层、TP16、64K→128、主模型 Decode Graph＋MTP3 Eager、
+预取关闭，复用同一 HBM token 基线。每组 2 次预热、5 次测量，采样与端到端测量分开。
+
+| CQ / AIV | 第 1 轮 TPOT 中位数（ms） | 第 2 轮 TPOT 中位数（ms） | 第 1 轮最慢 rank MTP Gather（ms/step） |
+| --- | ---: | ---: | ---: |
+| 逐条 / 2 | 25.914 | — | 4.422 |
+| 批量 / 2 | 26.316 | — | 3.152 |
+| 逐条 / 8 | 26.199 | 24.796 | 1.206 |
+| 批量 / 8 | 25.074 | 24.937 | 0.907 |
+
+六个已完成的 case 均通过 token 一致性检查及双节点 Graph replay 检查。
+批量 / 8 将最慢 rank 的 Gather 从 4.422 ms 降到 0.907 ms，
+TPOT 改善远小于局部内核收益，且两个 8 AIV 方案的相对排名随轮次变化。
+第 2 轮的两个 2 AIV case 受 node05 容器 Docker stop 中断。
+当前结果未支持在所有部署中统一上调 AIV；无进展轮询计数构建已准备好，
+尚未完成 TP16 诊断复测和优化后的预取对照。
+
+共享实验记录在 `results/tp16-mtp3-cq-matrix/`，包括各轮原始性能、
+Graph 采样与 `comparison.json`。批量 CQ 构建位于
+`diagnostics/mtp-cq-opt/native/`，硬件校验位于同目录的上一级。
+
+## node03 全模型批量 CQ 验证
+
+使用现有 `kvio-test` 容器，加载共享完整权重
+`GLM-5.3-w4a4c4-mxfp4-0902`（78 个主层、1 个 MTP 层）。
+单节点 TP8、MTP3 Eager、主模型 FULL_DECODE_ONLY Graph，
+URMA 批量 CQ、8 AIV、窗口 16、跨层预取关闭、并发 1。
+使用 8 GiB 独立 exporter 和显式 8 GiB KV 预算。
+引擎实际分配 66,048 token，覆盖 65,536 输入和 128 输出。
+
+首轮在权重加载 87/102 个分片时有 worker 退出，未取得该 worker 的具体异常。
+开启崩溃诊断并重试后，全部权重加载完成。Decode 图捕获耗时 318 秒，
+实际回放有日志证据。两次请求分别用时 358.683 秒和 48.662 秒，
+均生成 128 token，输出逐 token 一致。首条耗时含 Prefill 计划冷编译，
+不纳入热态性能统计。本轮未运行全模型 HBM 对照。
+
+活跃服务地址为 node03 容器内 `127.0.0.1:29734`。共享根下的
+`results/node03-glm53-full-cq-bulk8-retry/` 保留启动脚本和测试记录。
+
+预热 2 次后完成 5 次正式流式测量。中位数 TTFT 46.526 秒，
+TPOT 14.077 ms，端到端 48.316 秒，Decode 71.04 token/s，
+计入 Prefill 的输出吞吐为 2.65 token/s。
+所有流式样本的 128 个 token 均与两次正确性请求逐个一致。
+本轮重复输入的 864 个 draft token 全部被接受，TPOT 只代表这一输入与接受率。
+`urma/performance.json` 保存逐次结果，`urma/performance.metrics.txt`
+保存 MTP 计数。测量完成后服务保持运行，健康检查通过。
+
+## 远端 d86975c2a 快速回归
+
+快进到远端 `d86975c2a`，在 node05 的 `kvio-test` 内使用独立源码和构建目录，
+配套重编主扩展、ABI5 原生库和设备内核。原生 CPU 契约及异步队列测试通过，
+相关 Python 单测 116 项通过。
+
+- ABI5：窗口 64、完成间隔 64、在途上限 2048，含 4100 次 Graph replay，108 项通过。
+- ABI5：窗口 64、完成间隔 16、在途上限 2048，含 40 次 Graph replay，108 项通过。
+- 新主扩展配对旧 ABI4 库和内核，窗口 16，108 项通过。
+
+三组均使用独立 exporter，覆盖随机源索引、动态 payload、普通 GET 互操作、
+即刻同流消费者及 sticky error。证据保存在
+`/home/bob/kvio-fleet-test-20261118/d86975c2a/`。
+node03 现有全模型服务的健康检查仍为 200。本轮范围是算子及 ABI 回归，
+全模型服务仍使用上轮批量 CQ 构建。
+
+## NarrativeQA 全模型 EP8／DP8／TP1、每卡 BS16
+
+node03 运行 MemFabric，node08 运行 kvio-ubc。两边使用 GLM-5.3 W4A4C4
+全模型、MTP3（主模型 Decode 图，draft eager）、相同的 ABI5 构建。
+请求取自 `/mnt/sfs_turbo/kvio/longbench_narrativeqa_64k.jsonl` 的 19 条样本。
+压测输入按 GLM tokenizer 保留正文头尾和完整问题，关闭前缀缓存。
+每轮固定路由 128 条请求，每个 DP rank 16 条，另用引擎运行指标核对全批 Decode。
+单卡采样限定 DP rank 0，TPOT 从单独的无 profiler 请求轮统计。
+
+当前 UBC 同机 Prefill 依赖 `keep_device_kv_cache=true`，仅 64K × 16 的
+主 KV 就约需 50.6 GiB／卡，加上 73.35 GiB 全模型权重即超过单卡 91.75 GiB。
+16K 首次预热时，HCCL 的实际 256 MiB 缓冲小于 413 MiB 的 EP 算子需求。
+增大缓冲后，node03 在初始化 KV 时申请 168 MiB TopK 缓冲失败，node08
+在引擎预热时 HCCL AllGather 超时。输入缩短至 8K 后，两边均成功完成
+模型预热，均在初始化同一 TopK 缓冲时显存不足。8K 失败时活跃分配约
+82.81 GiB、allocator 已预留约 89.06 GiB。79 层 MTP3 TopK 预留约 13.1 GiB。
+
+共享证据目录位于 `/mnt/sfs_turbo/kvio/experiments/ubc-fuse-integrated-20261118/results/`，
+16K 和 8K 目录分别为 `glm53-full-dp8-bs16-split` 与
+`glm53-full-dp8-bs16-split-8k`，各自保存输入清单、启动脚本及两组日志。
+
+4K 补充尝试启用了 expandable segments，HCCL buffer 配置为 256 MiB，
+只捕获 64-token Decode 图。两边仍在初始化每层 168 MiB 的 TopK 缓冲时失败，
+活跃显存约为 89.04 GiB（node03）和 89.21 GiB（node08）。本轮没有生成 TPOT
+或单卡 profiling。失败服务进程组已退出。4K 证据在 `glm53-full-dp8-bs16-split-4k`。
+
+### 64K BS16 复现方案
+
+以 `8b81189cd557158ac0e867651fd0ac3d0894b827` 的 `RESULTS.md` 和
+`reproduction.md` 为流程参考。历史 BS16 用 TP8 生成真实 KV，再在 D 端
+按调度器分配的块恢复快照，D 端关闭 `keep_device_kv_cache`。15.257 ms 是
+GLM-5.2、TP1／DP16／EP16、同一长前缀共享的结果。独立 KV 的 BS16 历史中位数
+为 15.604 ms。在线 Layerwise Prefill 则由 AscendStore 复用少量设备层缓冲，
+通过 P/D connector 逐层传输。当前 fuse 同机 Prefill 的逐层 PUT 读取的仍是
+每层独立的设备 full KV。
+
+先用同一 GLM-5.3 checkpoint、TP8／DP1 捕获 NarrativeQA 真实 KV。由当前
+tokenizer 保留问题并控制为 65,536 token，保存模型、token IDs、组件布局和哈希。
+一次请求生成一份快照，复核各 TP rank 的组件摘要后再决定是否只保存 rank0。
+两端用同一批输入和快照，关闭跨请求前缀共享。node03 沿用 MemFabric staged restore；
+node08 给 fuse 增加窄的 snapshot ingress，在 D 端根据 main block ids 写入
+`UrmaModelStorage` 的 DP arena，根据 indexer block ids 恢复 indexer 及 scale。
+复用现有 Gather 和持久队列。保留 P/D scheduler 的完成边界，待所有组件写入、
+传输完成和错误检查后发布 ready。沿用 TP16 的 owner、代次和范围校验，
+每个 TP 组共用一份 main arena，独立 DP rank 各有各的 arena 和块所有权。
+
+按 65,536 输入、2,048 输出估算，完整主 KV 约为 52.19 GiB／DP、
+417.53 GiB／8 DP，另计块保护及对齐。可先按每 DP 56–64 GiB 规划，
+当前 112 GiB exporter 只适用于较短的输入。若模型实际有 22 层 indexer，
+indexer 和 scale 约为 2.92 GiB／卡。D 端仍须先检查 TopK 与 indexer
+同时常驻后是否有空间捕获 64-token 图。性能验收使用 DP8 全部 128 请求
+共同稳定 Decode 窗口、完整 token 对照及 MTP 接受率。单卡 profile 独立采集，
+核对主模型 Graph 回放和三次 draft 后再做算子分解。
+
+### 双机 DP16／EP16／TP1 快照接入
+
+在以 fuse `67953f9a0` 为基线的 `experiment/ubc-dp16-snapshot` 工作树，
+接入 `SfaRemoteD2HConnector` 的 TP1 离线快照模式。调度器传递 prompt 摘要
+和目标块 ID，worker 校验模型、层布局、块范围及 payload SHA。主 KV
+恢复至 MemFabric 本地映射或 UBC 远端 arena，indexer 和 scale 留在 NPU。
+UBC 使用固定大小的注册暂存区，沿用现有队列完成检查，再通知调度器放行。
+原 P/D connector 路径与同机 Prefill 路径保留。
+
+两组相关 CPU 单测共 100 项通过。node08 对 node05 的 896 GiB arena
+完成了近池尾的三个非连续 83,968-byte 块 PUT/GET 和相邻块校验。
+node03 用全量 GLM-5.3 TP8 捕获了 9 条 65,536-token NarrativeQA 快照，
+每条 79 层在八个 TP rank 的组件摘要相同。容器被终止两次，后续双机对比
+固定使用这 9 条快照，按请求循环取样，关闭共享前缀。
+
+node08 和 node03 的 NPU 之后分别被外部 TP8 服务占用。双机计算改用
+node05 与 node02，UBC exporter 改到独立的 node03 Host DRAM。
+共享证据目录为 `results/glm53-dp16-snapshot/`。
+
+双机 MemFabric 对照使用两台计算机各自的本机 Host DRAM，不连接 exporter。
+node05 完成 KV 注册，node02 在 `HalMemSetAccess` 返回 17，驱动记录
+`Alloc uba failed (ret=-19)`。独立单卡探针用 64 MiB 请求（SDK 映射粒度
+1 GiB）和 56,908,316,672 bytes 请求均重现该错误。未取得 MemFabric TPOT。
+
+node03 成功注册 896 GiB UBC exporter。node05 和 node02 分别向池尾附近的
+三个非连续块执行 PUT/GET，逐字节校验通过，邻接未写块保持初始内容。
+UBC 关闭 `expandable_segments` 解决了直接 MR 注册跨分配段的问题。
+权重在 EP16 拓扑每卡为约 46.54 GiB。目标 64-token Decode 图已捕获；
+后续仅启动该图，独立执行 smoke、全批预热、正式计时和 rank0 profiling。
+
+首轮真实请求暴露了两个问题。Tail GET 原来对每个 MR 和每层远端偏移
+编译一个 kernel，已将两个值改为运行时参数。NPU 描述符验证覆盖偏移 0、
+512 GiB 和 1 TiB。随后诊断出写回按 Graph 补齐的 16 行访问了只有
+1 行的采样输出。两个后端均按实际采样行数截断 Decode 写回，保留校验。
+加入回归用例后，相关测试共 101 项通过。诊断日志保存于 UBC 的
+`*-padded-writeback-diag.log`。
+
+最终 UBC 单请求验证 16/16 完成，每条生成 16 token。同一输入的跨 rank
+输出一致。前 8 个 token 有 12/16 与 TP8 捕获参考一致，其余 4 条
+存在差异，尚未通过同拓扑参考定位。
+
+UBC 双机每卡 BS16 的预热轮 256/256 完成，每条 65,536 输入 / 512 输出。
+无 profiler 的共同满批窗口 34.14 秒，含 105 个全 rank BS16 样本。
+窗口内平均 TPOT 124.05 ms/token，中位数 126.15 ms/token，
+全局输出吞吐 2,074.44 token/s。整轮 MTP 接受率为 86,551 / 133,914
+（64.63%）。证据为 `ubc/warmup/summary.json` 和轮前后 metrics。
+
+正式 2,048 输出轮只有 14/256 完成。node05 的 DP0 首先在
+`sample_tokens -> writeback_completed_blocks -> pool.check` 返回
+URMA -53，其他 rank 随后报告 Gloo peer closed。客户端 rank0 首条请求
+收到 1,795 tokens 后中断。正式轮无有效 TPOT，rank0 profiling 未启动。
+当前改动仍在本地工作树，实验基线为 `67953f9a0`，未包含远端
+`55810423a` 的后续 Gather 优化。node03 的 896 GiB exporter 在该轮结束后已释放。
+
+### node05 两卡并行验证
+
+计算固定在 node05 的 `kvio-test` 容器，node02 仅提供 12 GiB UBC
+远端 Host DRAM。保留 node05 上原有进程使用的物理卡 1 和 5。
+UBC 用物理卡 0、2，MemFabric 本地映射用 3、4。离线写回算子验证
+和 NarrativeQA 快照捕获顺序使用 6、7。Decode 采用减层 GLM-5.3
+（6 层主模型加 1 层 MTP）、DP2／EP2／TP1、MTP3 draft eager，
+主模型捕获 64-token Decode 图，每个 rank 最多 16 条请求。
+
+合成 64K 的首轮 UBC 验证 32/32，每个 rank 8 条生成 384 token、8 条生成
+2,048 token。MTP 接受率为 0，日志未出现 `-53`。16 行和重排后 15 行的
+独立 NPU 算子测试使用 1–4 个有效采样 token，对照 CPU 验证了 158 个
+KV plane/layer 的直连描述符和 14 个 plane/layer 的哈希描述符。
+引入非法 padding 和过期代次均按预期返回 `-53`，过期代次未清除 dirty 位。
+
+MemFabric 开始时加载了与当前 Torch adapter 不匹配的 OPP，Graph warmup
+因 `mrIds != nullptr` 失败。将 adapter 配对到 6 个张量入参的
+`DsaKvGather` OPP 后，两 rank 完成 Graph 捕获、回放和 64 token smoke。
+两张卡都通过本地 SDK 映射 Host DRAM。
+
+另外用 TP2 的同一减层模型回放 `longbench_narrativeqa_64k.jsonl` 三条
+65,536-token 输入，实际 Prefill 捕获七层主 KV 和 indexer 组件，
+复核两 TP rank 的组件摘要和所有文件哈希。HBM 捕获每个输入生成
+8 个 token，累计接受 2／57 个 draft token。
+
+UBC 合成输入复现轮和两套后端的 NarrativeQA 基线均完成 32/32 条。
+每卡先从 16 条降到 15 条，提前结束请求分别为 1,700 和 1,795 token，
+其余 30 条均生成 2,048 token。两套后端的 NarrativeQA 基线逐请求比较，
+32/32 条完整输出 token ID 一致。UBC 和 MemFabric 的 draft 接受分别是
+20／194,341 和 20／194,388，约 0.01%。历史全模型异常轮的负载具有更高接受率，
+这两轮未复现 `-53`。
+
+NarrativeQA 客户端平均 TPOT 为 UBC 39.76 ms、MemFabric 45.33 ms。
+两套服务在同机交错运行，UBC 保留了故障诊断同步，且 TPOT 包含形状首次编译。
+这组数字用于观察运行过程。合成 UBC 首次出现 15／16 个活动请求时，两卡计数
+至少 24 秒未增长，同期产生位置准备、尾页准备、输出保护和写回计划的新内核。
+
+两处改动已合入本地实验工作树。Sparse MTP 的后续单 token draft 按实际 KV 写入
+位置计算设备端序列长度，移除尾页准备和写入位置在拒绝 token 后的偏差。
+设备测试里两次后续 draft 分别由 2/5、1/5 行对齐改为 5/5、5/5，
+proposer 单测 53 项通过。UBC 写回计划将实际行数作为运行时参数，16 和 15 行
+共享同一个 Triton 内核。158 个 plane/layer 的直连描述符、负例和 14 个
+plane/layer 的哈希描述符均通过设备验证。相同 16 行压力输入下，单次计划约
+2.95 ms（旧版约 2.96 ms），本改动主要减少首次编译。
+
+两项改动叠加后，UBC 使用相同的 0、2 卡和 node02 远端池完成同一组
+NarrativeQA 32/32 条，未出现 `-53`。32 条完整输出 token ID 与改动前 UBC
+逐条一致。平均 TPOT 为 32.84 ms，这轮复用编译缓存，且 MemFabric 长轮已经退出，
+TPOT 差值仅作诊断记录。MTP 接受 20／194,353，较高接受率下的
+历史故障仍待定位。三组相关单测合计 154 项通过。
+
+共享证据目录为 `results/next-writeback-20261119/`，写回算子日志在
+node05 的 `/home/bob/kvio-writeback-parallel-20261119/`。逐请求对照结果
+在 `narrative-capture/summary.json`，两项改动在 `ubc-mtp-tail-fix/changes.patch`。
+
+### fuse 分支同步与全模型复测
+
+`6341a4689` 已推送至 `dsa-offload-develop-kvio-ubc-fuse`，包括快照接入、
+MTP 尾页对齐及写回计划复用。node02 使用该提交的 Python 树，
+node04 单独提供 8 GiB 远端池，计算与 node05 的调试隔离。
+首轮 TP4 在分配 MoE 权重时到达每卡约 90.8 GiB，未启动引擎，随后用 TP8 重试。
+
+TP8 首轮用统一 UDMA 名称启动，主模型开始 Graph 回放后卡 4–7 的原生 CQ
+返回 `-66050`，卡 0–3 在组内传播后看到 `-53`。HCCP 枚举和历史 DP16
+配置都指向卡 4–7 使用 `udmac0d0e2`。独立探针在卡 4 用此名称通过
+Gather 读回，对跨行信号数的断言暴露了初轮原生文件仍基于 `67953f9a0`。
+重试使用从 `6341a4689` 重新构建的原生库及设备内核，并用同提交的探针校验。
+
+node05 继续验证批形状变化的编译开销。对 16、15、13 请求，位置准备
+在常规 Decode 和 MTP draft 各生成一个版本，共两份（原六份）。
+输出保护和原生 Tail GET 计划各由三份减为一份。设备测试覆盖 Graph 的 padding
+槽、实际 draft 写入位置、NaN/Inf 错误输出保护和 Tail GET 描述符。
+完整 UBC 预热还为 79 层各编译了一个 Prefill PUT 计划。动态 MR/远端偏移版本
+在直连和哈希路径验证了 0、64 KiB、512 GiB 和 1 TiB 的地址，
+共 8 个编译产物减至 4 个。写回计划先检查页是否完成，再读取逐 token
+有效位。在 158 个 plane/layer 的设备测试中，单请求完成一页的 16 行用例从
+1.91 ms 降至 1.07 ms，约 1,700 个描述符的压力用例从 2.95 ms 降至 2.46 ms。
+新优化保存在本地工作树及 `runtime-shapes/runtime-shapes.patch`。
+
+同一 node02 TP8／DP1、每卡同一请求、MTP3 主模型 Decode 图，
+用三条 NarrativeQA 65,536 输入／256 输出测试。HBM 完成 3/3，
+平均 TPOT 16.05 ms、平均 TTFT 38.84 s，合计接受 469／894（52.46%）。
+修正绑卡并重编后，卡 4 的探针 110 项通过。UBC 完成 3/3，
+平均 TPOT 23.16 ms、平均 TTFT 48.86 s，合计接受 466／903（51.61%）。
+三条的完整输出与 HBM 逐 token 一致。UBC 平均 TPOT 增加 7.11 ms
+（44.34%），TTFT 增加 10.02 s。
+
+HBM 和 UBC 分别执行 298 和 301 轮 draft。按正式请求首尾 token 的时间间隔
+粗略归一化，每轮约 41.19 和 58.86 ms。多出的三轮按 HBM 单轮时长估算约为
+0.16 ms/token。掉速主要对应每轮 Decode 时间增加。代码路径中，UBC 在 SFA
+消费前完成热池 Lookup/Maintain、远端 Gather、就绪路由发布，MTP 三轮也通过
+这条路径。写回边界包含两次 TP 错误共识和每步一次的 pool 完成检查。
+历史减层测得第 1、2、3 次 draft 每 rank 约 4,213、1,393、1,296
+条 READ WQE，反映了首轮 4 行、后两轮各 1 行及较差的 TopK 局部性。
+旧版诊断中的 4.14 ms 是减层、旧 CQ 配置的三次 Gather 累计时间。
+本轮单独发起的 768-token UBC 请求完成，msprof 动态挂载拒绝了 PID，
+因此全模型本轮没有算子级采样。Prefill 逐层 PUT 及其冷编译单独影响 TTFT。
+全模型日志和逐请求对照位于 `results/full-6341a4689-node02/`。
