@@ -8,8 +8,9 @@ from vllm.triton_utils import tl, triton
 _BLOCK_WORDS = 256
 
 
-@triton.jit
-def _guard_attention_output(source, destination, error, N: tl.constexpr, BLOCK: tl.constexpr):
+# N is only a memory bound; specializing it compiles one copy for each tail size.
+@triton.jit(do_not_specialize=["N"])
+def _guard_attention_output(source, destination, error, N, BLOCK: tl.constexpr):
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(source + index, index < N, other=0)
     # Select zero, never multiply by zero: failed SFA may contain NaNs/Infs.

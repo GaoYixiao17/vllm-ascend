@@ -48,7 +48,8 @@ def _plan_writeback(
     token_offset = tl.arange(0, PAGE_BLOCK)
     sample_column = tl.arange(0, SAMPLE_BLOCK)
     request_index = tl.arange(0, REQUEST_BLOCK)
-    # Reuse the same vector width as requests finish inside this bucket.
+    # Keep the duplicate-pool vector stable as requests finish. Inactive
+    # capacity entries remain masked; tail batches need no new bucket kernel.
     all_pools = tl.load(request_pools + request_index, request_index < num_requests, other=-1)
     count = tl.full((), 0, tl.int64)
     dropped = tl.full((), 0, tl.int64)
@@ -231,7 +232,7 @@ def plan_writeback(
         snapshot.shape[0],
         triton.next_power_of_2(page_size),
         triton.next_power_of_2(sampled.shape[1]),
-        triton.next_power_of_2(num_requests),
+        triton.next_power_of_2(max(pools, num_requests)),
     )
 
 

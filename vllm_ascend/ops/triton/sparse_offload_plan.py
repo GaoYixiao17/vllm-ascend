@@ -50,7 +50,9 @@ def write_fused_current_kv(current_k, current_v, cache_k, cache_v, slots, query_
     )
 
 
-@triton.jit
+# Partial batches and individual MTP iterations change these bounds. Keep them
+# runtime scalars instead of compiling a planning kernel for every tail shape.
+@triton.jit(do_not_specialize=["TOKENS", "ACTUAL", "COPY", "MAPPED", "REQUESTS"])
 def _prepare_positions_and_prolog_slots(
     source,
     previous,
@@ -61,11 +63,11 @@ def _prepare_positions_and_prolog_slots(
     computed_tokens,
     query_offsets,
     slots,
-    TOKENS: tl.constexpr,
-    ACTUAL: tl.constexpr,
-    COPY: tl.constexpr,
-    MAPPED: tl.constexpr,
-    REQUESTS: tl.constexpr,
+    TOKENS,
+    ACTUAL,
+    COPY,
+    MAPPED,
+    REQUESTS,
     WIDTH: tl.constexpr,
     STRIDE: tl.constexpr,
     POOLS: tl.constexpr,
@@ -397,7 +399,8 @@ def store_current(
     )
 
 
-@triton.jit(do_not_specialize=["MR", "REMOTE"])
+# The descriptor loop has identical semantics for every active request count.
+@triton.jit(do_not_specialize=["MR", "REMOTE", "TASKS"])
 def _prepare_tail_pages(
     cache,
     host_address,
@@ -422,7 +425,7 @@ def _prepare_tail_pages(
     native_remote_offsets,
     NATIVE: tl.constexpr,
     DIRECT: tl.constexpr,
-    TASKS: tl.constexpr,
+    TASKS,
     MR,
     REMOTE,
     BYTES: tl.constexpr,
@@ -570,6 +573,11 @@ def prepare_tail_pages(
     pool address. A5's bishengir cannot lower ``hivm.hir.pointer_cast`` of a
     runtime i64 scalar, so the address has to arrive as device memory.
     """
+    requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
+    if requests == 0:
+        # The native descriptor loop is empty too. Avoid an invalid (0, 2)
+        # local launch and skip argument preparation for inactive DP ranks.
+        return
     # Packed C8 is a byte payload, including its BF16 RoPE and scale fields.
     # Reinterpret FP8 before Triton tail clears/copies rather than casting values.
     if cache.element_size() == 1:
@@ -594,7 +602,6 @@ def prepare_tail_pages(
         if ws is not None
         else (cache,) * 8
     )
-    requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
     table = metadata.block_table if remote_table is None else remote_table
     grid = (1, 1) if ws is not None else (requests, 2)
     _prepare_tail_pages[grid](
@@ -793,8 +800,13 @@ def resident_plan_inputs(topk, membership, pool_table, control_offset):
         raise ValueError("Resident SFA requires routes and a paged pool table")
     indices = torch.empty_like(topk, dtype=torch.int32).unsqueeze(1)
     table = torch.empty((topk.shape[0], pool_table.shape[1]), dtype=torch.int32, device=topk.device)
-    lengths = torch.empty((2, topk.shape[0]), dtype=torch.int32, device=topk.device)
-    query_lengths, key_lengths = lengths.unbind()
+    # Keep both length pointers 16-byte aligned for every query row count.
+    # An odd/small tail otherwise changes Triton's pointer-alignment
+    # specialization and can compile a new planning kernel during Decode.
+    rows = topk.shape[0]
+    length_stride = triton.cdiv(rows, 4) * 4
+    lengths = torch.empty((2, length_stride), dtype=torch.int32, device=topk.device)
+    query_lengths, key_lengths = lengths[:, :rows].unbind()
     _resident_plan_inputs[(topk.shape[0],)](
         topk,
         membership,
