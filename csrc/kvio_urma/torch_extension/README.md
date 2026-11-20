@@ -1,0 +1,68 @@
+# UBC companion library
+
+`kvio-ubc` provides `ubc_kv_ops` initialization/lifecycle functions and the
+`ubc_kvio_ext` compiled extension, which registers `torch.ops.kvio_ubc`.
+It wraps the existing ABI4 native CTP runtime and NPU kernels. It does not
+provide UMC/RTP support or use CPU payload copies.
+
+Build in the target torch, torch_npu and CANN environment from this checkout:
+
+```bash
+bash csrc/kvio_urma/build.sh "$ASCEND_HOME_PATH" /path/to/native-build
+MAX_JOBS=2 python -m pip wheel --no-deps --no-build-isolation \
+  ./csrc/kvio_urma/torch_extension -w /path/to/wheels
+python -m pip install --no-deps /path/to/wheels/kvio_ubc-*.whl
+```
+
+The wheel contains the Python module and compiled torch extension. Configure
+`kvio_urma_library`, `kvio_urma_kernel` and a fresh `kvio_urma_endpoint` for the
+native ABI4 artifacts separately. Build the wheel against the installed
+torch/torch_npu/CANN versions; it is not a stable-ABI wheel. There is no runtime
+JIT build and no fallback to Python ctypes if the extension is missing.
+
+## Calls
+
+- `ubc_kv_ops.create_context(library)` creates an explicit owned context.
+- `ubc_kv_ops.aiv_init(...)` registers local regions and stable workspace tensors.
+- `torch.ops.kvio_ubc.npu_get_put_batch(...)` submits native READ/WRITE.
+- `torch.ops.kvio_ubc.npu_send_wait(...)` validates completion on the device.
+- `torch.ops.kvio_ubc.npu_gather(...)` preserves fused logical Gather support.
+- `ubc_kv_ops.aiv_destroy(context)` drains torch_npu work and closes native resources.
+
+The common UBC/UMC adapter API and dense-slot translation remain unchanged.
+These lower-level UBC operators take an explicit custom-class context and bound
+Tensor lists; they do not replace the vendor's `_C_ascend` binary schema. Keeping
+an independent namespace allows UMC and UBC extensions to coexist.
+
+Every payload launch uses a torch_npu `OpCommand` handler on the current NPU
+stream. Operator schemas declare mutated region/workspace tensors. Registration,
+workspace allocation and binary loading occur outside capture. Eager and Graph
+use the same operators. The native transfer kernel already waits for CQ; the
+SendWait operator adds device-side count/status checking, without another CQ
+consumer or CPU scalar read.
+
+The custom class owns native context, library and tensor lifetimes. Explicit
+close flushes the torch_npu host queue before native QP/MR destruction. Failed
+close retains resources for retry. Dropping an unclosed context quarantines its
+registered tensors until worker exit instead of freeing memory still reachable
+by DMA. Graph leases must be closed before the context. Unknown late-DMA safety
+remains subject to the native runtime's documented provider teardown contract.
+
+This library supports NPU Graph capture/replay; torch.compile/FakeTensor and
+serialization of live contexts are not supported.
+
+## Validation
+
+Built and executed on 2026-11-15 in `test` on 116.63.188.7, using one A5 NPU
+and dedicated 32 MiB Host pools on 116.63.178.251. The wheel was built for
+Python 3.12, torch 2.10, the installed torch_npu and CANN 9.1 environment.
+
+- 664 CPU regression tests passed, including public dispatch and failure handling.
+- 24 real UBC Eager/Graph checks passed: two-plane PUT, scattered GET, dynamic
+  IO counts, local guards and whole-remote-pool CRC across three payload seeds.
+- 9 fused logical Gather checks passed: two layers, 0/90/100 percent hit rates,
+  device output comparison and actual Graph capture/replay.
+
+These are transport/operator results. They do not resolve the previously
+observed remote-KV model token mismatch or establish full-model, UMC/UBG,
+performance or unknown-late-DMA recovery acceptance.
