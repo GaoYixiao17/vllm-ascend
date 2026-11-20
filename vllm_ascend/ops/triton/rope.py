@@ -323,7 +323,9 @@ def _triton_rope(
                 tl.store(k_tile_start_ptr + pair_offsets, k_tile_out, mask=pair_mask)
 
 
-@triton.jit
+# The token count only bounds the runtime row loop. Do not compile a new
+# kernel when a partial Decode batch changes its divisibility by 16.
+@triton.jit(do_not_specialize=["num_tokens"])
 def _triton_rope_siso(
     qk_ptr,
     qk_row_stride,

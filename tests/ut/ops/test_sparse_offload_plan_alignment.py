@@ -69,6 +69,7 @@ def test_partial_batches_keep_both_length_pointers_aligned(adapter, rows):
         ),
         ("kvio_graph.py", "_guard_attention_output", [dict(N=n) for n in [393216, 387072, 16, 3, 2, 1, 0]]),
         ("sparse_offload_plan.py", "_prepare_tail_pages", [dict(TASKS=n * 2) for n in range(17)]),
+        ("rope.py", "_triton_rope_siso", [dict(num_tokens=n) for n in [64, 52, 48, 16, 13, 4, 3, 2, 1, 0]]),
     ],
 )
 def test_tail_sizes_share_the_real_triton_binding_key(monkeypatch, filename, kernel_name, dimensions):
@@ -76,6 +77,12 @@ def test_tail_sizes_share_the_real_triton_binding_key(monkeypatch, filename, ker
     language = pytest.importorskip("triton.language")
     ascend = pytest.importorskip("triton.backends.ascend.compiler")
     monkeypatch.setitem(sys.modules, "vllm.triton_utils", SimpleNamespace(triton=triton, tl=language))
+    if filename == "rope.py":
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_ascend.ops.triton.triton_utils",
+            SimpleNamespace(get_vectorcore_num=lambda: 48, get_ub_size_bytes=lambda: 192 * 1024),
+        )
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton" / filename
     spec = importlib.util.spec_from_file_location("dynamic_scalar_adapter", path)
     module = importlib.util.module_from_spec(spec)
