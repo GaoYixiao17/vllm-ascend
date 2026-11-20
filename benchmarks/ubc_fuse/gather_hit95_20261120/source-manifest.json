@@ -1,0 +1,9 @@
+{
+  "/home/bob/kvio-gather-bs16-mtp3-hit95-20261120-sw56xlgp/bench.py": "3da478c568f69b6d68b316d131cd4cf86a1825c770d151f0aef1b3d8a15a4d49",
+  "/home/bob/kvio-gather-bs16-mtp3-hit95-20261120-sw56xlgp/launch.sh": "71ea752f5cc6b436a0c800aa534e6d15f56673d7221d62e4ce66182d2dbe15b1",
+  "/home/bob/kvio-gather-bs16-mtp3-hit95-20261120-sw56xlgp/driver.py": "6c0fba23a92a2b8159cd1278ff4bbc5eef91754caa4f0bc8b6701b3ec4df1bb7",
+  "/home/bob/kvio-gather-bs16-mtp3-hit95-20261120-sw56xlgp/pools.py": "889e4b9593ad59515f5e671a15434ead5eda5f395eadf02c94c2196cc8cc1194",
+  "/home/bob/kvio-sfa-compare-1TcBxw/native/kernel.o": "de0144901137205c91e02256a7821be44a40f54c61eca975eecf5ecfc2073720",
+  "/home/bob/kvio-sfa-compare-1TcBxw/native/libkvio_urma.so": "3c15995dd0b2d424c0350b043491f49ca9bc98b121b9efc1a1444a6aa4c5307e",
+  "/home/bob/kvio-sfa-urma-pipeline-20261119/source/vllm_ascend/ops/urma_gather.py": "d924638a5324441922c24f5070e76f8f49e59a1839f5a84a0f4520c39e21e514"
+}

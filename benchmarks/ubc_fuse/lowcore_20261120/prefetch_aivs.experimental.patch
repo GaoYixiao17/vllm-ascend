@@ -1,0 +1,203 @@
+From ba794d7fa64bb0166efd9a1772c2558d77ac32ea Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 18:29:32 +0800
+Subject: [PATCH] feat(kvio): configure an independent prefetch AIV budget
+
+Signed-off-by: Codex <codex@users.noreply.github.com>
+---
+ .../sparse_kv_offload/test_dsa_prefetch.py    | 81 +++++++++++++++++++
+ tests/ut/ops/test_urma_model_layout.py        |  7 +-
+ vllm_ascend/ascend_config.py                  |  5 ++
+ .../sparse_kv_offload/dsa_prefetch.py         |  6 +-
+ .../sparse_kv_offload/urma_model.py           |  6 +-
+ 5 files changed, 101 insertions(+), 4 deletions(-)
+
+diff --git a/tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_prefetch.py b/tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_prefetch.py
+index 6259f9d42..16d6e7556 100644
+--- a/tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_prefetch.py
++++ b/tests/ut/distributed/kv_transfer/sparse_kv_offload/test_dsa_prefetch.py
+@@ -594,3 +594,84 @@ def test_explicit_gather_without_indexshare_copies_each_layer_without_prefetch(h
+             assert state.submit_group(layer, plan) is None
+         assert gather.call_count == len(plan.group)
+         assert not state.pending
++
++
++@pytest.mark.parametrize("lanes", [1, 2, 4, 8])
++def test_lookahead_stream_limit_uses_independent_urma_prefetch_budget(monkeypatch, lanes):
++    manager, _ = inputs("turbo_lookup")
++    manager.sparse_kv_offload_config = SparseKVOffloadConfig(
++        lookup_backend="turbo_lookup", attention_backend="gather_sfa", prefetch_indexshare_kv=True
++    )
++    manager.urma_storage = SimpleNamespace(
++        prefetch_aivs=lanes, _pool_options={"aivs": 16}, bind_prefetch_stream=MagicMock()
++    )
++    monkeypatch.setenv("KVIO_PREFETCH_LOOKAHEAD_ONE", "1")
++    with (
++        patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace(dsa_kv_gather=MagicMock()))),
++        patch.object(module.torch_npu.npu, "Stream"),
++        patch.object(module.torch_npu.npu, "set_stream_limit") as limit,
++        patch.object(module.torch_npu.npu, "get_stream_limit", return_value={"vector_core_num": lanes}),
++    ):
++        prefetch = module.DsaIndexSharePrefetch(manager)
++    limit.assert_called_once_with(prefetch.stream, vector_num=lanes)
++    manager.urma_storage.bind_prefetch_stream.assert_called_once_with(prefetch.stream)
++    assert manager.urma_storage._pool_options["aivs"] == 16
++
++
++def test_lookahead_memfabric_stream_keeps_eight_core_default(monkeypatch):
++    manager, _ = inputs("turbo_lookup")
++    manager.sparse_kv_offload_config = SparseKVOffloadConfig(
++        lookup_backend="turbo_lookup", attention_backend="gather_sfa", prefetch_indexshare_kv=True
++    )
++    monkeypatch.setenv("KVIO_PREFETCH_LOOKAHEAD_ONE", "1")
++    with (
++        patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace(dsa_kv_gather=MagicMock()))),
++        patch.object(module.torch_npu.npu, "Stream"),
++        patch.object(module.torch_npu.npu, "set_stream_limit") as limit,
++        patch.object(module.torch_npu.npu, "get_stream_limit", return_value={"vector_core_num": 8}),
++    ):
++        prefetch = module.DsaIndexSharePrefetch(manager)
++    limit.assert_called_once_with(prefetch.stream, vector_num=8)
++
++
++@pytest.mark.parametrize("lanes", [None, True, False, 0, -1, 3, 5, 65, 128, "2", 2.0])
++def test_urma_prefetch_budget_rejects_invalid_values(lanes):
++    with pytest.raises(ValueError, match="urma_config.prefetch_aivs"):
++        SparseKVOffloadConfig(
++            transfer_backend="urma_fused",
++            attention_backend="gather_sfa",
++            urma_config=dict(
++                library="unused", kernel="unused", endpoint="unused", device_names={}, aivs=16, prefetch_aivs=lanes
++            ),
++        )
++
++
++@pytest.mark.parametrize("lanes", [1, 2, 4, 8, 16, 32, 64])
++def test_urma_prefetch_budget_keeps_formal_gather_independent(lanes):
++    config = SparseKVOffloadConfig(
++        transfer_backend="urma_fused",
++        attention_backend="gather_sfa",
++        urma_config=dict(
++            library="unused", kernel="unused", endpoint="unused", device_names={}, aivs=16, prefetch_aivs=lanes
++        ),
++    )
++    assert config.urma_config["prefetch_aivs"] == lanes
++    assert config.urma_config["aivs"] == 16
++
++
++def test_lookahead_rejects_a_stream_limit_that_differs_from_urma_budget(monkeypatch):
++    manager, _ = inputs("turbo_lookup")
++    manager.sparse_kv_offload_config = SparseKVOffloadConfig(
++        lookup_backend="turbo_lookup", attention_backend="gather_sfa", prefetch_indexshare_kv=True
++    )
++    manager.urma_storage = SimpleNamespace(prefetch_aivs=2, bind_prefetch_stream=MagicMock())
++    monkeypatch.setenv("KVIO_PREFETCH_LOOKAHEAD_ONE", "1")
++    with (
++        patch.object(module.torch, "ops", SimpleNamespace(_C_ascend=SimpleNamespace(dsa_kv_gather=MagicMock()))),
++        patch.object(module.torch_npu.npu, "Stream"),
++        patch.object(module.torch_npu.npu, "set_stream_limit"),
++        patch.object(module.torch_npu.npu, "get_stream_limit", return_value={"vector_core_num": 8}),
++        pytest.raises(RuntimeError, match="Unexpected IndexShare stream limits"),
++    ):
++        module.DsaIndexSharePrefetch(manager)
++    manager.urma_storage.bind_prefetch_stream.assert_not_called()
+diff --git a/tests/ut/ops/test_urma_model_layout.py b/tests/ut/ops/test_urma_model_layout.py
+index 6e91ff36e..e05009c79 100644
+--- a/tests/ut/ops/test_urma_model_layout.py
++++ b/tests/ut/ops/test_urma_model_layout.py
+@@ -68,7 +68,8 @@ def api(monkeypatch):
+ @pytest.mark.parametrize("widths", [(656, 0), (512, 64)])
+ @pytest.mark.parametrize("rank", [0, 1, 7])
+ @pytest.mark.parametrize("dp_rank", [0, 1])
+-def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
++@pytest.mark.parametrize("prefetch_aivs", [None, 1, 2, 4, 8])
++def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank, prefetch_aivs):
+     kdim, vdim = widths
+     keys = [torch.zeros(1, 32, 1, kdim, dtype=torch.uint8) for _ in range(2)]
+     values = [torch.zeros(1, 32, 1, vdim, dtype=torch.uint8) for _ in range(2)]
+@@ -84,6 +85,8 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
+                 kernel="kernel",
+                 endpoint="private",
+                 device_names={"7": "physical7"},
++                aivs=16,
++                **({"prefetch_aivs": prefetch_aivs} if prefetch_aivs is not None else {}),
+                 completion_interval=4,
+                 max_inflight=64,
+             ),
+@@ -139,6 +142,8 @@ def test_tp_shared_arenas_and_owner_sources(api, widths, rank, dp_rank):
+         prefetch = storage.prefetch_pool
+         storage.bind_prefetch_stream(stream)
+         assert storage.prefetch_pool is prefetch
++        assert storage.pool.config["aivs"] == storage._pool_options["aivs"] == 16
++        assert prefetch.config["aivs"] == storage.prefetch_aivs == (8 if prefetch_aivs is None else prefetch_aivs)
+         assert len(prefetch.regions) == len(storage.hot_ids)
+         assert prefetch.workspace[0].data_ptr() != storage.pool.workspace[0].data_ptr()
+         with pytest.raises(ValueError, match="immutable"):
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index fdbf21263..b0bf2170c 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -1477,6 +1477,8 @@ class SparseKVOffloadConfig:
+     enabled: bool = False
+     # Remote main KV uses fused Gather; mapped DRAM remains the default.
+     transfer_backend: Literal["memfabric", "urma_fused"] = "memfabric"
++    # Optional prefetch_aivs defaults to eight, independently of main aivs.
++    # Both count persistent queues and AIVs; prefetch accepts powers of two <=64.
+     urma_config: dict = dataclasses.field(default_factory=dict)
+     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
+     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "turbo_lookup"
+@@ -1509,6 +1511,9 @@ class SparseKVOffloadConfig:
+             required = {"library", "kernel", "endpoint", "device_names"}
+             if not required.issubset(self.urma_config):
+                 raise ValueError("urma_config requires library, kernel, endpoint and explicit physical device_names")
++            prefetch_aivs = self.urma_config.get("prefetch_aivs", 8)
++            if type(prefetch_aivs) is not int or not 1 <= prefetch_aivs <= 64 or prefetch_aivs & (prefetch_aivs - 1):
++                raise ValueError("urma_config.prefetch_aivs must be a power of two in [1, 64]")
+         if self.topk_buffer_size <= 0:
+             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
+         if self.dram_size_per_dp_GB <= 0:
+diff --git a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py
+index bcfc197c9..253365733 100644
+--- a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py
++++ b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py
+@@ -47,9 +47,11 @@ class DsaIndexSharePrefetch:
+             and not getattr(config, "enable_prefetch_with_hidden_states", False)
+         )
+         if self.lookahead_one:
+-            torch_npu.npu.set_stream_limit(self.stream, vector_num=8)
++            storage = getattr(manager, "urma_storage", None)
++            prefetch_aivs = storage.prefetch_aivs if storage is not None else 8
++            torch_npu.npu.set_stream_limit(self.stream, vector_num=prefetch_aivs)
+             limits = torch_npu.npu.get_stream_limit(self.stream)
+-            if limits["vector_core_num"] != 8:
++            if limits["vector_core_num"] != prefetch_aivs:
+                 raise RuntimeError(f"Unexpected IndexShare stream limits {limits}")
+         followers = (
+             max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+diff --git a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py
+index 2c7cf7ac6..24ad9da0e 100644
+--- a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py
++++ b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py
+@@ -22,6 +22,9 @@ class UrmaModelStorage:
+     def __init__(self, manager, caches):
+         self.manager = manager
+         config = manager.sparse_kv_offload_config.urma_config
++        # Queue count and launch width are fixed when each pool is registered.
++        # The prefetch stream has its own budget, independent of formal Gather.
++        self.prefetch_aivs = config.get("prefetch_aivs", 8)
+         dp_rank = manager.vllm_config.parallel_config.data_parallel_rank
+         endpoints = config.get("endpoints_by_dp_rank")
+         if endpoints is None:
+@@ -136,7 +139,8 @@ class UrmaModelStorage:
+                 raise ValueError("URMA prefetch stream is immutable")
+             return
+         with torch.npu.stream(stream):
+-            self.prefetch_pool = UrmaGatherPool(self._prefetch_regions, **self._pool_options)
++            options = dict(self._pool_options, aivs=self.prefetch_aivs)
++            self.prefetch_pool = UrmaGatherPool(self._prefetch_regions, **options)
+         self._prefetch_stream = stream
+ 
+     @contextmanager
+-- 
+2.43.0
+

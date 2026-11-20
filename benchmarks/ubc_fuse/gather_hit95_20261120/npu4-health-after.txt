@@ -1,0 +1,4 @@
+	NPU ID                         : 4
+	Health Status                  : Warning
+	Error Code                     : 81AF8009
+	Error Information              : node type=UB, sensor type=RAS State, event state=bus error, probably caused by software

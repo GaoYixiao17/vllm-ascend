@@ -1654,3 +1654,194 @@ UBC profiling step 比 HBM 多 38.424 ms。UBC 的 Gather submit / 独立 wait /
 实验根目录 /home/bob/kvio-full8-official-z5fvyycl 下的 hbm、ubc 分别保存两组数据。两组目录均有 trace_view.json（Perfetto）、kernel_details.csv、rank0-analysis.json、result.json、steady.json、launch.py 和实际 argv。comparison.json 汇总完整对照。UBC 另有 physical-integrity.json，rank 0 读取 node04 Host DRAM。run-all.sh 保存先 HBM 后 UBC 的顺序和八卡空闲检查，测试使用独立的 29774 API 端口及 32859 exporter 端口。复现需建立新目录，禁止复用输出及门控标记。
 
 测试结束后八卡均确认无运行进程，四个远端池已停止，API 和 exporter 端口均无监听，见 cleanup.json。本轮仅新增实验记录，未合入算子改动或未经验证的预取改动。
+
+
+## 2026-11-20 收尾冷编译修复与 DeepEP SIMT 对照
+
+本轮按用户要求多个 agent 并行，仅使用 node05 的物理 NPU 0–3。主复现用 0–1 卡 DP2 / EP2 / TP1、每卡 BS16、六层 C8 + 一层 MTP、MTP3；3 卡做规划/回写/RoPE 多尺寸语义微测；2 卡做 native SIMT 单算子；主复现释放后 0 卡补独立 CQ 回收 ABA。未使用 4–7 卡或其他服务器的 NPU。主复现只用 node04/node05 Host DRAM 池，初始基线沿用 4 GB exporter，修复组改为每池 512 MiB、实际 arena 310,933,504 B。独立单算子使用自有 256 MiB 本机池。
+
+### 收尾根因与修复
+
+对全模型旧缓存的复查显示，profiling 完成后仍新增 101 个 Triton 编译变体，持续约 245 s，与最长约 249 s 的首末输出事件跨度吻合。主要为 _prepare_positions_and_prolog_slots 56 个、_guard_attention_output 24 个、_prepare_tail_pages 14 个、_plan_writeback 4 个，另有 RoPE/长度指针对齐等变体。
+
+普通六层模型的 MTP 接受率为零，同长请求基本同时结束，不能直接复现收尾。此次给 32 个请求循环设置 max_tokens=31/34/49/66/81/112，强制请求数逐级下降。同一服务先 cold，再重复同样请求 warm；使用相同 64K 六层真实 KV 快照及 suffix1000–1031。两组每轮输出逐请求与 HBM 参考一致，并直接跨 case 校验全部 token。target 图分派全程 FULL、padded_tokens=64，长停顿集中在 MTP eager 的 sample/规划路径。一个原始尾段 step 的 execute 约 3.7 s、sample 约 21.8 s，而 target 仍 FULL，故不能再把这批长暂停归因于 target 图回退。
+
+修复没有新增生产文件或环境变量，仅改四个现有 Triton 文件。
+
+| 文件 | 修改 |
+| --- | --- |
+| sparse_offload_plan.py | 将位置/slot 的五个计数及 tail TASKS 作为不特化的运行时标量；两条 lengths 向量保持 16 B 对齐；零请求早退 |
+| kvio_graph.py | guard 的 N 不随 token 数值/整除性生成新编译变体 |
+| kvio_writeback.py | REQUEST_BLOCK 根据持久池容量和请求数上界确定，避免收尾反复变化 bucket |
+| rope.py | SISO num_tokens 只作 runtime loop 上界，取消不必要的值/整除性特化 |
+
+没有改变 URMA 队列、远端布局、数据精度或 SFA 接口。计数只参与 mask/循环边界，静态向量尺寸仍保持编译期常量。
+
+| 严格两卡六层复现 | 基线 | 最终四文件修复 |
+| --- | --- | --- |
+| 冷批次 wall，包含初次恢复/编译 | 251.345 s | 42.216 s |
+| 冷批次最大首末输出事件跨度 | 208.392 s | 2.347 s |
+| 热批次 wall | 4.539 s | 4.360 s |
+| 热批次最大首末输出事件跨度 | 2.340 s | 2.288 s |
+| 首个请求完成后的新编译变体 | 60 | 0 |
+| cold / warm 输出逐请求匹配 | 32/32、32/32 | 32/32、32/32 |
+
+基线的 late variants 为 positions32、guard14、tail8、resident1、writeback3、rope2；最终全部为零。修复后首个请求完成后的 step 均无超过 1 s 的暂停。完整 cache 元数据数量从 88 降为 27。热态单轮差异较小，不宣称稳态吞吐显著提高；首末输出事件有聚合 token，不能将事件跨度直接除 token 数当严格 TPOT。
+
+首 token 前仍有约 37 s 的初次静态/MTP 编译，这是启动热身问题，与此次收尾暂停分开记录。修复后全层八卡尚未复测；2.347 s 是两卡六层结果，不能写成全模型结果。
+
+证据根目录 /home/bob/kvio-tail-simt-i9gr10fb。有效对照为 tail-baseline 与 tail-fixed-complete，后者启动前固定四个文件 SHA256，source-manifest.json 与运行后复核一致。tail-fixed 为探索运行，其 writeback 文件在启动后被替换，已标注 PROVENANCE.txt，禁止用作严格 A/B 结论；tail-fixed-final 是少了最终 RoPE 修复的中间三文件组。最终分析在 tail-analysis/comparison.json、findings.md、cross-case-token-validation.json，以及每 case 的 inventory.csv/json、jits.json；steps/dispatch/plan/jit JSONL 在组内 ubc 下。
+
+19 项 CPU 回归测试在主工作树及独立审计均通过，覆盖真实 Ascend binder key、连续/对齐、零请求与 bucket 稳定性。NPU3 多尺寸语义覆盖 Native/local copy、partial-prefix 跨 parity、writeback descriptor count/MR/local/remote/bytes；RoPE 的 head1/head32 gathered cos/sin 和 head4 NeoX cache/position 共 30 组输出逐元素 bitwise 一致。Ruff check/format 与 git diff --check 通过；全仓 format.sh ci 仍因缺 pre-commit 不可运行。主工作树修复提交为 957f6a818、83a794470、29d25e0b0。
+
+### DeepEP-Ascend 思路对照与 SIMT 实测
+
+参考上游 deepseek-ai/DeepEP-Ascend 的 4dfccac4fc345519427e1019557301c9e59e9c76。[handle.hpp 的 ring_doorbell](https://github.com/deepseek-ai/DeepEP-Ascend/blob/4dfccac4fc345519427e1019557301c9e59e9c76/deep_ep/include/deep_ep/comm/handle.hpp) 明确在 SQ head 写入之后、doorbell 前后使用两次 DDR DSB；SIMT WQE 字段写入参考 impls/ep 的 dispatch/combine。直接 GM 写、V→S join 与双 DSB 作为候选实现的显式顺序，不能用 CPU wire 编码校验代替硬件可见性验证。
+
+当前 Gather 已有每 AIV 独立 jetty/SQ/CQ、最多 64 条 WQE 的 UB staging + 批量 DataCopy 发布、CQ 每16条 checkpoint 和 inflight2048。批请求与每 AIV 通道不能再次计为 SIMT 新增收益。可测试的新增部分是并行 WQE 字段构造、直接 SQ GM 写入，以及减少逐 miss 标量操作。
+
+UB staging 直接由 VF 读取的候选出现 err341。纯 constant→GM VF probe 通过，加入 TPipe UB 读即失败；线程降为256、READ降为48仍失败，故问题已缩小到本次 UB/SIMT 地址或编译交互，不能归为 CQ 协议，也不能声称所有编译器均不支持。使用独立 GM descriptor staging 的兼容候选通过设备验证；普通 GM load 曾读到旧 descriptor，虽 READ/CQ/ready 都对，但 KV 字节大量不对，改为 asc_ldcg 绕 L1 后完整字节才通过。
+
+严格 canonical ABA 固定 NPU2、本机 Host DRAM、48行、每条656 B、8 AIV/jetty、CQ interval16、inflight2048、max_io4096。原始 a922 的 native kernel 与候选同池/同输入测量，均严格 21,136 READ、1,326 CQE、13,865,216 B KV 与 ready 路由校验通过。
+
+| 单次完整 Gather，ACL Graph P50 | 时间 |
+| --- | --- |
+| 原始 canonical，先测 | 553.75 us |
+| SIMT + GM staging + asc_ldcg，64窗口 | 725.62 us |
+| 原始 canonical，再测 | 548.69 us |
+
+候选慢约 31–32%，不合入。修改源码但关闭候选的 build-base 为549.33 us，与原始基线范围一致。额外 GM staging、每批 VF 启动及 join 的成本尚未摊薄。扩大窗口到1024，max_io32768 的同条件对照也通过全部数据检查，但 legacy720.31 us、SIMT853.48 us，仍慢约18.5%；不能把大批量改动算作已验证 SIMT 收益。
+
+分段 profiling 每类采八次，原始 canonical 的 submit/wait/finish 平均为523.285/27.636/1.999 us，SIMT64 为719.716/3.661/2.190 us。wait 更短主要伴随提交更慢，总 Gather 反而更长，不能只看 wait 判断收益。全模型旧 profiling 中 submit 约8.048 ms，占99.219 ms step约8.1%，其中独占其他可见 kernel 约5.54 ms；仅替换 WQE 构造不能承诺整网倍数提速。
+
+SIMT 结果及 SHA256 在 /home/bob/kvio-simt-native-ab-20261120/comparison.json；canonical64-trace_view.json、simt64-final-trace_view.json 可用 Perfetto 打开，CSV 同前缀。源码候选在 /home/bob/kvio-simt-urma-runtime-20261120，仅用于实验，未合入远端。原始 wire CPU oracle覆盖 partial/checkpoint/owner/ring及uint32 wrap，硬件数据校验仍是必要条件。后续若继续，应先解决直接 UB/SIMT 交互或从已有 GM 计划直接生成 WQE，避免新增暂存与细粒度 VF 启动；当前未验证这些路径的收益。
+
+### 独立 CQ 渐进回收负结果
+
+另独立测试压力等待时只回收到足够容纳新窗口，最后 wait 仍全部 drain。NPU0、8 AIV、window64、CQ16、inflight2048、max_io4096，21,136 READ/1,326 CQE、KV 与 ready 均通过。两组只换 kernel，使用同一 library，并启用同一压力计数诊断。
+
+| ABA | P50 | P95 | 每调用 pressure 计数 |
+| --- | --- | --- | --- |
+| 基线 | 463.61 us | 464.29 us | 8 |
+| 渐进回收 | 471.13 us | 475.68 us | 79 |
+| 基线复测 | 461.18 us | 461.98 us | 8 |
+
+更多的频繁 poll/queue 保存抵消了局部早返回收益，本 case 慢1.62–2.16%，不合入。不同卡/内存放置的绝对延迟不能和上面NPU2跨表比较，只采用各自同池ABA。数据与二进制摘要在 /home/bob/kvio-pressure-ab-20261120/comparison.json，独立审计在 /home/bob/kvio-native-audit-20261120/AUDIT.md 和 TAIL_REVIEW.md。
+
+全部主复现服务和独立测试池均已停止，0–3 卡已释放，未操作4–7卡上的任务。仅合入经过验证的尾段编译修复；SIMT、压力回收和此前未验证的预取改动均未合入。
+
+
+## 2026-11-20：legacy Gather 低核跨层预取重评（六层、十层）
+
+按用户要求只使用 node05 物理 NPU0–3，每个 case 两张卡；4–7 卡不参与。固定已通过 KV 字节/ready 校验的 canonical legacy kernel，主 Gather 为16 AIV/jetty、window64、CQ interval16、inflight2048，不混入 SIMT 或压力回收候选。分别测试关闭预取及提前一层、1/2/4/8-AIV 预取。预取池的 jetty 数与预取流的 vector limit 同步设置；主计算流始终32 Cube/64 Vector，主池仍16 jetty。
+
+### 十层模型与正确性门槛
+
+十层模型为 `/mnt/sfs_turbo/kvio/glm53-c8-repro-20261119/reduced-c8-ten-fourway`，从 GLM-5.3 C8 源权重保留主层0–9、原 MTP78重编号到10，保留全部256专家，不转换精度。40个shard、12,553个tensor、50.2285 GiB；derivation.json 和 validation.json 记录 payload SHA256、tensor header、量化描述及配置核验。不是早期 GLM-5.2 C4 十层模型。
+
+TP1/DP2/EP2、每rank BS16、MTP3、target FULL_DECODE_ONLY capture64、draft eager、LM head TP2，沿用已验证的官方配置。输入为固定65536-token共享前缀加suffix1000–1031、输出112 token；不是 NarrativeQA。本次重新执行 TP2 prefill，保存主10层+MTP共11层真实KV，并单独跑十层HBM生成32个参考输出。五个筛选组的cold/warm/measure/profile四阶段共640个输出均与新参考逐token一致；每轮prefix hits=2,097,152。
+
+node04和node05各提供512 MiB独立Host池，rank0远端读node04、rank1回环读node05；十层arena为488,609,792 B。并行两个case时每host合计1 GiB，低于4 GB上限。IndexShare类型为full/full/full/shared/shared/shared/full/shared/shared/shared，能将6层的Gather移到预取流；六层模型仅有3层。
+
+### 十层筛选结果：不同时间/卡对，仅用于选候选
+
+TPOT取未开启profiler的64–104输出token公共稳态窗口，两个rank均BS16；profile step取五个同类设备边界间隔，二者分开统计。实际READ取另一个8-step完整计数窗口，不能与五步或非profile时间混算IOPS。
+
+| 预取AIV | NPU | TPOT ms/token | Profile step ms | target SFA整体区间之和 ms | rank0实际READ/8steps | 其中预取READ |
+| --- | --- | --- | --- | --- | --- | --- |
+| 关闭 | 0–1 | 26.5205 | 33.4687 | 1.5953 | 896,011 | 0 |
+| 1 | 0–1 | 27.4315 | 32.4392 | 6.0370 | 913,842 | 109,395 |
+| 2 | 2–3 | 27.7220 | 35.5035 | 4.0119 | 885,423 | 109,395 |
+| 4 | 0–1 | 25.0709 | 32.1200 | 2.8065 | 889,497 | 109,395 |
+| 8 | 2–3 | 27.9294 | 34.9514 | 2.2033 | 891,165 | 109,395 |
+
+实际READ为main+prefetch两套队列的SQ增量减PUT；本次PUT=0。逐jetty按uint32环绕处理，两rank均验证error=0、pending=0、producer==retired，CQ是checkpoint数量而不是READ数。两套队列都统计，避免把转移到预取流的READ误报为消失。十层预取覆盖约12%，六层约2.8%；main context含target leader和MTP，现有总计数不能拆出逐层miss或MTP独立READ。
+
+### 低核的代价发生在哪里
+
+十层同一批6个预取调用，1/2/4/8-AIV的平均submit为757.15/418.64/216.38/115.14 us，独立wait为157.33/159.60/158.11/157.90 us。对应SFA整体区间为901.23/562.98/361.85/260.71 us，但SFA的aicore/aiv核心执行时间仍约155–164 us，launch始终32 AIC/64 AIV。证据支持预取占用部分Vector资源后延迟了全宽MIX算子的调度/完成；不能写成SFA算术本身变慢，也不能仅凭时间轴99%以上重叠声称预取被完全掩盖。
+
+低核首先拉长submit驻留，并非独立wait更长。submit内部也可能因在途压力等待，单独缩短wait或推迟CQ drain不保证改善此处竞争。预取迁移6次target Gather后，target主流Gather从约0.778 ms降到0.289 ms，但预取本身及SFA整体区间增长必须一起评估；MTP三次主流Gather仍约1.66–1.79 ms。
+
+六层先完成同卡、同一对持续运行Host池的off→p1→off控制。三个未profile轮的均值分别26.3528/25.2339/24.4892 ms/token；两次off漂移1.8636 ms，p1位于其间，不能据此认定有稳定收益。其完整数据一并保存，避免只报告最好的单轮。
+
+十层五组原始证据：`/home/bob/kvio-prefetch-ten-g2p702_w`；六层：`/home/bob/kvio-prefetch-lowcore-cx0641sh`。各case的`trace_view.json`可用Perfetto打开，`kernel_details.csv`、`rank0-analysis.json`、`ubc/queue-counts-rank{0,1}.json`及各phase summary均保留。仓库内可移植结果见`benchmarks/ubc_fuse/lowcore_20261120/`。实验运行时基于tail-fixed-complete/source固定快照，包含lookahead提交位置与独立预取核数接线；不是声称未修改的生产HEAD直接具有相同实验行为。候选配置提交ba794d7fa位于独立工作树，尚未合入远端fuse分支。
+
+### 待验证方向：宽核提交、少核等待
+
+用户提出submit放计算流、独立wait放限核预取流。该方向可以将WQE生产速度与CQ轮询占用分开，但当前数据只证明低核submit更慢，不能证明拆流端到端获益。主流submit会串行占用当前层SFA之前的时间；submit内部仍可能因inflight压力等待，尚不能理解为无等待的纯发布。少核wait也仍占AIV，不能保证与全宽MIX SFA无资源竞争。
+
+当前UrmaGatherPool.gather在一次native自定义op内同流执行submit/wait/finish，transaction还限制一个Graph submission stream。因此需要显式拆分submit与complete阶段，令少量wait worker覆盖全部持久jetty，保证submit完成事件→wait/finish→下一层consume；同context不能让前一轮wait与下一轮submit并发改SQ/CQ，plan/workspace/ready的生命周期也必须覆盖完成事件。仅在Python外层换stream或把16通道wait直接改成1个原有block，不能作为正确实现。此方向暂列后续候选，尚未进行硬件性能与Graph正确性验证。
+
+### 十层同卡、同池 ABA 最终结果
+
+三组均使用NPU0–1，复用同一对持续运行的node04/node05 exporter，每host512 MiB。同模型、快照、参考输出、源文件与客户端；8个关键运行时文件SHA256在复验前后相同。p4保留了筛选时的HCCL/DP/connector控制端口，URMA exporter端点相同，故不声称启动参数逐字只有一项不同。
+
+| 顺序 | 三轮未profile TPOT ms/token | 均值 | Profile step ms |
+| --- | --- | --- | --- |
+| 关闭，前置 | 25.1842 / 24.7022 / 24.9594 | 24.9486 | 31.0513 |
+| 4-AIV | 26.1163 / 25.4743 / 25.4136 | 25.6681 | 32.0075 |
+| 关闭，后置 | 27.5155 / 26.8892 / 26.7777 | 27.0608 | 33.5748 |
+
+两次关闭基线漂移2.1122 ms，p4处于其间；既不能把筛选的5.47%表观加速当收益，也不能把相对前置off的2.88%差异当稳定退化。当前结论是未建立可重复的净收益，保持legacy且关闭预取作为基线，不将ba794d7fa候选合入生产分支。实验patch作为非激活归档保留，便于继续验证提交与完成阶段解耦。所有自有服务及双Host池已停止，没有操作NPU4–7。
+
+完整ABA为`/home/bob/kvio-prefetch-ten-g2p702_w/aba-off-a`、`aba-p4`、`aba-off-b`；各有Perfetto `trace_view.json`。分析与复现步骤同步保存在仓库`benchmarks/ubc_fuse/lowcore_20261120/`。本次只更新实验文档及非激活候选patch，不将主工作树此前其他未提交修改一并提交。`git diff --check`通过，runtime patch相对其指定基线的`git apply --check`通过；全仓`bash format.sh ci`仍因缺少pre-commit退出，不能报告为通过。
+
+### submit / wait / finish 与 AICPU 边界
+
+canonical三个kernel均为KERNEL_TYPE_AIV_ONLY。submit执行miss扫描/向量压缩、prefix+页表地址计算、UB构造WQE、MTE写SQ和门铃，亦生成ready中的header/路由；inflight压力下还会内部等待CQ。wait按jetty取CQE、轮询owner/status、回收checkpoint并更新CQ/队列状态。finish仅1个AIV聚合sticky error，成功时不另写ready，失败时将pool置-1/路由清零；安全消费由wait+finish后的done事件保证。KV数据本体由URMA硬件搬运，AIV负责控制与元数据。
+
+当前没有AICPU实现或切换开关。submit的向量压缩/UB/MTE不能原样搬成CPU代码；wait是更适合研究的控制代理，但必须另行验证AICPU对现有CQ/SQ/doorbell的可达性、缓存与内存序，以及Graph跨engine完成依赖。finish本身几微秒、单AIV，单独搬迁可能反被启动/同步成本抵消。不能把158us的wait kernel Duration当成纯网络延迟，里面还有CQ访问/回收、执行期间的调度与资源竞争；kernel开始前排队需另看时间轴gap。现有wait每block只处理一个jetty，可保留16逻辑block在限4-AIV流分波执行；若改成4逻辑block，就必须新增跨16队列的遍历，不能漏回收。
+
+
+## 2026-11-20：BS16 / MTP3 / 95%命中，8卡并发读取四Host的Gather基准
+
+用户授权本轮使用node05全部8卡。四Host为node04/node03/node05/node07，分别服务NPU0–1/2–3/4–5/6–7；node05为本机回环，其余6卡跨机。每host仅512 MiB持久Host池，两卡使用不重叠192 MiB区间。使用已验证的canonical legacy kernel及同一binding，16 AIV/jetty、window64、CQ interval16、inflight2048，未使用预取、SIMT、SFA或全模型执行。
+
+BS16、MTP3按target一次Gather的16×(1+3)=64行构造，TopK2048，64K上下文，packed KV每行656 B。固定随机payload和indices，每行102 miss、前26行额外1 miss，总6554/131072 miss，实际命中率94.9996948%。每卡每次实际6554 READ、419 CQE、4,299,424 B有效KV；八卡每轮52,432 READ/34,395,392 B。READ是实际WQE数，CQE是checkpoint数，不将两者混用。输入membership固定，重放仍发同样的READ，不因前次已回填而将命中率提高；未模拟MTP索引复用去重。
+
+延迟覆盖submit+wait+finish全部阶段，由ACL Graph内NPU Event计时。single模式40轮、每轮一个Gather，8进程每轮同步放行；sustained模式24轮，每轮重放16次、每图16个Gather，共256次/rank。sustained为批次均摊延迟，不能冒充单调用P95。测量前后逐jetty快照验证error/pending=0、producer==retired、uint32差分READ匹配；每卡回读miss KV字节及完整ready路由均逐元素通过。
+
+| NPU | Host | 单次P50 us | 单次P95 us | 连续重放均摊P50 us |
+| --- | --- | --- | --- | --- |
+| 0 | node04 | 355.36 | 383.41 | 325.53 |
+| 1 | node04 | 309.21 | 372.52 | 325.29 |
+| 2 | node03 | 312.04 | 388.31 | 323.84 |
+| 3 | node03 | 300.23 | 396.04 | 323.89 |
+| 4 | node05 | 424.32 | 508.20 | 432.01 |
+| 5 | node05 | 420.12 | 502.14 | 431.88 |
+| 6 | node07 | 314.27 | 387.56 | 322.04 |
+| 7 | node07 | 324.21 | 388.57 | 321.84 |
+
+吞吐以同轮8进程最早host_start到最晚host_end的共同窗口计数，包含提交/完成通知开销，排除barrier等待；逐轮真实READ累加后除以对应窗口总时长，不相加各rank独立峰值。连续测量322,142,208条READ / 2.660110161 s，得到八卡同步批次有效KV吞吐 **79.4423 GB/s、121.1011 M READ/s**。其中含25%的node05回环payload；同一总窗口下跨机6卡贡献59.5817 GB/s、90.8258 M READ/s。这里是有效KV字节率，不含协议/报文开销，也不是物理链路线速；较快远端卡先完成批次、回环卡随后结束，不能当作8卡永久独立满负载的峰值之和。
+
+node05回环4–5卡本轮慢于其他三对，未通过交换卡/Host映射定位原因，不归因于网络。NPU4在实验前已为81AF8009 UB bus-error Warning，实验后状态相同；未复位，当前操作数据/CQ校验通过，此状态保留为性能结果的限制。测试服务及四个池均已释放。
+
+原始结果：`/home/bob/kvio-gather-bs16-mtp3-hit95-20261120-sw56xlgp/`。仓库归档`benchmarks/ubc_fuse/gather_hit95_20261120/`含八卡原始计数/时间、脚本、二进制与关键源码SHA256；endpoint包含活跃MR信息，不归档。重新实验必须复制到新目录、修改必要的模型/SDK及Host路径，确认8卡空闲后运行run.py；它会新建Host池并在finally停止池。不能直接在原目录重跑，否则旧barrier文件会破坏同步。
+
+
+## 2026-11-20：四卡并发，每个Host服务一张卡
+
+配置沿用BS16、MTP3、64行、TopK2048、656 B/READ、实际命中率94.9996948%；主Gather16 AIV/jetty、window64、CQinterval16、inflight2048。使用node05 NPU0–3，按顺序对应node04/node03/node05/node07；node05为本机回环。每host512 MiB池，仅一张卡在offset0读。
+
+| NPU | Host | 单次P50 us | 单次P95 us | 连续重放均摊P50 us |
+| --- | --- | --- | --- | --- |
+| 0 | node04 | 213.194 | 234.100 | 164.562 |
+| 1 | node03 | 209.009 | 230.918 | 163.269 |
+| 2 | node05 | 265.743 | 298.691 | 227.223 |
+| 3 | node07 | 210.800 | 267.450 | 162.805 |
+
+| 模式 | 每轮最慢卡设备P50/P95 us | 共同窗口P50/P95 us | 四卡加权M READ/s | 有效KV GB/s |
+| --- | --- | --- | --- | --- |
+| single | 267.471/299.279 | 421.408/472.506 | 62.474043 | 40.982972 |
+| sustained | 227.223/229.847 | 227.746/230.417 | 115.008746 | 75.445737 |
+
+计时包含submit、wait、finish。single为40轮每轮1次调用；sustained为24轮、每轮每卡256次调用，其P95为批次均摊值。吞吐采用同轮最早host_start到最晚host_end，排除barrier等待、包含host提交和完成通知开销；使用总READ/共同窗口总时长，不相加各卡独立峰值。GB/s为十进制有效KV payload，不是协议线速或物理DRAM总带宽。
+
+每卡每次实际6554 READ、419 CQE、4,299,424 B；四卡每轮26,216 READ、17,197,696 B。原始16jetty SQ/CQ均重算匹配，error/pending=0且producer=retired。每卡回读miss字节和完整ready路由通过。固定membership强制每次重放保持95%命中，不利用前一轮回填提高命中率；这是合成单算子测试，不是全网TPOT。
+
+上一轮八卡持续批次为79.442307 GB/s、121.101078 M READ/s，最慢卡均摊P50为432.221 us；本轮四卡75.445737 GB/s、115.008746 M READ/s，均摊P50为227.223 us。总吞吐约为前者94.97%，最慢卡均摊延迟下降47.43%。两轮NPU集合、Host到卡映射也不同，不将差异唯一归因于Host两卡共享。两轮均有25%本机回环payload；本轮共同窗口的跨机部分约56.584303 GB/s、86.256559 M READ/s。
+
+本轮没有使用NPU4–7，没有复位。四个自有Host池和四个测试进程已停止。原始目录：`/home/bob/kvio-gather-fourcard-hit95-rte4o8sn`。脚本重跑必须使用新目录，避免已有barrier文件；需要现有canonical native库、binding、CANN环境及四台Host的SSH/共享目录。`run.py`确认NPU0–3空闲、启动池、执行测试并在finally停止池；`summarize.py`仅CPU汇总。
+
+仓库完整原始数据和复现脚本：`benchmarks/ubc_fuse/gather_fourcard_hit95_20261120/`。Python语法/JSON解析、逐lane计数和字节/ready校验通过；全仓format.sh ci因缺pre-commit仍不可运行。
