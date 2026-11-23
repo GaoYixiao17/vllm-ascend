@@ -785,7 +785,21 @@ class AscendConfig:
                 and not bool(getattr(kv_transfer_config, "is_kv_consumer", False))
             )
         )
-        self._c8_reshape_optim_enabled = self.c8_enable_reshape_optim and self.enable_sparse_li_c8 and is_prefill_node
+        # StoreKVBlock declares DT_INT8/DT_FLOAT16/DT_BF16 only, so an fp8
+        # indexer cache has no registered kernel and fails at execution time
+        # (EZ1009, nnopExecutor == nullptr). Route fp8 to the scatter_nd
+        # fallback in AscendSFAIndexerBackend.write_cache instead of enabling
+        # reshape-optim for it. int8 stays enabled because the operator covers it.
+        c8_reshape_supported_dtype = getattr(vllm_config.attention_config, "indexer_kv_dtype", None) not in (
+            "fp8",
+            "float8_e4m3fn",
+        )
+        self._c8_reshape_optim_enabled = (
+            self.c8_enable_reshape_optim
+            and self.enable_sparse_li_c8
+            and is_prefill_node
+            and c8_reshape_supported_dtype
+        )
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
