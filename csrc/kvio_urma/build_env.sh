@@ -27,8 +27,10 @@ with_wheel=0
 with_server=0
 out="${HOME:-/tmp}/kvio-build"
 cann=""
-urma_inc="${URMA_INC:-/usr/include/ub/umdk/urma}"
-urma_lib="${URMA_LIB:-/usr/lib64}"
+# URMA UMDK location: explicit URMA_INC/URMA_LIB win; otherwise resolved from
+# common install paths before first use (see resolve_urma).
+urma_inc=""
+urma_lib=""
 
 usage() {
     cat <<'EOF'
@@ -52,13 +54,58 @@ Options:
                  back to $ASCEND_HOME_PATH, then the standard toolkit path.
 
 Environment:
-  URMA_INC       URMA UMDK header directory. Default: /usr/include/ub/umdk/urma
-  URMA_LIB       URMA UMDK library directory. Default: /usr/lib64
+  URMA_INC       URMA UMDK header directory. Auto-discovered from common paths
+                 (/usr/include/ub/umdk/urma, ...) when unset.
+  URMA_LIB       URMA UMDK library directory. Auto-discovered when unset.
 EOF
 }
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 note() { echo "== $*"; }
+
+urma_missing() {
+    cat >&2 <<'EOF'
+ERROR: URMA UMDK development files not found.
+
+Probed header paths: /usr/include/ub/umdk/urma, /usr/local/include/ub/umdk/urma,
+                     /usr/include/urma
+Probed library paths: /usr/lib64, /usr/local/lib64, /usr/local/lib, /usr/lib
+
+Fix options:
+  1. install the URMA UMDK devel package (openEuler umdk: headers under
+     /usr/include/ub/umdk/urma plus /usr/lib64/liburma.so)
+  2. point URMA_INC/URMA_LIB at existing files, e.g. against a umdk source
+     checkout: URMA_INC=<umdk>/src/urma/lib/urma/core/include
+               URMA_LIB=<directory containing liburma.so>
+EOF
+    exit 2
+}
+
+# Resolve urma_inc/urma_lib. Explicit URMA_INC/URMA_LIB must be valid (a wrong
+# explicit path is a user error worth dying on); unset values fall back to
+# probing the standard install locations. Returns 1 when headers are missing.
+resolve_urma() {
+    if [ -n "${URMA_INC:-}" ]; then
+        [ -f "$URMA_INC/urma_api.h" ] || die "URMA_INC=$URMA_INC contains no urma_api.h"
+        urma_inc="$URMA_INC"
+    else
+        local d
+        for d in /usr/include/ub/umdk/urma /usr/local/include/ub/umdk/urma /usr/include/urma; do
+            if [ -f "$d/urma_api.h" ]; then urma_inc="$d"; break; fi
+        done
+    fi
+    if [ -n "${URMA_LIB:-}" ]; then
+        [ -e "$URMA_LIB/liburma.so" ] || [ -e "$URMA_LIB/liburma.so.1" ] ||
+            die "URMA_LIB=$URMA_LIB contains no liburma.so"
+        urma_lib="$URMA_LIB"
+    else
+        local d
+        for d in /usr/lib64 /usr/local/lib64 /usr/local/lib /usr/lib; do
+            if [ -e "$d/liburma.so" ] || [ -e "$d/liburma.so.1" ]; then urma_lib="$d"; break; fi
+        done
+    fi
+    [ -n "$urma_inc" ]
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -94,28 +141,10 @@ for t in "${cpu_contract_tests[@]}"; do
 done
 note "CPU_CONTRACT_PASS (${#cpu_contract_tests[@]} binaries)"
 
-# ------------------------------------------------------------- native tier
-if [ "$tier" = "native" ]; then
-    [ "$(uname -m)" = "aarch64" ] || die "kernel.o needs the aarch64 bisheng compiler; on non-aarch64 hosts use --tier cpu"
-    if [ -z "$cann" ]; then
-        if [ -n "${ASCEND_HOME_PATH:-}" ]; then
-            cann="$ASCEND_HOME_PATH"
-        else
-            cann="/usr/local/Ascend/ascend-toolkit/latest"
-        fi
-    fi
-    [ -d "$cann" ] || die "CANN root not found: $cann (pass CANN_ROOT or source ascend-toolkit/set_env.sh)"
-    [ -x "$cann/tools/bisheng_compiler/bin/bisheng" ] ||
-        die "bisheng CCE compiler not found under $cann (full toolkit install required for kernel.o)"
-    [ -f "$urma_inc/urma_api.h" ] ||
-        die "URMA UMDK headers not found at $urma_inc (install urma devel or set URMA_INC)"
-    [ -d "$cann/lib64" ] || die "$cann/lib64 missing; is this a complete CANN toolkit root?"
-    note "native: CANN=$cann urma_inc=$urma_inc"
-    # build.sh re-runs the CPU contract tests before the native artifacts; the
-    # double run is cheap and keeps build.sh the single source of truth.
-    bash "$src/build.sh" "$cann" "$out"
-    note "NATIVE_URMA_BUILD_PASS"
-fi
+# ------------------------------------- extras (run before the native tier)
+# The extras have lighter prerequisites than the native artifacts and do not
+# depend on them; running them first means a missing CANN/bisheng/URMA
+# prerequisite cannot block the wheel or the server binary.
 
 # ------------------------------------------------------------------- wheel
 if [ "$with_wheel" = 1 ]; then
@@ -131,15 +160,39 @@ fi
 # ------------------------------------------------------------------ server
 if [ "$with_server" = 1 ]; then
     command -v gcc >/dev/null 2>&1 || die "gcc not found for --with-server"
-    [ -f "$urma_inc/urma_api.h" ] ||
-        die "URMA UMDK headers not found at $urma_inc (install urma devel or set URMA_INC)"
-    [ -e "$urma_lib/liburma.so" ] || [ -e "$urma_lib/liburma.so.1" ] ||
-        die "liburma not found in $urma_lib (install urma or set URMA_LIB)"
-    note "server: building smoke host_server (extended-import capable liburma required for RTP)"
+    resolve_urma || urma_missing
+    # host_server links -lurma: an empty urma_lib would turn -L into a silent
+    # consumer of the next argument, so require the library explicitly.
+    [ -n "$urma_lib" ] || urma_missing
+    note "server: building smoke host_server (urma: $urma_inc $urma_lib; extended-import capable liburma required for RTP)"
     gcc -O2 -Wall -Wextra -Werror -I"$urma_inc" \
         "$repo/benchmarks/ub_kvio_minimal/host_server.c" \
         -L"$urma_lib" -lurma -o "$out/host_server"
     note "host_server written to $out"
+fi
+
+# ------------------------------------------------------------- native tier
+if [ "$tier" = "native" ]; then
+    [ "$(uname -m)" = "aarch64" ] || die "kernel.o needs the aarch64 bisheng compiler; on non-aarch64 hosts use --tier cpu"
+    if [ -z "$cann" ]; then
+        if [ -n "${ASCEND_HOME_PATH:-}" ]; then
+            cann="$ASCEND_HOME_PATH"
+        else
+            cann="/usr/local/Ascend/ascend-toolkit/latest"
+        fi
+    fi
+    [ -d "$cann" ] || die "CANN root not found: $cann (pass CANN_ROOT or source ascend-toolkit/set_env.sh)"
+    [ -x "$cann/tools/bisheng_compiler/bin/bisheng" ] ||
+        die "bisheng CCE compiler not found under $cann (full toolkit install required for kernel.o)"
+    resolve_urma || urma_missing
+    [ -d "$cann/lib64" ] || die "$cann/lib64 missing; is this a complete CANN toolkit root?"
+    note "native: CANN=$cann urma_inc=$urma_inc"
+    # build.sh re-runs the CPU contract tests before the native artifacts; the
+    # double run is cheap and keeps build.sh the single source of truth. URMA
+    # include location passes through the environment; build.sh keeps its own
+    # default when URMA_INC is unset.
+    URMA_INC="$urma_inc" bash "$src/build.sh" "$cann" "$out"
+    note "NATIVE_URMA_BUILD_PASS"
 fi
 
 # ---------------------------------------------------------------- summary

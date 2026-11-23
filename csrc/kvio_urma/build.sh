@@ -17,9 +17,13 @@ g++ -std=c++17 -Wall -Wextra -Werror "$src/async_queue_test.cpp" -o "$build/asyn
 g++ -std=c++17 -Wall -Wextra -Werror "$src/gather_wqe_test.cpp" -o "$build/gather_wqe_test"
 "$build/gather_wqe_test"
 network="$cann/aarch64-linux/asc/impl/adv_api/detail/hccl/cc/src/aicpu_kfc/platform/hccp/inc/network"
+# URMA UMDK headers: default is the openEuler UMDK install location; URMA_INC
+# overrides it for machines where the stack lives elsewhere (build_env.sh
+# resolves it and passes it through).
+urma_inc="${URMA_INC:-/usr/include/ub/umdk/urma}"
 g++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$network" -I"$cann/include" \
   -I"$cann/aarch64-linux/pkg_inc/aicpu" -I"$cann/aarch64-linux/pkg_inc" \
-  -I"$cann/aarch64-linux/pkg_inc/runtime" -I/usr/include/ub/umdk/urma \
+  -I"$cann/aarch64-linux/pkg_inc/runtime" -I"$urma_inc" \
   "$src/runtime.cpp" -L"$cann/lib64" -lascendcl -lruntime -lra -ltsdclient \
   -Wl,-rpath,"$cann/lib64" -o "$build/libkvio_urma.so"
 "$cann/tools/bisheng_compiler/bin/bisheng" -xcce -std=c++17 -O2 --cce-aicore-only \
