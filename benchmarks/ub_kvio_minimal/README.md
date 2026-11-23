@@ -30,17 +30,21 @@ The server dlopen's `libhccp.so` at run time (bundled by
 (client `--oob-mode tcp`), which binds/connects the embedded IPv4.
 
 libhccp ships with the Ascend NPU driver, so pure host servers often have none
-of it installed. Both ends resolve it in the same order: an explicit
-`UMC_HCCP_LIB=<path>` override (a failing override is a hard error), dlopen
-sonames through ldconfig/`LD_LIBRARY_PATH` (the package's `lib/` dir is on the
-launcher's `LD_LIBRARY_PATH`, so dropping the file there is enough), then a
-bounded scan of `/usr/local/Ascend/driver`. The usual fix on a host server is
-copying `libhccp.so*` off an NPU node's
-`/usr/local/Ascend/driver/lib64` — either into the package's `lib/` dir or
-pointed at with `UMC_HCCP_LIB`. The packer takes the same file via
-`HCCP_LIB=<path> bash .../package_server.sh` when the build host lacks the
-driver, and `run_server.sh --selftest` reports a NOTE when the target has no
-detectable libhccp.
+of it installed — and the build host and run host may differ (the package is
+relocatable; the bundled liburma must match the run host's ubcore kernel
+driver, else `USE_SYSTEM_LIBS=1`). The launcher, the server binary and the
+client all resolve libhccp in the same order: an explicit
+`UMC_HCCP_LIB=<path>` override (a failing override is a hard error), this
+package's `lib/` dir, the ldconfig cache, then a bounded scan of
+`/usr/local/Ascend/driver`. The launcher (`run_server.sh`) performs the
+search before exec'ing the binary, appends the found library's directory to
+`LD_LIBRARY_PATH` (bundled `lib/` keeps precedence), and prints
+`libhccp: <path>` — so a package built on a driver-less host picks up the
+run host's driver copy automatically. The run host must carry the Ascend
+driver anyway (URMA and the HDC mailbox both need it). Otherwise copy
+`libhccp.so*` off an NPU node's `/usr/local/Ascend/driver/lib64` — into the
+package's `lib/` dir, or pointed at with `UMC_HCCP_LIB`, or given to the
+packer via `HCCP_LIB=<path>`.
 
 Both RaSocket ends must use the same connection tag (`kvio-smoke`, hardcoded on
 both sides) and the server needs `UMC_PHY_ID=<n>` (default 0): the Ascend
