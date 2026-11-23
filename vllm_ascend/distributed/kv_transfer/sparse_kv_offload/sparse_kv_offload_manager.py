@@ -1355,6 +1355,15 @@ class SparseKVOffloadManager:
         if getattr(self, "urma_storage", None) is not None:
             self.urma_storage.writeback(common, sampled_token_ids)
             return
+        # A native backend can fail asynchronously at any point in the step. Ask
+        # before building the commit: once the context is poisoned,
+        # commit_completed_tail_blocks would publish accepted-page PUT
+        # descriptors for a step that never completed. Reading
+        # sampled_token_ids here would also turn that failure into an
+        # unrelated AttributeError/IndexError on the way.
+        native = getattr(self, "native_storage", None)
+        if native is not None:
+            native.check_step()
         from vllm_ascend.ops.triton.sparse_offload_plan import commit_completed_tail_blocks
 
         num_decodes = min(common.num_decodes, sampled_token_ids.shape[0])
