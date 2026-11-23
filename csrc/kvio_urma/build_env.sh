@@ -54,9 +54,13 @@ Options:
                  back to $ASCEND_HOME_PATH, then the standard toolkit path.
 
 Environment:
-  URMA_INC       URMA UMDK header directory. Auto-discovered from common paths
-                 (/usr/include/ub/umdk/urma, ...) when unset.
+  URMA_INC       URMA UMDK header directory. Auto-discovered when unset
+                 (standard prefixes, the ldconfig cache, then a bounded scan
+                 of /usr /usr/local /opt $HOME and $UMDK_ROOT).
   URMA_LIB       URMA UMDK library directory. Auto-discovered when unset.
+  UMDK_ROOT      Optional umdk source checkout root, e.g. a clone of
+                 openeuler-umdk; its src/urma/lib/urma/core/include headers
+                 and build outputs are probed automatically.
 EOF
 }
 
@@ -64,45 +68,102 @@ die() { echo "ERROR: $*" >&2; exit 2; }
 note() { echo "== $*"; }
 
 urma_missing() {
-    cat >&2 <<'EOF'
-ERROR: URMA UMDK development files not found.
-
-Probed header paths: /usr/include/ub/umdk/urma, /usr/local/include/ub/umdk/urma,
-                     /usr/include/urma
-Probed library paths: /usr/lib64, /usr/local/lib64, /usr/local/lib, /usr/lib
-
-Fix options:
-  1. install the URMA UMDK devel package (openEuler umdk: headers under
-     /usr/include/ub/umdk/urma plus /usr/lib64/liburma.so)
-  2. point URMA_INC/URMA_LIB at existing files, e.g. against a umdk source
-     checkout: URMA_INC=<umdk>/src/urma/lib/urma/core/include
-               URMA_LIB=<directory containing liburma.so>
-EOF
+    {
+        echo "ERROR: URMA UMDK ${urma_inc:+headers found at $urma_inc, but the }development files were not located."
+        echo
+        echo "Auto-detection covered: standard prefixes (/usr, /usr/local), the"
+        echo "ldconfig cache, and a bounded scan of /usr /usr/local /opt \$HOME"
+        if [ -n "${UMDK_ROOT:-}" ]; then
+            echo "and \$UMDK_ROOT ($UMDK_ROOT)."
+        else
+            echo "(UMDK_ROOT was not set)."
+        fi
+        echo
+        echo "Fix options:"
+        echo "  1. install the URMA UMDK devel package (openEuler umdk: headers under"
+        echo "     /usr/include/ub/umdk/urma plus /usr/lib64/liburma.so)"
+        echo "  2. set URMA_INC/URMA_LIB to existing paths, e.g. against a umdk source"
+        echo "     checkout: URMA_INC=<umdk>/src/urma/lib/urma/core/include"
+        echo "               URMA_LIB=<directory containing liburma.so>"
+        echo "  3. if only a runtime liburma.so.1 exists, set URMA_LIB to its directory:"
+        echo "     the server links the soname file directly (no devel symlink needed)"
+        echo "  4. point UMDK_ROOT at a umdk source checkout and re-run"
+    } >&2
     exit 2
+}
+
+# Bounded filesystem scan shared by the probes: only the usual install roots,
+# depth-limited and timeout-guarded so a giant NFS tree cannot hang the build.
+# The || true guards matter: head closing the pipe SIGPIPEs find (141) and a
+# timeout kill (124) would otherwise abort the whole script under pipefail.
+scan_urma_file() {  # $1 = file name, prints the first hit path (or nothing)
+    local roots=() root
+    for root in /usr /usr/local /opt "${HOME:-}" "${UMDK_ROOT:-}"; do
+        [ -n "$root" ] && [ -d "$root" ] && roots+=("$root")
+    done
+    [ "${#roots[@]}" -gt 0 ] || return 0
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 90 find "${roots[@]}" -maxdepth 8 -name "$1" -type f 2>/dev/null | head -n 1 || true
+    else
+        find "${roots[@]}" -maxdepth 8 -name "$1" -type f 2>/dev/null | head -n 1 || true
+    fi
+    return 0
+}
+
+probe_urma_inc() {  # prints the URMA header directory (or nothing)
+    local d prefix lib_path hit
+    for d in /usr/include/ub/umdk/urma /usr/local/include/ub/umdk/urma /usr/include/urma; do
+        if [ -f "$d/urma_api.h" ]; then echo "$d"; return 0; fi
+    done
+    # ldconfig points at the installed library; its install prefix often
+    # carries the headers, and umdk source checkouts keep them under
+    # src/urma/lib/urma/core/include.
+    while IFS= read -r lib_path; do
+        [ -n "$lib_path" ] || continue
+        prefix="${lib_path%/*/*}"
+        for d in "$prefix/include/ub/umdk/urma" "$prefix/include" \
+                 "$prefix/src/urma/lib/urma/core/include"; do
+            if [ -f "$d/urma_api.h" ]; then echo "$d"; return 0; fi
+        done
+    done < <(ldconfig -p 2>/dev/null | awk '/liburma\.so/{print $NF}' | sort -u)
+    if [ -n "${UMDK_ROOT:-}" ] && [ -f "$UMDK_ROOT/src/urma/lib/urma/core/include/urma_api.h" ]; then
+        echo "$UMDK_ROOT/src/urma/lib/urma/core/include"; return 0
+    fi
+    hit="$(scan_urma_file urma_api.h)"
+    [ -n "$hit" ] && dirname "$hit"
+    return 0
+}
+
+probe_urma_lib() {  # prints the URMA library directory (or nothing)
+    local d cached hit
+    for d in /usr/lib64 /usr/local/lib64 /usr/local/lib /usr/lib; do
+        if [ -e "$d/liburma.so" ]; then echo "$d"; return 0; fi
+    done
+    cached="$(ldconfig -p 2>/dev/null | awk '/liburma\.so/{print $NF; exit}' || true)"
+    if [ -n "$cached" ] && [ -e "$cached" ]; then echo "${cached%/*}"; return 0; fi
+    hit="$(scan_urma_file liburma.so)"
+    if [ -n "$hit" ]; then echo "${hit%/*}"; return 0; fi
+    hit="$(scan_urma_file liburma.so.1)"
+    [ -n "$hit" ] && echo "${hit%/*}"
+    return 0
 }
 
 # Resolve urma_inc/urma_lib. Explicit URMA_INC/URMA_LIB must be valid (a wrong
 # explicit path is a user error worth dying on); unset values fall back to
-# probing the standard install locations. Returns 1 when headers are missing.
+# deep auto-detection. Returns non-zero when headers are missing.
 resolve_urma() {
     if [ -n "${URMA_INC:-}" ]; then
         [ -f "$URMA_INC/urma_api.h" ] || die "URMA_INC=$URMA_INC contains no urma_api.h"
         urma_inc="$URMA_INC"
     else
-        local d
-        for d in /usr/include/ub/umdk/urma /usr/local/include/ub/umdk/urma /usr/include/urma; do
-            if [ -f "$d/urma_api.h" ]; then urma_inc="$d"; break; fi
-        done
+        urma_inc="$(probe_urma_inc)"
     fi
     if [ -n "${URMA_LIB:-}" ]; then
         [ -e "$URMA_LIB/liburma.so" ] || [ -e "$URMA_LIB/liburma.so.1" ] ||
             die "URMA_LIB=$URMA_LIB contains no liburma.so"
         urma_lib="$URMA_LIB"
     else
-        local d
-        for d in /usr/lib64 /usr/local/lib64 /usr/local/lib /usr/lib; do
-            if [ -e "$d/liburma.so" ] || [ -e "$d/liburma.so.1" ]; then urma_lib="$d"; break; fi
-        done
+        urma_lib="$(probe_urma_lib)"
     fi
     [ -n "$urma_inc" ]
 }
@@ -161,13 +222,21 @@ fi
 if [ "$with_server" = 1 ]; then
     command -v gcc >/dev/null 2>&1 || die "gcc not found for --with-server"
     resolve_urma || urma_missing
-    # host_server links -lurma: an empty urma_lib would turn -L into a silent
-    # consumer of the next argument, so require the library explicitly.
+    # host_server links liburma: an empty urma_lib would turn -L into a silent
+    # consumer of the next argument, so require the library explicitly. A
+    # runtime-only install (liburma.so.1 without the devel symlink) links the
+    # soname file directly; the recorded SONAME resolves at run time.
     [ -n "$urma_lib" ] || urma_missing
+    urma_link=("-L$urma_lib" -lurma)
+    if [ ! -e "$urma_lib/liburma.so" ]; then
+        [ -e "$urma_lib/liburma.so.1" ] || urma_missing
+        urma_link=("$urma_lib/liburma.so.1")
+        note "server: no liburma.so devel symlink; linking ${urma_link[0]} directly"
+    fi
     note "server: building smoke host_server (urma: $urma_inc $urma_lib; extended-import capable liburma required for RTP)"
     gcc -O2 -Wall -Wextra -Werror -I"$urma_inc" \
         "$repo/benchmarks/ub_kvio_minimal/host_server.c" \
-        -L"$urma_lib" -lurma -o "$out/host_server"
+        "${urma_link[@]}" -o "$out/host_server"
     note "host_server written to $out"
 fi
 
