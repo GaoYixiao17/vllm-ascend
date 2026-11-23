@@ -216,6 +216,17 @@ Outputs: `libkvio_urma.so` and `kernel.o`. Keep them from the same source build
 and SDK. No large vLLM wheel rebuild is needed for this standalone C API;
 Python integration files must also be deployed into the loaded package.
 
+`build_env.sh` next to `build.sh` is a convenience wrapper for moving between
+machines: it discovers CANN, validates prerequisites (aarch64, bisheng, URMA
+devel headers) and supports `--tier cpu` for running only the CPU contract
+tests on any Linux with g++, plus `--with-wheel` / `--with-server` extras:
+
+```bash
+bash csrc/kvio_urma/build_env.sh --tier cpu            # any Linux, tests only
+bash csrc/kvio_urma/build_env.sh --out ~/kvio-build     # full native build
+bash csrc/kvio_urma/build_env.sh --with-wheel --with-server
+```
+
 ## Export remote Host DRAM
 
 The minimal exporter uses real native URMA segment/QP keys. On B:
@@ -223,8 +234,8 @@ The minimal exporter uses real native URMA segment/QP keys. On B:
 ```bash
 umask 077
 gcc -O2 -Wall -Wextra -Werror -I/usr/include/ub/umdk/urma \
-  host_server_native.c -L/usr/lib64 -lurma -o host_server_native
-./host_server_native udmac0d1e2 192.168.0.214 29764 endpoint.yaml
+  benchmarks/ub_kvio_minimal/host_server.c -L/usr/lib64 -lurma -o host_server
+./host_server udmac0d1e2 192.168.0.214 29764 endpoint.yaml
 ```
 
 Default Host allocation is 32 MiB for the integration test. An optional final

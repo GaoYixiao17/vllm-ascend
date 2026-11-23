@@ -144,6 +144,11 @@ python -m pip wheel --no-deps --no-build-isolation \
 
 `OUT` 应指向外部实验目录。构建 Python wheel 时也应使用外部源码副本，防止 setuptools 中间产物进入同步仓库。
 
+`build_env.sh`（与 build.sh 同目录）是带环境探测的分层包装：`--tier cpu` 可在任何装有 g++ 的
+Linux 上仅运行 CPU 合约测试（无需 CANN）；native 层自动发现 CANN 根目录并校验
+aarch64/bisheng/URMA devel 前置条件；`--with-wheel`/`--with-server` 顺带产出 torch 扩展
+wheel 和 smoke 测试 host_server 二进制。
+
 基础传输、Lookup/Gather 和尾块验证入口分别为：
 
 - `benchmarks/npu_urma_minimal/validate_asu_over_ubc.py`

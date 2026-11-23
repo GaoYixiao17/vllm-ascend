@@ -31,6 +31,10 @@ gcc -O2 -Wall -Wextra -Werror -I/usr/include/ub/umdk/urma host_server.c \
 ./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
 ```
 
+`bash csrc/kvio_urma/build_env.sh --with-server` from the repository root
+compiles the same binary (honoring URMA_INC/URMA_LIB overrides) next to the
+native artifacts.
+
 For the UB-G (cross-switch, RTP) variant the server must be started with the
 transport switch and the client's EID so it can publish its server-to-client
 TP handle into the endpoint file:
