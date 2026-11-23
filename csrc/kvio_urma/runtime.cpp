@@ -8,6 +8,7 @@
 #include <urma_types.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "async_queue.hpp"
 using namespace native_urma;
 static_assert(uint32_t(URMA_CTP) == kCtpTransportType, "unsupported native CTP transport ABI");
+static_assert(uint32_t(URMA_RTP) == kRtpTransportType, "unsupported native RTP transport ABI");
 static void check_call(int rc, const char* call) {
   if (rc)
     throw std::runtime_error(std::string(call) + " rc=" + std::to_string(rc));
@@ -50,6 +52,19 @@ struct NativeContext {
   unsigned device = 0, physical_device = 0, lanes = 0;
   bool initialized = false, tsd = false;
   pid_t child = -1;
+  // UB-C and UB-G share the Ubc profile; only the transport-point type differs.
+  // The kind is resolved once in open() so JFS priority slots and the import
+  // always agree, avoiding the mismatched-slot empty-CQ failure mode.
+  TransportKind kind = TransportKind::kCtp;
+  // EID of the created local jetty, in network order, taken from the QpKey the
+  // driver fills at RaCtxQpCreate. TP queries must use this jetty EID, not the
+  // context EID: perftest convention, and the two can differ.
+  union HccpEid jetty_eid{};
+  bool jetty_eid_captured = false;
+  // Pending import diagnostics from the extended RTP import. peer_tpn comes
+  // from the kernel's IMPORT ioctl output; zero means the TP never activated
+  // and every later CQE would be dropped (LOC_ACCESS_ERR + tpn=0 pattern).
+  unsigned peer_tpn = 0;
   RaInitConfig init{};
   void *ctx = nullptr, *token = nullptr, *remote_qp = nullptr,
        *remote_mem = nullptr;
@@ -202,8 +217,9 @@ struct NativeContext {
     qa.ub.jfsFlag.bs.errorSuspend = 1;
     qa.ub.jfsFlag.bs.outorderComp = 0;
     qa.ub.extMode.sqebbNum = 4096;
-    qa.ub.priority = select_ctp_priority(MAX_PRIORITY_CNT, [&](unsigned i) {
-      return caps.ub.priorityInfo[i].tpType.bs.ctp;
+    qa.ub.priority = select_priority(MAX_PRIORITY_CNT, kind, [&](unsigned i) {
+      return kind == TransportKind::kRtp ? caps.ub.priorityInfo[i].tpType.bs.rtp
+                                         : caps.ub.priorityInfo[i].tpType.bs.ctp;
     });
     queues.resize(lanes);
     std::vector<Queue> states;
@@ -224,6 +240,13 @@ struct NativeContext {
                   cq.out.swdbAddr && qi.ub.dbTokenId == 0 &&
                   qi.ub.wqebbSize == 64 && cq.out.cqeSize == 64,
               "unsupported normal queue mapping");
+      // QpKey layout is jetty_id(24) + trans_mode(4); jetty_id starts with the
+      // 16-byte EID in network order. Every jetty on this context shares that
+      // EID, so capture it once for RTP TP queries.
+      if (!jetty_eid_captured) {
+        std::memcpy(jetty_eid.raw, qi.key.value, sizeof(jetty_eid.raw));
+        jetty_eid_captured = true;
+      }
       q.state.sq = qi.ub.sqBuffVa;
       q.state.cq = cq.out.bufAddr;
       q.state.sq_db = qi.ub.dbAddr;
@@ -231,6 +254,41 @@ struct NativeContext {
       states.push_back(q.state);
     }
     return states;
+  }
+  // Query the RTP transport point from this endpoint towards the peer. The
+  // lookup keeps the peer EID in network order; base.eid is byte-reversed only
+  // for the AIV WQE encoding. The local endpoint is the created jetty's EID
+  // from its QpKey, never the context EID. Selecting the newest (last) entry
+  // avoids unreachable TPs left behind by abnormally exited processes, and
+  // UMC_TP_INDEX overrides the selection for residual-TP triage.
+  uint64_t lookup_local_tp(const EndpointValues& values) {
+    require(jetty_eid_captured, "RTP TP query requires a created local jetty");
+    unsigned char network_eid[16];
+    unhex(values.at("eid"), network_eid, 16);
+    GetTpCfg cfg{};
+    cfg.flag.bs.rtp = 1;  // RTP query flag; CTP imports never query TPs.
+    cfg.transMode = CONN_RM;
+    cfg.localEid = jetty_eid;
+    std::memcpy(cfg.peerEid.raw, network_eid, 16);
+    HccpTpInfo infos[HCCP_MAX_TPID_INFO_NUM]{};
+    unsigned num = HCCP_MAX_TPID_INFO_NUM;
+    URMA_CALL(RaCtxGetTpInfoList(ctx, &cfg, infos, &num));
+    require(num, "no RTP transport point between the configured EIDs");
+    unsigned index = num - 1;
+    if (const char* env = std::getenv("UMC_TP_INDEX"); env && *env) {
+      long parsed = -1;
+      try {
+        parsed = std::stol(env, nullptr, 10);
+      } catch (const std::exception&) {
+        require(false, "UMC_TP_INDEX is not a decimal integer");
+      }
+      require(parsed >= 0 && unsigned(parsed) < num,
+              "UMC_TP_INDEX out of range for the discovered TP list");
+      index = unsigned(parsed);
+    }
+    std::fprintf(stderr, "Native URMA rtp_tp_list=%u selected=%u handle=%llu\n",
+                 num, index, static_cast<unsigned long long>(infos[index].tpHandle));
+    return infos[index].tpHandle;
   }
   void import_peer(const EndpointValues& values) {
     QpImportInfoT peer{};
@@ -240,7 +298,31 @@ struct NativeContext {
     peer.in.ub.mode = JETTY_IMPORT_MODE_NORMAL;
     peer.in.ub.type = TARGET_TYPE_JETTY;
     peer.in.ub.tpType = kCtpTransportType;
+    if (kind == TransportKind::kRtp) {
+      // UB-G keeps the Ubc profile and flips the transport-point type to RTP.
+      // A duplex RTP import requires the extended import path with an explicit
+      // TP configuration: CANN 9.1 compatibility forwards plain imports with
+      // an empty TP config and fails. Both ends use a fixed zero PSN so the
+      // published and imported values cannot diverge.
+      peer.in.ub.mode = JETTY_IMPORT_MODE_EXP;
+      peer.in.ub.tpType = kRtpTransportType;
+      peer.in.ub.expImportCfg.tpHandle = lookup_local_tp(values);
+      peer.in.ub.expImportCfg.peerTpHandle = peer_tp_handle(values);
+      require(peer.in.ub.expImportCfg.peerTpHandle,
+              "UB-G RTP import requires a non-zero peer_tp_handle in the endpoint file");
+      peer.in.ub.expImportCfg.tag = 0;
+      peer.in.ub.expImportCfg.txPsn = 0;
+      peer.in.ub.expImportCfg.rxPsn = 0;
+      std::fprintf(stderr, "Native URMA import=EXP local_tp=%llu peer_tp=%llu psn=0/0\n",
+                   static_cast<unsigned long long>(peer.in.ub.expImportCfg.tpHandle),
+                   static_cast<unsigned long long>(peer.in.ub.expImportCfg.peerTpHandle));
+    }
     URMA_CALL(RaCtxQpImport(ctx, &peer, &remote_qp));
+    peer_tpn = peer.out.ub.tpn;
+    require(peer_tpn, "imported TP is not activated (tpn=0); check the TP query "
+                      "local_eid and the extended import path");
+    if (kind == TransportKind::kRtp)
+      std::fprintf(stderr, "Native URMA rtp_import_tpn=%u\n", peer_tpn);
     MrImportInfoT mem{};
     mem.in.key.size = std::stoul(values.at("mem_key.size"));
     require(mem.in.key.size == sizeof(urma_seg_t), "wrong native segment ABI");
@@ -356,9 +438,12 @@ struct NativeContext {
     base.region_count = region_count;
     std::ifstream file(endpoint);
     require(bool(file), "cannot open native endpoint file");
-    const auto peer = read_ctp_endpoint(file);
-    std::fprintf(stderr, "Native URMA transport=UB_CTP endpoint_protocol=%s\n",
-                 validate_ctp_endpoint(peer) ? "declared" : "legacy-default");
+    const auto peer = read_endpoint(file);
+    bool declared = false;
+    kind = resolve_transport(peer, declared);
+    std::fprintf(stderr, "Native URMA transport=%s endpoint_protocol=%s\n",
+                 kind == TransportKind::kRtp ? "UB_RTP" : "UB_CTP",
+                 declared ? "declared" : "legacy-default");
     initialize_context(name);
     const auto states = create_queues();
     import_peer(peer);

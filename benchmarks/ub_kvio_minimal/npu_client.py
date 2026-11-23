@@ -1,6 +1,7 @@
 """Real NPU GET/PUT against host_server.c; no CPU data transfer fallback."""
 import argparse
 import json
+import os
 import re
 import socket
 import time
@@ -19,8 +20,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--operations", nargs="+", choices=["GET", "PUT"], default=["GET", "PUT"])
     parser.add_argument("--result", default="npu-result.json")
+    parser.add_argument("--jetty-tp", choices=["ctp", "rtp"], default=os.environ.get("UMC_JETTY_TP", "ctp"),
+                        help="Transport-point type: ctp is UB-C (default), rtp is UB-G. "
+                             "Forwarded to the UMC runtime through UMC_JETTY_TP and must match the server.")
     parser.add_argument("--reciprocal-import-log", help="Log receiving this process's UMC stdout/stderr; experimental RM reciprocal import")
     args = parser.parse_args()
+    # UB-G keeps the Ubc profile and flips only the transport-point type to RTP;
+    # nothing normalizes CTP into RTP implicitly, so the switch must be explicit
+    # and symmetric on both ends.
+    os.environ["UMC_JETTY_TP"] = args.jetty_tp
     if not all(1 <= n <= 4096 for n in args.counts) or args.rounds < 1:
         parser.error("counts must be 1..4096 and rounds positive")
     import torch
@@ -81,7 +89,15 @@ def main():
                                  Path(args.reciprocal_import_log).read_text())
             assert matches, "runtime did not log its allocated local endpoint"
             uasid, jetty, eid = matches[0]
-            command(f"IMPORT {eid} {uasid} {jetty} 4242")
+            if args.jetty_tp == "rtp":
+                # Extended RTP import requires the client's transport-point
+                # handle; CTP imports never needed one.
+                tp = re.findall(r"tpHandle[=:](\d+)",
+                                Path(args.reciprocal_import_log).read_text())
+                assert tp, "UB-G reciprocal import needs the client tpHandle in the runtime log"
+                command(f"IMPORT {eid} {uasid} {jetty} 4242 {tp[-1]}")
+            else:
+                command(f"IMPORT {eid} {uasid} {jetty} 4242")
 
         for n in args.counts:
             for r in range(args.rounds):

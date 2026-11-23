@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #define MAX_IO 4096U
 #define STRIDE 4096U
 #define WIDTH 576U
+#define MAX_TP_LIST 128U
 #define CHECK(x) do { if (!(x)) { perror(#x); exit(2); } } while (0)
 static unsigned char pattern(size_t i, unsigned seed) {
     return (unsigned char)((i * 73 + (i >> 8) * 19 + seed * 31) ^ ((i >> 3) + seed));
@@ -24,6 +26,46 @@ static unsigned char pattern(size_t i, unsigned seed) {
 static void hex(FILE *f, const void *v, size_t n, size_t padded) {
     const unsigned char *p = v;
     for (size_t i = 0; i < padded; ++i) fprintf(f, "%02x", i < n ? p[i] : 0);
+}
+/* UB-G keeps the Ubc profile and flips only the transport-point type: the
+ * server mirrors the NIDS UMC switch, defaulting to CTP under RM and using RTP
+ * only when UMC_JETTY_TP=rtp. Nothing here normalizes CTP into RTP. */
+static int use_rtp(void) {
+    const char *env = getenv("UMC_JETTY_TP");
+    if (!env || !*env) return 0;
+    if (!strcasecmp(env, "rtp")) return 1;
+    if (!strcasecmp(env, "ctp")) return 0;
+    fprintf(stderr, "UMC_JETTY_TP must be ctp or rtp, got %s\n", env);
+    exit(2);
+}
+/* Discover the RTP transport point from this server's JFS EID towards the
+ * peer EID. The newest (last) entry is selected: TPs left behind by
+ * abnormally exited processes can be unreachable. TP retransmission attrs are
+ * never set here; the firmware rejects them and the kernel defaults apply. */
+static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
+    urma_get_tp_cfg_t cfg = {0};
+    cfg.flag.bs.rtp = 1;
+    cfg.trans_mode = URMA_TM_RM;
+    cfg.local_eid = jetty->jetty_id.eid;
+    cfg.peer_eid = *peer_eid;
+    urma_tp_info_t list[MAX_TP_LIST];
+    uint32_t cnt = MAX_TP_LIST;
+    CHECK(urma_get_tp_list(ctx, &cfg, &cnt, list) == 0);
+    CHECK(cnt > 0);
+    return list[cnt - 1].tp_handle;
+}
+/* The client's EID is a deployment fact, like the exported device name: the
+ * endpoint file is copied to the NPU container out of band, and an RTP export
+ * must publish the server-to-client TP handle at startup. UMC_PEER_EID holds
+ * the client EID as the IPv6-form text used in IMPORT commands. */
+static int parse_peer_eid(urma_eid_t *peer_eid) {
+    const char *env = getenv("UMC_PEER_EID");
+    if (!env || !*env) return 0;
+    if (inet_pton(AF_INET6, env, peer_eid) != 1) {
+        fprintf(stderr, "UMC_PEER_EID must be an IPv6-form EID, got %s\n", env);
+        exit(2);
+    }
+    return 1;
 }
 int main(int argc, char **argv) {
     if (argc != 5 && argc != 6) {
@@ -39,6 +81,7 @@ int main(int argc, char **argv) {
         cap = (size_t)bytes;
     }
     setbuf(stdout, NULL);
+    const int rtp = use_rtp();
     urma_init_attr_t init = {0}; CHECK(urma_init(&init) == 0);
     urma_device_t *dev = urma_get_device_by_name(argv[1]); CHECK(dev);
     urma_context_t *ctx = urma_create_context(dev, 0); CHECK(ctx);
@@ -65,20 +108,33 @@ int main(int argc, char **argv) {
     unsigned char qp[64] = {0}; uint32_t mode = URMA_TM_RM;
     memcpy(qp, &jetty->jetty_id, 24); memcpy(qp + 24, &mode, 4);
     FILE *f = fopen(argv[4], "w"); CHECK(f);
-    fprintf(f, "version: 1\ncluster:\n  protocol: UB_PROTO\n  token_policy: NONE\npeers:\n  - name: host-memory\n    eid: ");
+    fprintf(f, "version: 1\ncluster:\n  protocol: UB_PROTO\n  transport: %s\n  token_policy: NONE\npeers:\n  - name: host-memory\n    eid: ",
+            rtp ? "UB_RTP" : "UB_CTP");
     hex(f, &jetty->jetty_id.eid, 16, 16);
     fprintf(f, "\n    net_addr:\n      kind: NONE\n    jetties:\n      - jetty_id: %u\n        qp_key:\n          size: 32\n          value: ", jetty->jetty_id.id);
     hex(f, qp, 64, 64);
     fprintf(f, "\n        segs:\n          - seg_id: 0\n            mem_key:\n              size: %u\n              value: ", exported_size);
     hex(f, exported, exported_size, 128);
     fprintf(f, "\n            remote_addr: %" PRIu64 "\n            remote_size: %zu\n", (uint64_t)(uintptr_t)buf, cap);
+    if (rtp) {
+        urma_eid_t peer_eid;
+        if (parse_peer_eid(&peer_eid)) {
+            /* OOB phase 2, persisted for file-copy deployments: the NPU
+             * client imports with this as peer_tp_handle. Zero is rejected
+             * by the client for RTP, so fail loudly instead of exporting a
+             * silent CTP-style value. */
+            const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
+            fprintf(f, "    peer_tp_handle: %llu\n", (unsigned long long)handle);
+        }
+    }
     CHECK(fclose(f) == 0); urma_put_seg_ctx(exported);
     int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
     int one = 1; CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[3]))};
     CHECK(inet_pton(AF_INET, argv[2], &addr.sin_addr) == 1);
     CHECK(bind(fd, (void *)&addr, sizeof addr) == 0); CHECK(listen(fd, 1) == 0);
-    printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u\n", cap, argv[4], exported_size, jetty->jetty_id.id);
+    printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s\n",
+           cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP");
     int conn = accept(fd, NULL, NULL); CHECK(conn >= 0); close(fd);
     struct timeval tv = {.tv_sec = 120};
     setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -102,16 +158,45 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strncmp(line, "QUIT", 4)) { fprintf(control, "OK\n"); break; }
+        if (!strncmp(line, "TP ", 3)) {
+            /* OOB phase 2: publish this server's RTP transport-point handle
+             * towards the client EID. The client passes it as peer_tp_handle
+             * for its extended import. CTP deployments never issue this. */
+            char eid[64];
+            urma_eid_t peer_eid;
+            if (sscanf(line + 3, "%63s", eid) != 1 || inet_pton(AF_INET6, eid, &peer_eid) != 1) {
+                fprintf(control, "ERROR invalid TP\n"); continue;
+            }
+            if (!rtp) { fprintf(control, "ERROR TP requires UMC_JETTY_TP=rtp\n"); continue; }
+            const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
+            fprintf(control, "TP_OK %llu\n", (unsigned long long)handle);
+            continue;
+        }
         if (!strncmp(line, "IMPORT ", 7)) {
-            char eid[64]; unsigned uasid, id, token;
-            urma_rjetty_t remote = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY, .tp_type = URMA_CTP};
-            if (peer || sscanf(line + 7, "%63s %u %u %u", eid, &uasid, &id, &token) != 4 ||
+            char eid[64]; unsigned uasid, id, token; unsigned long long client_tp = 0;
+            urma_rjetty_t remote = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
+                                    .tp_type = rtp ? URMA_RTP : URMA_CTP};
+            /* OOB phase 1: the client supplies its transport-point handle for
+             * the extended RTP import. Both ends use a fixed zero PSN so the
+             * published and imported values cannot diverge. */
+            const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
+            if (peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
                 inet_pton(AF_INET6, eid, &remote.jetty_id.eid) != 1) {
                 fprintf(control, "ERROR invalid IMPORT\n"); continue;
             }
             remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
             urma_token_t tok = {.token = token};
-            peer = urma_import_jetty(ctx, &remote, &tok);
+            if (rtp) {
+                urma_import_jetty_ex_cfg_t ex = {0};
+                ex.tp_handle = lookup_tp(ctx, jetty, &remote.jetty_id.eid);
+                ex.peer_tp_handle = client_tp;
+                ex.tag = 0;
+                ex.tp_attr.tx_psn = 0;
+                ex.tp_attr.rx_psn = 0;
+                peer = urma_import_jetty_ex(ctx, &remote, &tok, &ex);
+            } else {
+                peer = urma_import_jetty(ctx, &remote, &tok);
+            }
             fprintf(control, peer ? "OK\n" : "ERROR peer import failed\n");
             continue;
         }

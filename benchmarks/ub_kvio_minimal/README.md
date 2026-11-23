@@ -26,9 +26,18 @@ IO. Do not increase the count until both operations pass.
 On the remote Host, using the device name corresponding to its intended EID:
 
 ```bash
-gcc -O2 -Wall -Wextra -I/usr/include/ub/umdk/urma host_server.c \
+gcc -O2 -Wall -Wextra -Werror -I/usr/include/ub/umdk/urma host_server.c \
     -L/usr/lib64 -lurma -o host_server
 ./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
+```
+
+For the UB-G (cross-switch, RTP) variant the server must be started with the
+transport switch and the client's EID so it can publish its server-to-client
+TP handle into the endpoint file:
+
+```bash
+UMC_JETTY_TP=rtp UMC_PEER_EID=<client-ipv6-eid> \
+    ./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
 ```
 
 Wait for `READY`. Copy the newly generated `endpoint.yaml` into the NPU
@@ -48,6 +57,11 @@ timeout 100 python3 -u npu_client.py \
     --endpoints endpoint.yaml --counts 1 --rounds 3 \
     --result npu-result.json > client.log 2>&1
 ```
+
+UB-G clients must switch the transport-point type explicitly
+(`export UMC_JETTY_TP=rtp` or `--jetty-tp rtp`) and use an endpoint file from
+an RTP server. The profile stays `ubc` on both paths; nothing normalizes CTP
+into RTP, and mismatched sides hang with empty CQs rather than erroring.
 
 The server terminates after the client sends `QUIT`. It accepts one client.
 Use `--operations PUT --rounds 1` to diagnose writes independently. The optional

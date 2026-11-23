@@ -2,13 +2,14 @@
 #include "endpoint.hpp"
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 using namespace native_urma;
 
 static EndpointValues parse(const std::string& text) {
   std::istringstream file(text);
-  return read_ctp_endpoint(file);
+  return read_endpoint(file);
 }
 static void reject(const std::string& text, const std::string& message) {
   try {
@@ -18,6 +19,16 @@ static void reject(const std::string& text, const std::string& message) {
     assert(std::string(error.what()).find(message) != std::string::npos);
   }
 }
+// Transport resolution with a controlled UMC_JETTY_TP environment.
+static TransportKind resolve(const EndpointValues& values, bool& declared, const char* env) {
+  if (env) setenv("UMC_JETTY_TP", env, 1);
+  else unsetenv("UMC_JETTY_TP");
+  return resolve_transport(values, declared);
+}
+static TransportKind resolve(const std::string& text, bool& declared, const char* env) {
+  return resolve(parse(text), declared, env);
+}
+
 int main() {
   const std::string legacy =
       "version: 1\ncluster:\n  protocol: UB_PROTO\n  token_policy: NONE\npeers:\n"
@@ -25,31 +36,101 @@ int main() {
       "    mem_key:\n      size: 48\n      value: ef01\n    remote_addr: 4096\n    remote_size: 8192\n";
   auto values = parse(legacy);
   assert(values.at("qp_key.size") == "32" && values.at("mem_key.value") == "ef01");
-  assert(!validate_ctp_endpoint(values));  // ABI4-compatible default, not peer attestation.
-  assert(!validate_ctp_endpoint({}));
+  assert(!validate_endpoint(values));  // ABI4-compatible default, not peer attestation.
+  assert(!validate_endpoint({}));
+
+  // CTP declarations (existing exporter contract).
   for (const std::string declaration :
        {"transport: UB_CTP\n", "tp_type: 1\n", "transport: 'CTP' \r\n", "transport: UB_CTP\ntp_type: URMA_CTP\n"})
-    assert(validate_ctp_endpoint(parse(legacy + declaration)));
-  assert(validate_ctp_endpoint(parse("protocol: UB_CTP\n")));
-  reject(legacy + "transport: RTP\n", "CTP only");
-  reject(legacy + "tp_type: 0\n", "CTP only");
-  reject(legacy + "tp_type: 2\n", "CTP only");
-  reject(legacy + "transport: UB_CTP\ntp_type: RTP\n", "CTP only");
-  reject("protocol: UB_RTP\n", "CTP only");
-  reject(legacy + "transport:\n", "CTP only");
-  reject(legacy + "tp_type: 1junk\n", "CTP only");
+    assert(validate_endpoint(parse(legacy + declaration)) == TransportKind::kCtp);
+  assert(validate_endpoint(parse("protocol: UB_CTP\n")) == TransportKind::kCtp);
+
+  // RTP declarations: names, numeric tp_type, and agreeing combinations.
+  // protocol cannot be appended to the legacy text (it already declares
+  // protocol: UB_PROTO); test it as a standalone file.
+  for (const std::string declaration :
+       {"transport: UB_RTP\n", "transport: RTP\n", "tp_type: 0\n", "transport: URMA_RTP\ntp_type: RTP\n",
+        "transport: UB_RTP\ntp_type: 0\n"})
+    assert(validate_endpoint(parse(legacy + declaration)) == TransportKind::kRtp);
+  assert(validate_endpoint(parse("protocol: UB_RTP\n")) == TransportKind::kRtp);
+
+  // Disagreeing or unsupported declarations are rejected before any RA work.
+  reject(legacy + "transport: UB_CTP\ntp_type: RTP\n", "disagree");
+  reject(legacy + "transport: UB_RTP\ntp_type: 1\n", "disagree");
+  reject(legacy + "tp_type: 2\n", "rejects");
+  reject(legacy + "transport:\n", "rejects");
+  reject(legacy + "tp_type: 1junk\n", "rejects");
   reject(legacy + "transport: UB_CTP\ntransport: RTP\n", "duplicate");
   reject(legacy + "transport: RTP\ntransport: UB_CTP\n", "duplicate");
+  reject(legacy + "transport: UB_RTP\ntransport: UB_CTP\n", "duplicate");
   reject(legacy + "qp_key:\n size: 32\n value: 0000\n", "duplicate");
-  const std::array<bool, 4> ctp = {false, false, true, true};
-  assert(select_ctp_priority(ctp.size(), [&](unsigned i) { return ctp[i]; }) == 2);
-  for (unsigned count : {0u, 4u}) {
+
+  // Resolution: legacy default CTP; explicit declarations honored; UMC_JETTY_TP
+  // overrides and must not contradict an explicit endpoint declaration.
+  bool declared = true;
+  assert(resolve(legacy, declared, nullptr) == TransportKind::kCtp && !declared);
+  assert(resolve(legacy + "transport: UB_RTP\n", declared, nullptr) == TransportKind::kRtp && declared);
+  assert(resolve(legacy, declared, "rtp") == TransportKind::kRtp && !declared);
+  assert(resolve(legacy, declared, "RTP") == TransportKind::kRtp && !declared);
+  assert(resolve(legacy, declared, "ctp") == TransportKind::kCtp && !declared);
+  assert(resolve(legacy + "transport: UB_RTP\n", declared, "rtp") == TransportKind::kRtp && declared);
+  assert(resolve(legacy + "transport: UB_CTP\n", declared, "ctp") == TransportKind::kCtp && declared);
+  for (const std::string bad : {"junk", "0", "1", "URMA_RTP"}) {
     try {
-      select_ctp_priority(count, [](unsigned) { return false; });
+      resolve(legacy, declared, bad.c_str());
       assert(false);
     } catch (const std::runtime_error& error) {
-      assert(std::string(error.what()).find("no RTP fallback") != std::string::npos);
+      assert(std::string(error.what()).find("UMC_JETTY_TP") != std::string::npos);
     }
   }
-  std::cout << "CTP_ENDPOINT_CPU_CONTRACT_PASS\n";
+  try {  // Environment contradicting an explicit declaration.
+    resolve(legacy + "transport: UB_RTP\n", declared, "ctp");
+    assert(false);
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find("contradicts") != std::string::npos);
+  }
+  try {
+    resolve(legacy + "transport: UB_CTP\n", declared, "rtp");
+    assert(false);
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find("contradicts") != std::string::npos);
+  }
+  unsetenv("UMC_JETTY_TP");
+
+  // JFS priority slots are selected per transport kind.
+  const std::array<bool, 4> ctp = {false, false, true, true};
+  const std::array<bool, 4> rtp = {true, false, false, false};
+  assert(select_priority(ctp.size(), TransportKind::kCtp, [&](unsigned i) { return ctp[i]; }) == 2);
+  assert(select_priority(rtp.size(), TransportKind::kRtp, [&](unsigned i) { return rtp[i]; }) == 0);
+  for (TransportKind kind : {TransportKind::kCtp, TransportKind::kRtp}) {
+    const char* expected = kind == TransportKind::kRtp ? "RTP" : "CTP";
+    for (unsigned count : {0u, 4u}) {
+      try {
+        select_priority(count, kind, [](unsigned) { return false; });
+        assert(false);
+      } catch (const std::runtime_error& error) {
+        assert(std::string(error.what()).find(expected) != std::string::npos);
+      }
+    }
+  }
+
+  // Peer TP handle: absent/empty means zero (CTP), hex and decimal parse, junk
+  // rejects, and UTP-style out-of-range values are still bounded by stoull.
+  assert(peer_tp_handle(values) == 0);
+  assert(peer_tp_handle(parse(legacy + "peer_tp_handle: \n")) == 0);
+  assert(peer_tp_handle(parse(legacy + "peer_tp_handle: 0x1234567890abcdef\n")) == 0x1234567890abcdefULL);
+  assert(peer_tp_handle(parse(legacy + "peer_tp_handle: 42\n")) == 42);
+  try {
+    peer_tp_handle(parse(legacy + "peer_tp_handle: 12x\n"));
+    assert(false);
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find("peer_tp_handle") != std::string::npos);
+  }
+  try {
+    peer_tp_handle(parse(legacy + "peer_tp_handle: -1\n"));
+    assert(false);
+  } catch (const std::exception&) {
+  }
+
+  std::cout << "ENDPOINT_CPU_CONTRACT_PASS\n";
 }

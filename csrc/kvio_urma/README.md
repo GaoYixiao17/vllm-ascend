@@ -11,7 +11,7 @@ Architecture and the 2026-11-15 validation scope are summarized in the
 
 ## Supported initial scope
 
-- Ascend950DT / CANN 9.1.0, UB_CTP, one dedicated live token-none Host segment.
+- Ascend950DT / CANN 9.1.0, UB_CTP or UB_RTP transport-point type, one dedicated live token-none Host segment.
 - TP1/2/4/8 configuration with PP/PCP/DCP1 and prefetch disabled. Optional MTP is restricted
   to eager `mtp`/`deepseek_mtp` with three speculative tokens.
 - Packed byte KV, including a tested 656B main plane, and separate BF16 K/RoPE.
@@ -30,21 +30,50 @@ full-model Decode correctness or model performance.
 Admission checks reject unsupported combinations.
 KVIO uses native URMA only. Legacy `kvio_mock` configurations are rejected.
 
-### CTP endpoint admission
+### Endpoint transport admission (UB-C and UB-G)
 
-The native queue/wire implementation is CTP-only. Initialization requires a
-local CTP-capable priority; it never falls back to RTP. The imported transport
-type remains ABI4's value 1, checked against the SDK's `URMA_CTP` enum at build.
-New single-peer endpoint files should explicitly include `transport: UB_CTP`
-and may include `tp_type: 1`. These declarations must agree. Explicit RTP,
-unknown/empty declarations and duplicate fields are rejected before RA/QP
-creation. This is the existing limited exporter format, not a general YAML parser.
+UB-G is not a separate profile: both paths keep the `Ubc` profile and
+`nicPosition=NETWORK_OFFLINE`; the only divide is the transport-point type.
+UB-C (same superpod direct) uses CTP and relies on link-layer reliability;
+UB-G (cross-switch) uses RTP for end-to-end reliability. The queue and WQE
+wire layouts are transport-type agnostic.
 
-Older files containing only `cluster.protocol: UB_PROTO` (or no transport
-declaration) retain the CTP default and log `endpoint_protocol=legacy-default`.
-That preserves existing ABI behavior; opaque exported keys do not attest to the
-peer protocol. Verify the exporter actually uses CTP before adding a declaration.
-A metadata label cannot convert an RTP endpoint into a supported CTP endpoint.
+Initialization requires a local priority slot whose `priorityInfo` transport
+type matches the selected kind; the slot is looked up from device caps, never
+hardcoded, and the kind is resolved once so JFS priority and the later import
+cannot disagree. Imported transport types remain ABI4's values, checked
+against the SDK's `URMA_RTP`/`URMA_CTP` enums at build. Single-peer endpoint
+files should explicitly include `transport: UB_CTP`/`UB_RTP` (or the numeric
+`tp_type: 1`/`tp_type: 0`); all present declarations must agree. Explicit
+declarations, unknown/empty values and duplicate fields are rejected before
+RA/QP creation. This is the existing limited exporter format, not a general
+YAML parser.
+
+The transport kind is resolved as: endpoint declaration, then an optional
+`UMC_JETTY_TP=ctp|rtp` environment override that must not contradict an
+explicit declaration. Nothing normalizes CTP into RTP implicitly, so a
+cross-switch deployment must request RTP explicitly — a silent CTP default
+over a switch will hang with empty CQs. Older files containing only
+`cluster.protocol: UB_PROTO` (or no transport declaration) retain the CTP
+default and log `endpoint_protocol=legacy-default`; opaque exported keys do
+not attest to the peer protocol.
+
+### RTP (UB-G) import contract
+
+RTP imports always take the extended `JETTY_IMPORT_MODE_EXP` path with an
+explicit TP configuration: CANN 9.1's compatibility layer forwards plain
+imports with an all-zero TP config and the kernel rejects them. The local TP
+handle comes from `RaCtxGetTpInfoList` queried with the RTP flag from the
+context EID (driver-assigned at `RaCtxInit`) towards the peer EID; the newest
+list entry is selected to skip TPs stranded by abnormally exited processes,
+and `UMC_TP_INDEX` overrides the selection for triage. The endpoint file must
+carry a non-zero `peer_tp_handle` published out of band by the exporter
+(the server writes it from `UMC_PEER_EID` at startup); a missing handle fails
+import with EINVAL. Both ends use a fixed zero PSN so published and imported
+values cannot diverge. TP retransmission attributes are never set from user
+space — the firmware rejects those calls (128100/EINVAL) and kernel defaults
+apply. After import, a zero `tpn` is rejected immediately: it means the TP
+never activated and every WQE would be dropped with empty CQs (0x3002).
 
 ## Memory and stream ownership
 

@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <istream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace native_urma {
-// ABI4's queue and wire implementation supports CTP only. No RTP fallback.
+// The queue and WQE wire layout is transport-type agnostic: RTP reliability
+// lives in the transport-point layer below the SQE encoding. urma_tp_type_t
+// numbering: URMA_RTP == 0, URMA_CTP == 1.
 constexpr uint32_t kCtpTransportType = 1;
+constexpr uint32_t kRtpTransportType = 0;
+
+enum class TransportKind { kCtp, kRtp };
+
 using EndpointValues = std::map<std::string, std::string>;
 
 inline std::string endpoint_scalar(std::string value) {
@@ -22,25 +30,49 @@ inline std::string endpoint_scalar(std::string value) {
 }
 
 inline bool ctp_name(const std::string& value) { return value == "CTP" || value == "UB_CTP" || value == "URMA_CTP"; }
+inline bool rtp_name(const std::string& value) { return value == "RTP" || value == "UB_RTP" || value == "URMA_RTP"; }
 
-// Returns whether the endpoint explicitly declares CTP. Legacy UB_PROTO-only
-// files retain ABI4's CTP default; their opaque keys do not prove peer protocol.
-inline bool validate_ctp_endpoint(const EndpointValues& values) {
-  bool declared = false;
+// tp_type uses urma_tp_type_t numbering: URMA_RTP = 0, URMA_CTP = 1.
+inline bool tp_type_number(const std::string& value, TransportKind& kind) {
+  if (value == "1") { kind = TransportKind::kCtp; return true; }
+  if (value == "0") { kind = TransportKind::kRtp; return true; }
+  return false;
+}
+
+inline std::optional<TransportKind> parse_transport_value(const std::string& key, const std::string& value) {
+  if (ctp_name(value)) return TransportKind::kCtp;
+  if (rtp_name(value)) return TransportKind::kRtp;
+  if (key == "tp_type") {
+    TransportKind kind{};
+    if (tp_type_number(value, kind)) return kind;
+  }
+  return std::nullopt;
+}
+
+// Returns the transport declared by protocol/transport/tp_type keys. A value
+// must be present only when explicitly declared: all present declarations must
+// agree. Legacy UB_PROTO-only files keep ABI4's CTP default (nullopt); their
+// opaque keys do not prove the peer protocol.
+inline std::optional<TransportKind> validate_endpoint(const EndpointValues& values) {
+  std::optional<TransportKind> declared;
   for (const char* key : {"protocol", "transport", "tp_type"}) {
     const auto it = values.find(key);
     if (it == values.end()) continue;
     const auto& value = it->second;
-    if (std::string(key) == "protocol" && value == "UB_PROTO") continue;
-    if (!ctp_name(value) && !(std::string(key) == "tp_type" && value == "1"))
-      throw std::runtime_error(std::string("native URMA supports CTP only: unsupported endpoint ") + key + "=" + value);
-    declared = true;
+    if (std::string(key) == "protocol" && value == "UB_PROTO") continue;  // legacy default
+    const auto parsed = parse_transport_value(key, value);
+    if (!parsed)
+      throw std::runtime_error(std::string("native URMA endpoint rejects ") + key + "=" + value);
+    if (declared && *declared != *parsed)
+      throw std::runtime_error(std::string("native URMA endpoint transport declarations disagree at ") +
+                               key + "=" + value);
+    declared = parsed;
   }
   return declared;
 }
 
 // Deliberately limited to the existing single-peer exporter format, not YAML.
-inline EndpointValues read_ctp_endpoint(std::istream& file) {
+inline EndpointValues read_endpoint(std::istream& file) {
   EndpointValues values;
   std::string line, section;
   while (std::getline(file, line)) {
@@ -54,14 +86,58 @@ inline EndpointValues read_ctp_endpoint(std::istream& file) {
     if (key == "size" || key == "value") key = section + "." + key;
     if (!values.emplace(key, value).second) throw std::runtime_error("duplicate native endpoint field: " + key);
   }
-  validate_ctp_endpoint(values);
   return values;
 }
 
-template <class IsCtp>
-inline unsigned select_ctp_priority(unsigned count, IsCtp is_ctp) {
+// UB-G is not a separate profile: it keeps the Ubc profile and flips only the
+// transport-point type to RTP. Nothing normalizes CTP into RTP implicitly, so
+// a cross-switch deployment must request RTP explicitly, either by declaring
+// it in the endpoint file or through UMC_JETTY_TP=rtp (the same switch the
+// NIDS UMC runtime uses, keeping deployments symmetric). UMC_JETTY_TP accepts
+// only "ctp" or "rtp" (case-insensitive) and must not contradict an explicit
+// endpoint declaration.
+inline TransportKind resolve_transport(const EndpointValues& values, bool& declared) {
+  const auto endpoint_kind = validate_endpoint(values);
+  declared = endpoint_kind.has_value();
+  TransportKind kind = endpoint_kind.value_or(TransportKind::kCtp);
+  const char* override_env = std::getenv("UMC_JETTY_TP");
+  if (override_env && *override_env) {
+    std::string lower = endpoint_scalar(override_env);
+    for (char& c : lower) c = c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    if (lower == "ctp") kind = TransportKind::kCtp;
+    else if (lower == "rtp") kind = TransportKind::kRtp;
+    else throw std::runtime_error(std::string("UMC_JETTY_TP must be ctp or rtp, got ") + override_env);
+    if (endpoint_kind && *endpoint_kind != kind)
+      throw std::runtime_error("UMC_JETTY_TP contradicts the endpoint transport declaration");
+  }
+  return kind;
+}
+
+// JFS priority slots are bound to one transport type. The slot must be chosen
+// with the same transport kind later used at import time; a mismatched slot
+// leaves WQEs unconsumed with permanently empty CQs.
+template <class SlotIs>
+inline unsigned select_priority(unsigned count, TransportKind kind, SlotIs slot_is) {
   for (unsigned i = 0; i < count; ++i)
-    if (is_ctp(i)) return i;
-  throw std::runtime_error("native URMA supports CTP only: local CTP priority unavailable (no RTP fallback)");
+    if (slot_is(i)) return i;
+  throw std::runtime_error(kind == TransportKind::kRtp
+                               ? "native URMA local RTP priority unavailable"
+                               : "native URMA local CTP priority unavailable");
+}
+
+// RTP duplex imports require the peer TP handle published out of band; CTP
+// imports never read it. Hex or decimal forms are both accepted. Signed
+// strings are rejected explicitly: stoull would silently wrap them.
+inline uint64_t peer_tp_handle(const EndpointValues& values) {
+  const auto it = values.find("peer_tp_handle");
+  if (it == values.end() || it->second.empty()) return 0;
+  const std::string& text = it->second;
+  if (text.find_first_of("+-") != std::string::npos)
+    throw std::runtime_error("native URMA endpoint rejects peer_tp_handle=" + text);
+  size_t used = 0;
+  const uint64_t handle = std::stoull(text, &used, 0);
+  if (used != text.size())
+    throw std::runtime_error("native URMA endpoint rejects peer_tp_handle=" + text);
+  return handle;
 }
 }  // namespace native_urma

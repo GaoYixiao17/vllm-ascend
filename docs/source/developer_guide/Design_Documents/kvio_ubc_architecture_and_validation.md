@@ -173,3 +173,31 @@ python -m pip wheel --no-deps --no-build-isolation \
 5. 补齐网络断开、未知延迟 DMA 等硬件故障和恢复测试，以及多卡长期运行验收。
 6. 在正确性通过后测量实际 HBM 节省、搬运带宽、时延和模型吞吐，形成性能结论。
 7. 若需要对象服务语义，单独完成真实 ASU/UMC 集成及隔离验证；当前 UBC 原生段测试不替代该工作。
+
+## UB-G（RTP）路径改造（2026-11-23，未真机验证）
+
+UB-G 不是独立的 profile：与 UB-C 同为 `Ubc` profile、`NETWORK_OFFLINE`、`Rm` 连接模式，
+唯一分水岭是传输点类型从 CTP 改为 RTP（跨交换机链路层不保证无损，需要端到端重传）。
+本轮把 `csrc/kvio_urma/` 原生传输从 CTP-only 改造为按端点声明/环境变量选择 CTP 或 RTP：
+
+- `endpoint.hpp`：端点文件新增 `transport: UB_RTP`（或 `tp_type: 0`/`peer_tp_handle`）声明，
+  多处声明必须一致；`UMC_JETTY_TP=ctp|rtp` 可覆盖但不能与显式声明矛盾（UB-G 不会隐式归一化，
+  profile 仍是 Ubc，漏配会静默退回 CTP 并跨交换机挂死）；JFS priority 槽位按传输类型查表选择；
+  新增 `peer_tp_handle` 解析。
+- `runtime.cpp`：RTP import 一律走 `JETTY_IMPORT_MODE_EXP` 扩展路径（CANN 9.1 兼容层把普通
+  import 转发为空 TP 配置的 `_ex` ioctl 被内核拒绝）；本地 TP 句柄经 `RaCtxGetTpInfoList`
+  以 RTP 标志查询，local_eid 用创建后 jetty QpKey 里的 EID（非 context EID），默认选列表
+  最后一项避开残留 TP，`UMC_TP_INDEX` 可指定；import 后校验 `tpn` 非零（tpn=0 意味着 TP
+  未激活，后续 CQE 全被丢弃、表现为 0x3002）；PSN 双端固定 0；不在用户态设置 TP 重传参数
+  （固件/内核拒绝，128100/EINVAL 为常态告警，内核默认值生效）。
+- `benchmarks/ub_kvio_minimal/host_server.c`：server 侧对称支持——`UMC_JETTY_TP=rtp` +
+  `UMC_PEER_EID` 启动时把 server→client 的 TP 句柄写入 endpoint 文件；控制面新增 `TP` 命令；
+  IMPORT 命令在 RTP 下要求带 client TP 句柄并走 `urma_import_jetty_ex`。
+- `benchmarks/ub_kvio_minimal/npu_client.py`：新增 `--jetty-tp` 透传 `UMC_JETTY_TP`。
+- WQE/SQE 线格式与传输类型无关，`kernel.cpp`/`wire.hpp` 不变；token_id>>8、EID swap 等既有
+  约定保持。
+
+依据：NIDS UB-G 路径改动记录与建联/数据路径易错点清单（2026-11-23）。**本节改动仅完成代码
+级实现与 CPU 合约测试更新，未做真机验证**：RTP import、TP 激活、跨交换机数据搬运及 0x3002
+相关排查都待 A5 跨交换机环境实测。已知未决项与 UMC 运行时相同：用户态无法设置 RTP 重传参数，
+若内核默认值不重传则需驱动/固件侧解决。
