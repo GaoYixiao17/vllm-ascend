@@ -8,7 +8,7 @@ from vllm_ascend.ops.triton.kvio_graph import latch_submission_error
 from vllm_ascend.ops.triton.storage_block import accepted_prefix, completed_block
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_requests"])
 def _plan_writeback(
     geometry,
     snapshot,
@@ -32,7 +32,7 @@ def _plan_writeback(
     POOLS: tl.constexpr,
     PLANE_LAYERS: tl.constexpr,
     PAGE: tl.constexpr,
-    REQUESTS: tl.constexpr,
+    num_requests,
     SAMPLE_WIDTH: tl.constexpr,
     SAMPLE_ROW_STRIDE: tl.constexpr,
     SAMPLE_COL_STRIDE: tl.constexpr,
@@ -48,15 +48,17 @@ def _plan_writeback(
     token_offset = tl.arange(0, PAGE_BLOCK)
     sample_column = tl.arange(0, SAMPLE_BLOCK)
     request_index = tl.arange(0, REQUEST_BLOCK)
-    all_pools = tl.load(request_pools + request_index, request_index < REQUESTS, other=-1)
+    # Keep the duplicate-pool vector stable as requests finish. Inactive
+    # capacity entries remain masked; tail batches need no new bucket kernel.
+    all_pools = tl.load(request_pools + request_index, request_index < num_requests, other=-1)
     count = tl.full((), 0, tl.int64)
     dropped = tl.full((), 0, tl.int64)
     invalid = tl.full((), False, tl.int1)
     capacity: tl.constexpr = min(MAX_IO, SNAPSHOT_CAPACITY)
-    for req in range(REQUESTS):
+    for req in range(num_requests):
         pool = tl.load(request_pools + req).to(tl.int64)
         pool_ok = (pool >= 0) & (pool < POOLS)
-        repeated = (request_index < REQUESTS) & (request_index != req) & (all_pools == pool)
+        repeated = (request_index < num_requests) & (request_index != req) & (all_pools == pool)
         duplicate = tl.sum(repeated.to(tl.int32), 0) > 0
         invalid = invalid | ~pool_ok | duplicate
         confirmed_prefix = tl.load(confirmed + pool, pool_ok, other=0).to(tl.int64)
@@ -80,7 +82,8 @@ def _plan_writeback(
                 eligible = pool_ok & ~duplicate & (width > 0) & completed_block(logical, changed, prefix, present, PAGE)
                 if eligible:
                     host = tl.load(host_blocks + pool * 2 + parity).to(tl.int64)
-                    host_ok = (host >= 0) & (host < pages)
+                    first = tl.load(geometry + plane_layer * 6 + 5) if DIRECT else 0
+                    host_ok = (host >= first) & (host < pages)
                     invalid = invalid | ~host_ok
                     if host_ok:
                         if count < capacity:
@@ -229,7 +232,7 @@ def plan_writeback(
         snapshot.shape[0],
         triton.next_power_of_2(page_size),
         triton.next_power_of_2(sampled.shape[1]),
-        triton.next_power_of_2(num_requests),
+        triton.next_power_of_2(max(pools, num_requests)),
     )
 
 

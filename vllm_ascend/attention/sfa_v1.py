@@ -53,6 +53,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
     enable_sp,
+    enable_sparse_kv_offload_custom_op,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -766,6 +767,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The user-facing switches control these layouts independently. LI C8
         # applies only to layers that own an indexer cache.
         self.enable_sparse_sfa_c8 = ascend_config.enable_sparse_sfa_c8
+        if self.enable_sparse_sfa_c8 and not enable_sparse_kv_offload_custom_op():
+            raise RuntimeError("Packed sparse attention requires the matching custom operator binding")
         if self.qk_rope_head_dim == 0 and self.enable_sparse_sfa_c8:
             raise NotImplementedError("NoPE SFA currently requires an unquantized latent KV cache.")
         self.enable_sparse_li_c8 = self.has_indexer and self.indexer.enable_sparse_li_c8

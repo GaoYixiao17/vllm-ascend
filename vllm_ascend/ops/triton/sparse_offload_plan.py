@@ -5,8 +5,6 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.storage_block import accepted_prefix, completed_block
-
 _PROLOG_SLOT_BLOCK_SIZE = 128
 
 
@@ -52,7 +50,9 @@ def write_fused_current_kv(current_k, current_v, cache_k, cache_v, slots, query_
     )
 
 
-@triton.jit
+# Partial batches and individual MTP iterations change these bounds. Keep them
+# runtime scalars instead of compiling a planning kernel for every tail shape.
+@triton.jit(do_not_specialize=["TOKENS", "ACTUAL", "COPY", "MAPPED", "REQUESTS"])
 def _prepare_positions_and_prolog_slots(
     source,
     previous,
@@ -63,11 +63,11 @@ def _prepare_positions_and_prolog_slots(
     computed_tokens,
     query_offsets,
     slots,
-    TOKENS: tl.constexpr,
-    ACTUAL: tl.constexpr,
-    COPY: tl.constexpr,
-    MAPPED: tl.constexpr,
-    REQUESTS: tl.constexpr,
+    TOKENS,
+    ACTUAL,
+    COPY,
+    MAPPED,
+    REQUESTS,
     WIDTH: tl.constexpr,
     STRIDE: tl.constexpr,
     POOLS: tl.constexpr,
@@ -399,7 +399,8 @@ def store_current(
     )
 
 
-@triton.jit
+# The descriptor loop has identical semantics for every active request count.
+@triton.jit(do_not_specialize=["MR", "REMOTE", "TASKS"])
 def _prepare_tail_pages(
     cache,
     host_address,
@@ -424,9 +425,9 @@ def _prepare_tail_pages(
     native_remote_offsets,
     NATIVE: tl.constexpr,
     DIRECT: tl.constexpr,
-    TASKS: tl.constexpr,
-    MR: tl.constexpr,
-    REMOTE: tl.constexpr,
+    TASKS,
+    MR,
+    REMOTE,
     BYTES: tl.constexpr,
     CAPACITY: tl.constexpr,
     HOST_PAGES: tl.constexpr,
@@ -563,6 +564,8 @@ def prepare_tail_pages(
     native_workspace=None,
     native_mr=0,
     native_remote=0,
+    remote_table=None,
+    remote_pages=None,
 ):
     """Admit/rotate clean pages and reserve this step's ordered KV writes.
 
@@ -570,6 +573,15 @@ def prepare_tail_pages(
     pool address. A5's bishengir cannot lower ``hivm.hir.pointer_cast`` of a
     runtime i64 scalar, so the address has to arrive as device memory.
     """
+    requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
+    if requests == 0:
+        # The native descriptor loop is empty too. Avoid an invalid (0, 2)
+        # local launch and skip argument preparation for inactive DP ranks.
+        return
+    # Packed C8 is a byte payload, including its BF16 RoPE and scale fields.
+    # Reinterpret FP8 before Triton tail clears/copies rather than casting values.
+    if cache.element_size() == 1:
+        cache = cache.view(torch.int8)
     if host_address is None:
         host_address = torch.tensor([host.data_ptr()], dtype=torch.int64, device=cache.device)
     elif isinstance(host_address, int):
@@ -590,7 +602,7 @@ def prepare_tail_pages(
         if ws is not None
         else (cache,) * 8
     )
-    requests = getattr(metadata, "num_decodes", metadata.cum_query_lens.numel())
+    table = metadata.block_table if remote_table is None else remote_table
     grid = (1, 1) if ws is not None else (requests, 2)
     _prepare_tail_pages[grid](
         cache,
@@ -614,14 +626,14 @@ def prepare_tail_pages(
         native_remote,
         cache.element_size(),
         ws.mr_ids.numel() if ws is not None else 1,
-        host.shape[0],
+        host.shape[0] if remote_pages is None else remote_pages,
         cache.shape[-1],
         cache.shape[1],
         page_size,
         cache.shape[0],
-        metadata.block_table.shape[1],
-        metadata.block_table.stride(0),
-        metadata.block_table,
+        table.shape[1],
+        table.stride(0),
+        table,
         publish,
         2048,
         # A5 bishengir crashes in ConvertLinalgRToBinary when lowering
@@ -667,24 +679,25 @@ def _commit_completed_tail_blocks(
             columns < SAMPLED_WIDTH,
             other=-1,
         )
-        prefix = accepted_prefix(tl.load(confirmed + pool), token)
+        prefix = tl.load(confirmed + pool) + tl.sum((token >= 0).to(tl.int32), 0)
         state = (plane_layer * POOLS + pool) * 2 + parity
         logical = tl.load(tags + state)
         changed = tl.load(dirty + state)
-        row = tl.arange(0, PAGE)
-        initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
-        if completed_block(logical, changed, prefix, initialized, PAGE):
-            if WRITE:
-                source = tl.load(addresses + plane * LAYERS + layer).to(tl.pointer_type(ELEMENT))
-                target = tl.load(addresses + (plane + 2) * LAYERS + layer).to(tl.pointer_type(ELEMENT))
-                host_block = tl.load(host_blocks + pool * 2 + parity)
-                hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
-                col = tl.arange(0, BLOCK)
-                for chunk in range(tl.cdiv(PAGE * dimension, BLOCK)):
-                    offset = chunk * BLOCK + col
-                    payload = tl.load(source + hot * dimension + offset, offset < PAGE * dimension, other=0)
-                    tl.store(target + host_block * PAGE * dimension + offset, payload, offset < PAGE * dimension)
-            tl.store(dirty + state, 0)
+        if (logical >= 0) & ((logical + 1) * PAGE <= prefix) & (changed != 0):
+            row = tl.arange(0, PAGE)
+            initialized = tl.load(valid + state * PAGE + row).to(tl.int32)
+            if tl.sum(initialized, 0) == PAGE:
+                if WRITE:
+                    source = tl.load(addresses + plane * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                    target = tl.load(addresses + (plane + 2) * LAYERS + layer).to(tl.pointer_type(ELEMENT))
+                    host_block = tl.load(host_blocks + pool * 2 + parity)
+                    hot = pool * STRIDE + STRIDE - 3 * PAGE + parity * 2 * PAGE
+                    col = tl.arange(0, BLOCK)
+                    for chunk in range(tl.cdiv(PAGE * dimension, BLOCK)):
+                        offset = chunk * BLOCK + col
+                        payload = tl.load(source + hot * dimension + offset, offset < PAGE * dimension, other=0)
+                        tl.store(target + host_block * PAGE * dimension + offset, payload, offset < PAGE * dimension)
+                tl.store(dirty + state, 0)
 
 
 def commit_completed_tail_blocks(
@@ -706,7 +719,7 @@ def commit_completed_tail_blocks(
     if num_requests == 0:
         return
     layers, pools = tags.shape[1:3]
-    element = tl.int8 if cache.dtype == torch.int8 else tl.bfloat16
+    element = tl.int8 if cache.element_size() == 1 else tl.bfloat16
     _commit_completed_tail_blocks[(2 * layers, num_requests, 2)](
         addresses,
         tags,
@@ -739,6 +752,8 @@ def _resident_plan_inputs(
     pool_table,
     indices,
     query_table,
+    query_lengths,
+    key_lengths,
     TOPK: tl.constexpr,
     CONTROL: tl.constexpr,
     PLAN_STRIDE: tl.constexpr,
@@ -763,6 +778,10 @@ def _resident_plan_inputs(
             tl.device_assert(False, "Gather route exceeds the KV pool stride")
     pool = tl.where(valid_pool, pool, 0)
     tl.store(indices + row * TOPK + col, tl.where(valid_pool, route - 1, -1), col < TOPK)
+    # Each row owns a selected KV sequence; pool capacity and original token
+    # positions are not attention lengths after Gather.
+    tl.store(query_lengths + row, row + 1)
+    tl.store(key_lengths + row, tl.sum(((col < TOPK) & valid_pool & (route > 0)).to(tl.int32), 0))
     for begin in range(tl.cdiv(PAGES, BLOCK)):
         page = begin * BLOCK + col
         physical = tl.load(pool_table + pool * PAGES + page, page < PAGES, other=0)
@@ -772,9 +791,8 @@ def _resident_plan_inputs(
 def resident_plan_inputs(topk, membership, pool_table, control_offset):
     """Convert a completed compact Gather plan to ordinary paged SFA inputs.
 
-    The device assertions are disabled because A5 bishengir crashes in
-    ConvertLinalgRToBinary when lowering ``tt.assert``; an unresolved miss then
-    surfaces as an out-of-range route instead of a device trap.
+    The device assertions intentionally run in debug mode without CPU reads or
+    stream synchronization, including during ACLGraph capture/replay.
     """
     if topk.ndim != 2 or membership.shape != (topk.shape[0], 1, control_offset + 16):
         raise ValueError("Resident SFA requires matching TopK and complete ready plan rows")
@@ -782,19 +800,88 @@ def resident_plan_inputs(topk, membership, pool_table, control_offset):
         raise ValueError("Resident SFA requires routes and a paged pool table")
     indices = torch.empty_like(topk, dtype=torch.int32).unsqueeze(1)
     table = torch.empty((topk.shape[0], pool_table.shape[1]), dtype=torch.int32, device=topk.device)
+    # Keep both length pointers 16-byte aligned for every query row count.
+    # An odd/small tail otherwise changes Triton's pointer-alignment
+    # specialization and can compile a new planning kernel during Decode.
+    rows = topk.shape[0]
+    length_stride = triton.cdiv(rows, 4) * 4
+    lengths = torch.empty((2, length_stride), dtype=torch.int32, device=topk.device)
+    query_lengths, key_lengths = lengths[:, :rows].unbind()
     _resident_plan_inputs[(topk.shape[0],)](
         topk,
         membership,
         pool_table,
         indices,
         table,
+        query_lengths,
+        key_lengths,
         topk.shape[1],
         control_offset,
         membership.stride(0),
         pool_table.shape[1],
         pool_table.shape[0],
         triton.next_power_of_2(topk.shape[1]),
-        debug=False,
-        sanitize_overflow=False,
+        debug=True,
     )
-    return indices, table
+    return indices, table, query_lengths, key_lengths
+
+
+_LEGACY_PLAN_CONTROL_OFFSET = 16384
+_PLAN_CONTROL_WORDS = 16
+
+
+@triton.jit
+def _legacy_overlap_membership(
+    source,
+    destination,
+    SOURCE_CONTROL: tl.constexpr,
+    TARGET_CONTROL: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    target = destination + row * (TARGET_CONTROL + 16)
+    # The old operator owns a full legacy membership row. Keep its scratch
+    # private so native updates cannot corrupt a shared cohort miss plan.
+    for chunk in range(tl.cdiv(TARGET_CONTROL - TOPK, BLOCK)):
+        offset = chunk * BLOCK + col
+        tl.store(target + offset, 0, offset < TARGET_CONTROL - TOPK)
+    original = source + row * (SOURCE_CONTROL + 16)
+    route = tl.load(original + SOURCE_CONTROL - TOPK + col, col < TOPK, other=0)
+    tl.store(target + TARGET_CONTROL - TOPK + col, route, col < TOPK)
+    header = tl.load(original + SOURCE_CONTROL + col, col < 16, other=0)
+    header = tl.where(col == 3, TARGET_CONTROL - TOPK, header)
+    tl.store(target + TARGET_CONTROL + col, header, col < 16)
+
+
+def legacy_overlap_membership(membership, topk_width, control_offset, *, out=None):
+    """Publish a private wide signed-route plan for the legacy fused consumer."""
+    if (
+        membership.ndim != 3
+        or membership.shape[1:] != (1, control_offset + _PLAN_CONTROL_WORDS)
+        or membership.dtype != torch.int16
+        or not membership.is_contiguous()
+        or topk_width != 2048
+        or control_offset not in (2080, _LEGACY_PLAN_CONTROL_OFFSET)
+    ):
+        raise ValueError("Legacy overlap requires a complete INT16 NPU Lookup plan and TopK2048")
+    shape = (membership.shape[0], 1, _LEGACY_PLAN_CONTROL_OFFSET + _PLAN_CONTROL_WORDS)
+    result = torch.empty(shape, dtype=membership.dtype, device=membership.device) if out is None else out
+    if (
+        result.shape != shape
+        or result.dtype != membership.dtype
+        or result.device != membership.device
+        or not result.is_contiguous()
+        or result.data_ptr() == membership.data_ptr()
+    ):
+        raise ValueError("Legacy overlap requires matching private INT16 output storage")
+    _legacy_overlap_membership[(membership.shape[0],)](
+        membership,
+        result,
+        control_offset,
+        _LEGACY_PLAN_CONTROL_OFFSET,
+        topk_width,
+        2048,
+    )
+    return result

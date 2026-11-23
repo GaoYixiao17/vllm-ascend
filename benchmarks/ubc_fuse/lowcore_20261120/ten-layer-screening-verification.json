@@ -1,0 +1,1013 @@
+{
+  "off": {
+    "phases": {
+      "cold": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 26.375114727897426
+      },
+      "warm": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 26.645560525898865
+      },
+      "measure": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 26.520497851835554
+      },
+      "profile-bs16": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.251643572645275
+      }
+    },
+    "ranks": {
+      "0": {
+        "steps": 8,
+        "read": 896011,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 896011,
+            "cqes": 56735,
+            "per_jetty_wqes": [
+              52815,
+              53746,
+              53640,
+              54466,
+              54205,
+              53714,
+              54453,
+              54448,
+              56548,
+              56970,
+              57648,
+              58072,
+              58173,
+              58736,
+              59389,
+              58988
+            ],
+            "per_jetty_cqes": [
+              3353,
+              3397,
+              3406,
+              3450,
+              3434,
+              3405,
+              3446,
+              3448,
+              3574,
+              3613,
+              3642,
+              3675,
+              3681,
+              3721,
+              3769,
+              3721
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 0,
+            "wqes": 0,
+            "cqes": 0,
+            "per_jetty_wqes": [],
+            "per_jetty_cqes": []
+          }
+        }
+      },
+      "1": {
+        "steps": 8,
+        "read": 925224,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 925224,
+            "cqes": 58515,
+            "per_jetty_wqes": [
+              53274,
+              53313,
+              53705,
+              53739,
+              53746,
+              54400,
+              54853,
+              55323,
+              60621,
+              60494,
+              61052,
+              60933,
+              62561,
+              62214,
+              62223,
+              62773
+            ],
+            "per_jetty_cqes": [
+              3372,
+              3373,
+              3402,
+              3396,
+              3406,
+              3445,
+              3481,
+              3499,
+              3838,
+              3819,
+              3849,
+              3859,
+              3952,
+              3931,
+              3926,
+              3967
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 0,
+            "wqes": 0,
+            "cqes": 0,
+            "per_jetty_wqes": [],
+            "per_jetty_cqes": []
+          }
+        }
+      }
+    },
+    "stream_evidence": [
+      {
+        "rank": 0,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/off/node04/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "checked_urma_write_bytes": 42991616
+      },
+      {
+        "rank": 1,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/off/node05/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "checked_urma_write_bytes": 42991616
+      }
+    ],
+    "prefetch_kernel_launches": []
+  },
+  "p1": {
+    "phases": {
+      "cold": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.43003763042002
+      },
+      "warm": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.6239406310882
+      },
+      "measure": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.43154175199756
+      },
+      "profile-bs16": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.476191085157666
+      }
+    },
+    "ranks": {
+      "0": {
+        "steps": 8,
+        "read": 913842,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 804447,
+            "cqes": 50618,
+            "per_jetty_wqes": [
+              50033,
+              50436,
+              50252,
+              50536,
+              50571,
+              50305,
+              50562,
+              50502,
+              49748,
+              49767,
+              50107,
+              50094,
+              50116,
+              50280,
+              50663,
+              50475
+            ],
+            "per_jetty_cqes": [
+              3149,
+              3172,
+              3165,
+              3180,
+              3184,
+              3166,
+              3179,
+              3179,
+              3126,
+              3135,
+              3151,
+              3151,
+              3153,
+              3163,
+              3193,
+              3172
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 1,
+            "wqes": 109395,
+            "cqes": 6864,
+            "per_jetty_wqes": [
+              109395
+            ],
+            "per_jetty_cqes": [
+              6864
+            ]
+          }
+        }
+      },
+      "1": {
+        "steps": 8,
+        "read": 914578,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 806812,
+            "cqes": 50743,
+            "per_jetty_wqes": [
+              49852,
+              49836,
+              50129,
+              50100,
+              50137,
+              50200,
+              50462,
+              50758,
+              50568,
+              50275,
+              50552,
+              50407,
+              50697,
+              50915,
+              50804,
+              51120
+            ],
+            "per_jetty_cqes": [
+              3138,
+              3134,
+              3152,
+              3147,
+              3152,
+              3159,
+              3175,
+              3193,
+              3181,
+              3161,
+              3175,
+              3173,
+              3191,
+              3201,
+              3195,
+              3216
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 1,
+            "wqes": 107766,
+            "cqes": 6753,
+            "per_jetty_wqes": [
+              107766
+            ],
+            "per_jetty_cqes": [
+              6753
+            ]
+          }
+        }
+      }
+    },
+    "stream_evidence": [
+      {
+        "rank": 0,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p1/node04/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 1,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 1
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      },
+      {
+        "rank": 1,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p1/node05/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 1,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 1
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      }
+    ],
+    "prefetch_kernel_launches": [
+      [
+        "dsa_kv_gather_urma_finish_v2",
+        "1",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_v2",
+        "1",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_wait_v2",
+        "1",
+        "0"
+      ]
+    ]
+  },
+  "p2": {
+    "phases": {
+      "cold": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 28.010281559084977
+      },
+      "warm": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 28.350737067682328
+      },
+      "measure": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.721975707885534
+      },
+      "profile-bs16": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 28.546503140017006
+      }
+    },
+    "ranks": {
+      "0": {
+        "steps": 8,
+        "read": 885423,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 776028,
+            "cqes": 48840,
+            "per_jetty_wqes": [
+              48465,
+              48880,
+              48667,
+              49055,
+              49110,
+              48678,
+              48937,
+              48767,
+              48015,
+              47972,
+              48085,
+              48140,
+              48243,
+              48256,
+              48363,
+              48395
+            ],
+            "per_jetty_cqes": [
+              3051,
+              3074,
+              3063,
+              3089,
+              3092,
+              3062,
+              3079,
+              3071,
+              3020,
+              3024,
+              3025,
+              3028,
+              3036,
+              3037,
+              3047,
+              3042
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 2,
+            "wqes": 109395,
+            "cqes": 6882,
+            "per_jetty_wqes": [
+              53739,
+              55656
+            ],
+            "per_jetty_cqes": [
+              3384,
+              3498
+            ]
+          }
+        }
+      },
+      "1": {
+        "steps": 8,
+        "read": 900656,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 792890,
+            "cqes": 49885,
+            "per_jetty_wqes": [
+              49439,
+              49436,
+              49746,
+              49618,
+              49545,
+              49712,
+              49977,
+              50164,
+              49287,
+              49058,
+              49153,
+              49232,
+              49548,
+              49359,
+              49650,
+              49966
+            ],
+            "per_jetty_cqes": [
+              3114,
+              3109,
+              3129,
+              3120,
+              3118,
+              3129,
+              3145,
+              3155,
+              3103,
+              3087,
+              3089,
+              3100,
+              3117,
+              3103,
+              3121,
+              3146
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 2,
+            "wqes": 107766,
+            "cqes": 6780,
+            "per_jetty_wqes": [
+              53535,
+              54231
+            ],
+            "per_jetty_cqes": [
+              3366,
+              3414
+            ]
+          }
+        }
+      }
+    },
+    "stream_evidence": [
+      {
+        "rank": 0,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p2/node04/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 2,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 2
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      },
+      {
+        "rank": 1,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p2/node05/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 2,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 2
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      }
+    ],
+    "prefetch_kernel_launches": [
+      [
+        "dsa_kv_gather_urma_finish_v2",
+        "1",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_v2",
+        "2",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_wait_v2",
+        "2",
+        "0"
+      ]
+    ]
+  },
+  "p4": {
+    "phases": {
+      "cold": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 25.07636970992227
+      },
+      "warm": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 25.409326643114806
+      },
+      "measure": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 25.070856191173753
+      },
+      "profile-bs16": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 25.82774618118716
+      }
+    },
+    "ranks": {
+      "0": {
+        "steps": 8,
+        "read": 889497,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 780102,
+            "cqes": 49096,
+            "per_jetty_wqes": [
+              48983,
+              49239,
+              49355,
+              49511,
+              49501,
+              49179,
+              49454,
+              49530,
+              47804,
+              48024,
+              48042,
+              47940,
+              48150,
+              48197,
+              48717,
+              48476
+            ],
+            "per_jetty_cqes": [
+              3083,
+              3097,
+              3107,
+              3118,
+              3116,
+              3095,
+              3111,
+              3117,
+              3005,
+              3026,
+              3024,
+              3018,
+              3030,
+              3035,
+              3068,
+              3046
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 4,
+            "wqes": 109395,
+            "cqes": 6933,
+            "per_jetty_wqes": [
+              25575,
+              26970,
+              28164,
+              28686
+            ],
+            "per_jetty_cqes": [
+              1620,
+              1713,
+              1785,
+              1815
+            ]
+          }
+        }
+      },
+      "1": {
+        "steps": 8,
+        "read": 913290,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 805524,
+            "cqes": 50680,
+            "per_jetty_wqes": [
+              49265,
+              49452,
+              49566,
+              49602,
+              49448,
+              49583,
+              49885,
+              50039,
+              50982,
+              50784,
+              50966,
+              50938,
+              51139,
+              51073,
+              51264,
+              51538
+            ],
+            "per_jetty_cqes": [
+              3101,
+              3112,
+              3119,
+              3119,
+              3111,
+              3122,
+              3142,
+              3149,
+              3208,
+              3192,
+              3204,
+              3206,
+              3218,
+              3212,
+              3223,
+              3242
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 4,
+            "wqes": 107766,
+            "cqes": 6825,
+            "per_jetty_wqes": [
+              26013,
+              26493,
+              27522,
+              27738
+            ],
+            "per_jetty_cqes": [
+              1641,
+              1683,
+              1746,
+              1755
+            ]
+          }
+        }
+      }
+    },
+    "stream_evidence": [
+      {
+        "rank": 0,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p4/node04/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 4,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 4
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      },
+      {
+        "rank": 1,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p4/node05/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 4,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 4
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      }
+    ],
+    "prefetch_kernel_launches": [
+      [
+        "dsa_kv_gather_urma_finish_v2",
+        "1",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_v2",
+        "4",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_wait_v2",
+        "4",
+        "0"
+      ]
+    ]
+  },
+  "p8": {
+    "phases": {
+      "cold": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.606815228168692
+      },
+      "warm": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.81538564772325
+      },
+      "measure": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 27.929401532122963
+      },
+      "profile-bs16": {
+        "actual_gold_matches": 32,
+        "reported_matches": 32,
+        "tpot_ms": 28.226063221446857
+      }
+    },
+    "ranks": {
+      "0": {
+        "steps": 8,
+        "read": 891165,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 781770,
+            "cqes": 49196,
+            "per_jetty_wqes": [
+              49798,
+              50234,
+              49901,
+              50231,
+              50290,
+              50125,
+              50347,
+              50200,
+              47233,
+              47227,
+              47302,
+              47666,
+              47602,
+              47697,
+              47938,
+              47979
+            ],
+            "per_jetty_cqes": [
+              3136,
+              3159,
+              3142,
+              3162,
+              3166,
+              3153,
+              3167,
+              3161,
+              2969,
+              2976,
+              2975,
+              3000,
+              2993,
+              3002,
+              3020,
+              3015
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 8,
+            "wqes": 109395,
+            "cqes": 7029,
+            "per_jetty_wqes": [
+              11769,
+              12813,
+              13305,
+              13980,
+              13806,
+              14157,
+              14859,
+              14706
+            ],
+            "per_jetty_cqes": [
+              759,
+              825,
+              852,
+              897,
+              888,
+              906,
+              954,
+              948
+            ]
+          }
+        }
+      },
+      "1": {
+        "steps": 8,
+        "read": 907572,
+        "put": 0,
+        "owners": {
+          "main": {
+            "jetty_count": 16,
+            "wqes": 799806,
+            "cqes": 50318,
+            "per_jetty_wqes": [
+              48918,
+              49002,
+              49255,
+              49244,
+              49055,
+              49197,
+              49427,
+              49812,
+              50741,
+              50388,
+              50466,
+              50276,
+              51048,
+              50880,
+              50923,
+              51174
+            ],
+            "per_jetty_cqes": [
+              3080,
+              3083,
+              3098,
+              3098,
+              3087,
+              3096,
+              3113,
+              3133,
+              3192,
+              3168,
+              3171,
+              3166,
+              3213,
+              3199,
+              3201,
+              3220
+            ]
+          },
+          "prefetch": {
+            "jetty_count": 8,
+            "wqes": 107766,
+            "cqes": 6915,
+            "per_jetty_wqes": [
+              12036,
+              12162,
+              12867,
+              12993,
+              13977,
+              14331,
+              14655,
+              14745
+            ],
+            "per_jetty_cqes": [
+              774,
+              786,
+              828,
+              840,
+              897,
+              912,
+              939,
+              939
+            ]
+          }
+        }
+      }
+    },
+    "stream_evidence": [
+      {
+        "rank": 0,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p8/node04/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 8,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 8
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      },
+      {
+        "rank": 1,
+        "device": "udmac0d1e2",
+        "endpoint": "/home/bob/kvio-prefetch-ten-g2p702_w/p8/node05/endpoint.yaml",
+        "arena_bytes": 488609792,
+        "remote_end": 488609792,
+        "main_stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 64
+        },
+        "prefetch_aivs": 8,
+        "stream_limit": {
+          "cube_core_num": 32,
+          "vector_core_num": 8
+        },
+        "prefetch_stream": 110,
+        "main_aivs": 16,
+        "checked_urma_write_bytes": 42991616
+      }
+    ],
+    "prefetch_kernel_launches": [
+      [
+        "dsa_kv_gather_urma_finish_v2",
+        "1",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_v2",
+        "8",
+        "0"
+      ],
+      [
+        "dsa_kv_gather_urma_wait_v2",
+        "8",
+        "0"
+      ]
+    ]
+  }
+}

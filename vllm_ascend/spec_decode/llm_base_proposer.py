@@ -82,6 +82,21 @@ _HIDDEN_STATE_DRAFTER_TYPES = (
 )
 
 
+_LM_HEAD_COMPARE_ROWS = 128
+
+
+def _lm_head_weights_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Bound startup comparison temporaries without changing head-sharing semantics."""
+    if left.shape != right.shape:
+        return False
+    if left.ndim == 0:
+        return torch.equal(left, right)
+    for start in range(0, left.shape[0], _LM_HEAD_COMPARE_ROWS):
+        if not torch.equal(left[start : start + _LM_HEAD_COMPARE_ROWS], right[start : start + _LM_HEAD_COMPARE_ROWS]):
+            return False
+    return True
+
+
 def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     tp_group = get_tp_group()
     B, V_local = logits.shape
@@ -624,7 +639,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 # comparison.
                 draft_owns_head = getattr(self.model, "has_own_lm_head", None)
                 for _, layer_module in self.model.model.layers.items():
-                    if draft_owns_head is False or torch.equal(
+                    if draft_owns_head is False or _lm_head_weights_equal(
                         layer_module.shared_head.head.weight, target_lm_head.weight
                     ):
                         layer_module.shared_head.head = target_lm_head
@@ -2073,13 +2088,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # For data integrity when async scheduling, we shouldn't use in place
         # operations in case they are modified in next step's `prepare_input`
         # of main model.
-        # Increment the sequence lengths.
-        if advance_draft_positions:
-            common_attn_metadata.seq_lens[:batch_size] += 1
-        # For the requests that exceed the max model length, we set the
-        # sequence length to 1 to minimize their overheads in attention.
-        exceeds_mask = common_attn_metadata.seq_lens[:batch_size] > self.max_model_len
-        common_attn_metadata.seq_lens[:batch_size].masked_fill_(exceeds_mask, 1)
+        # Padded verification retains rejected lanes in seq_lens, but MTP
+        # positions select the last sampled lane before advancing. Sparse tail
+        # preparation and attention must use the same prefix as the KV slots.
+        if positions_fused and self.method == "mtp":
+            common_attn_metadata.seq_lens[:batch_size].copy_(clamped_positions + 1)
+        else:
+            if advance_draft_positions:
+                common_attn_metadata.seq_lens[:batch_size] += 1
+            # Use a single-token sequence when drafting beyond the model limit.
+            exceeds_mask = common_attn_metadata.seq_lens[:batch_size] > self.max_model_len
+            common_attn_metadata.seq_lens[:batch_size].masked_fill_(exceeds_mask, 1)
         if common_attn_metadata.seq_lens_cpu is not None:
             if advance_draft_positions:
                 common_attn_metadata.seq_lens_cpu[:batch_size] = common_attn_metadata.seq_lens_cpu[:batch_size] + 1

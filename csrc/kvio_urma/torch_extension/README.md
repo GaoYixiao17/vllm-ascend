@@ -1,9 +1,11 @@
 # UBC companion library
 
-`kvio-ubc` provides `ubc_kv_ops` initialization/lifecycle functions and the
-`ubc_kvio_ext` compiled extension, which registers `torch.ops.kvio_ubc`.
-It wraps the existing ABI4 native CTP runtime and NPU kernels. It does not
-provide UMC/RTP support or use CPU payload copies.
+The A5 main `vllm_ascend_C` extension now registers the persistent context,
+`torch.ops.kvio_ubc` compatibility operators and
+`torch.ops._C_ascend.dsa_kv_gather.urma`. Rebuild that extension first.
+`kvio-ubc` provides the existing `ubc_kv_ops` Python helpers and an
+`ubc_kvio_ext` compatibility import that loads the main extension.
+The paired native CTP runtime and device kernel are built separately. ABI5 adds deferred CQ reclamation for fused Gather; the rebuilt main extension also accepts paired ABI4 artifacts. See [async Gather completion](../../../benchmarks/ubc_fuse/ASYNC_CQ.md).
 
 Build in the target torch, torch_npu and CANN environment from this checkout:
 
@@ -37,9 +39,7 @@ an independent namespace allows UMC and UBC extensions to coexist.
 Every payload launch uses a torch_npu `OpCommand` handler on the current NPU
 stream. Operator schemas declare mutated region/workspace tensors. Registration,
 workspace allocation and binary loading occur outside capture. Eager and Graph
-use the same operators. The native transfer kernel already waits for CQ; the
-SendWait operator adds device-side count/status checking, without another CQ
-consumer or CPU scalar read.
+use the same operators. Ordinary descriptor transfer kernels still wait for CQ; their SendWait operator retains device-side count/status checking. ABI5 fused Gather uses a separate CQ wait kernel before publishing a usable result. Neither path reads a CPU scalar inside Graph.
 
 The custom class owns native context, library and tensor lifetimes. Explicit
 close flushes the torch_npu host queue before native QP/MR destruction. Failed

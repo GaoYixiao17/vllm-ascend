@@ -785,18 +785,7 @@ class AscendConfig:
                 and not bool(getattr(kv_transfer_config, "is_kv_consumer", False))
             )
         )
-        # The StoreKVBlock reshape-optim operator is only registered for bf16
-        # indexer caches (see issue #15896). fp8/int8 indexer caches hit an
-        # unregistered kernel and fail at execution time (EZ1009
-        # nnopExecutor == nullptr), so route those to the scatter_nd fallback
-        # in AscendSFAIndexerBackend.write_cache instead.
-        c8_reshape_supported_dtype = vllm_config.attention_config.indexer_kv_dtype in (None, "bf16", "auto")
-        self._c8_reshape_optim_enabled = (
-            self.c8_enable_reshape_optim
-            and self.enable_sparse_li_c8
-            and is_prefill_node
-            and c8_reshape_supported_dtype
-        )
+        self._c8_reshape_optim_enabled = self.c8_enable_reshape_optim and self.enable_sparse_li_c8 and is_prefill_node
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
@@ -875,10 +864,8 @@ class AscendConfig:
     def _validate_sparse_c8_kv_offload_compatibility(self) -> None:
         if self.sparse_kv_offload_config.enabled and self.enable_sparse_sfa_c8:
             cfg = self.sparse_kv_offload_config
-            if cfg.lookup_backend not in ("turbo_lookup", "fused_lookup_update") or cfg.keep_device_kv_cache:
-                raise NotImplementedError(
-                    "C8 sparse offload requires an NPU lookup backend and keep_device_kv_cache=false"
-                )
+            if cfg.lookup_backend not in ("turbo_lookup", "fused_lookup_update"):
+                raise NotImplementedError("C8 sparse offload requires an NPU lookup backend")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
@@ -1488,27 +1475,15 @@ class SparseKVOffloadConfig:
     _NPU_FUSED_LOOKUP_MAX_MODEL_LEN: ClassVar[int] = 1024 * 1024
 
     enabled: bool = False
-    # MemFabric remains default; KVIO selects an native URMA transport.
-    transfer_backend: Literal["memfabric", "kvio"] = "memfabric"
-    # One model path; the runtime owns registration, addressing and device IO.
-    kvio_runtime: Literal["ubc", "umc"] = "ubc"
-    kvio_runtime_config: dict = dataclasses.field(default_factory=dict)
-    # Native A5 URMA: live token-none endpoint export and matching built artifacts.
-    kvio_urma_endpoint: str = ""
-    kvio_urma_library: str = ""
-    kvio_urma_kernel: str = ""
-    kvio_urma_device: str = "udmac0d1e2"
-    # Explicit physical NPU -> UDMA endpoint mapping; visibility may reorder IDs.
-    kvio_urma_devices: dict[int, str] = dataclasses.field(default_factory=dict)
-    kvio_urma_aivs: int = 64
-    kvio_urma_window: int = 16
-    # Experimental two-launch logical Gather; requires matching native binaries.
-    # Disabled until device/Graph/model acceptance of the fused kernels passes.
-    kvio_urma_fused_gather: bool = False
+    # Remote main KV uses fused Gather; mapped DRAM remains the default.
+    transfer_backend: Literal["memfabric", "urma_fused"] = "memfabric"
+    urma_config: dict = dataclasses.field(default_factory=dict)
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
-    lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "cpu"
-    # Select the attention consumer; dual prefetch also requires Gather + SFA.
-    attention_backend: Literal["sfa_offload", "sfa_offload_opt", "gather_sfa"] = "sfa_offload"
+    lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "turbo_lookup"
+    # Select the attention consumer independently of KV prefetch settings.
+    attention_backend: Literal["sfa_offload", "sfa_offload_opt", "npu_fused_sparse_attention_overlap", "gather_sfa"] = (
+        "sfa_offload"
+    )
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
     keep_device_kv_cache: bool = False
@@ -1523,45 +1498,17 @@ class SparseKVOffloadConfig:
 
     @property
     def use_gather_sfa(self) -> bool:
-        """Choose the resident SFA consumer independently of storage transport."""
-        return (
-            self.attention_backend == "gather_sfa"
-            or self.transfer_backend == "kvio"
-            or (self.prefetch_indexshare_kv and self.enable_prefetch_with_hidden_states)
-        )
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_removed_mock(cls, values):
-        fields = getattr(values, "kwargs", values)
-        if isinstance(fields, dict) and "kvio_mock" in fields:
-            raise ValueError("kvio_mock was removed; KVIO requires a real URMA endpoint")
-        return values
+        """Select independent Gather and resident-only SFA explicitly."""
+        return self.attention_backend == "gather_sfa"
 
     @model_validator(mode="after")
     def _validate_values(self):
-        if self.transfer_backend == "kvio":
-            if self.kvio_runtime == "ubc" and not all(
-                (self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)
-            ):
-                raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
-            if self.kvio_runtime == "ubc":
-                if any(key < 0 or not value or "\0" in value for key, value in self.kvio_urma_devices.items()):
-                    raise ValueError(
-                        "Native KVIO device map requires nonnegative physical IDs and nonempty endpoint names"
-                    )
-                if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
-                    raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
-                if not 1 <= self.kvio_urma_window <= 16:
-                    raise ValueError("Native KVIO in-flight window must be in [1, 16]")
-            if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
-                raise ValueError("KVIO model currently requires prefetch disabled")
-            if self.lookup_backend != "turbo_lookup":
-                raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
-            if self.keep_device_kv_cache:
-                raise ValueError("KVIO currently supports decode only, with keep_device_kv_cache=false")
-        if self.use_gather_sfa and self.lookup_backend == "cpu":
-            raise ValueError("Gather + resident SFA requires an NPU Lookup backend")
+        if self.transfer_backend == "urma_fused":
+            if self.attention_backend != "gather_sfa" or self.lookup_backend != "turbo_lookup":
+                raise ValueError("urma_fused requires gather_sfa and turbo_lookup")
+            required = {"library", "kernel", "endpoint", "device_names"}
+            if not required.issubset(self.urma_config):
+                raise ValueError("urma_config requires library, kernel, endpoint and explicit physical device_names")
         if self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
@@ -1572,6 +1519,8 @@ class SparseKVOffloadConfig:
             raise ValueError("hidden-state prefetch requires lookup_backend='turbo_lookup'")
         if self.prefetch_indexshare_kv and self.lookup_backend == "cpu":
             raise ValueError("IndexShare prefetch requires an NPU Lookup backend")
+        if self.use_gather_sfa and self.lookup_backend == "cpu":
+            raise ValueError("gather_sfa requires an NPU Lookup backend")
         if self.async_maintain and self.lookup_backend != "turbo_lookup":
             raise ValueError("sparse_kv_offload_config.async_maintain requires lookup_backend='turbo_lookup'")
         return self
@@ -1590,21 +1539,24 @@ class SparseKVOffloadConfig:
         if not self.enabled:
             return
 
-        if self.transfer_backend == "kvio":
-            if get_ascend_device_type() != AscendDeviceType.A5:
-                raise ValueError("Native KVIO currently requires A5")
-            if vllm_config.parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
-                raise ValueError("Native KVIO supports TP sizes 1, 2, 4 or 8")
-            speculative = vllm_config.speculative_config
-            if speculative is not None and (
-                speculative.num_speculative_tokens != 3
-                or getattr(speculative, "method", None) not in ("deepseek_mtp", "mtp")
+        transfer = vllm_config.kv_transfer_config
+        snapshot_dir = (transfer.kv_connector_extra_config or {}).get("snapshot_dir") if transfer else None
+        if snapshot_dir is not None:
+            if (
+                not isinstance(snapshot_dir, str)
+                or not snapshot_dir
+                or transfer.kv_connector != "SfaRemoteD2HConnector"
+                or transfer.kv_role != "kv_consumer"
+                or self.keep_device_kv_cache
+                or vllm_config.parallel_config.tensor_parallel_size != 1
+                or vllm_config.cache_config.enable_prefix_caching
             ):
-                raise ValueError("Native KVIO supports only MTP3 speculation")
-            transfer = vllm_config.kv_transfer_config
-            extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-            if extra.get("transfer_backend") != "kvio":
-                raise ValueError("Native KVIO requires a matching native KVIO P/D connector")
+                raise ValueError(
+                    "SFA snapshot replay requires a snapshot directory, SfaRemoteD2HConnector in consumer mode, "
+                    "TP1, and device main KV and prefix caching disabled"
+                )
+        elif self.transfer_backend == "urma_fused" and not self.keep_device_kv_cache:
+            raise ValueError("urma_fused without device main KV requires SFA snapshot replay")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:
@@ -1613,6 +1565,13 @@ class SparseKVOffloadConfig:
                 vllm_config.cache_config.cache_dtype != "int8"
             ):
                 raise ValueError("sfa_offload_opt requires NPU Lookup and cache_dtype='int8'")
+
+        if (
+            self.attention_backend == "npu_fused_sparse_attention_overlap"
+            and not self.use_gather_sfa
+            and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
+        ):
+            raise ValueError("npu_fused_sparse_attention_overlap requires FP16/BF16 KV (cache_dtype='auto')")
 
         if self.lookup_backend == "fused_lookup_update":
             if self.keep_device_kv_cache is False and vllm_config.kv_transfer_config is None:

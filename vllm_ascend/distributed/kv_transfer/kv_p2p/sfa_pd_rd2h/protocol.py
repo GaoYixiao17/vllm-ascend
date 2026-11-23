@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +23,29 @@ READ_FAILED = b"read_failed"
 # producers with PP>1 require the structured acknowledgement below.
 SFAPD_PROTOCOL_VERSION = 1
 MF_META_ACK = b"mf_meta_ack"
+
+
+def snapshot_prefix(tokens, params) -> tuple[int, str, bool]:
+    expected = os.environ.get("KVIO_SHARED_PREFIX_DIGEST")
+    if expected:
+        length = int(os.environ["KVIO_SHARED_PREFIX_TOKENS"])
+        if (
+            not params.get("do_remote_prefill")
+            or params.get("metaserver") is not None
+            or params.get("snapshot_share_main", True) is not True
+            or params.get("snapshot_prefix_tokens", length) != length
+            or len(tokens) != length + 1
+        ):
+            raise ValueError("Shared SFA Decode requires its configured snapshot prefix plus one private token")
+    else:
+        length = params.get("snapshot_prefix_tokens", len(tokens))
+    if type(length) is not int or length <= 0 or len(tokens) - length not in (0, 1):
+        raise ValueError("SFA Decode snapshots support at most one local suffix token")
+    digest = hashlib.sha256(json.dumps(tokens[:length], separators=(",", ":")).encode()).hexdigest()
+    if expected and digest != expected:
+        raise ValueError("Prompt token IDs do not match the configured shared snapshot prefix")
+    share = bool(expected or ("snapshot_prefix_tokens" in params and params.get("snapshot_share_main", True)))
+    return length, digest, share
 
 
 def infer_sfa_component_group_ids(kv_cache_config: Any) -> tuple[int, int]:
@@ -92,8 +118,6 @@ class SfaPDProducerReqMeta:
     # ratio == 1 (equal TP) degenerates to a single contributor.
     tp_ratio: int = 1
     group_member_idx: int = 0
-    # Allocation identity used only by the KVIO mock data plane.
-    kvio_generation: str = ""
 
 
 class SfaPDProducerMetadata(KVConnectorMetadata):
@@ -133,7 +157,6 @@ class SfaPDProducerMetadata(KVConnectorMetadata):
             prompt_len=prompt_len,
             local_transed_tokens=local_transed_tokens,
             trans_count=[],
-            kvio_generation=kv_transfer_params.get("kvio_generation", ""),
         )
 
 
@@ -150,31 +173,32 @@ class SfaPDConsumerReqMeta:
     req_id: str
     main_block_ids: list[int]
     indexer_block_ids: list[int]
-    kvio_generation: str = ""
-    num_tokens: int = 0
+    snapshot_digest: str | None = None
+    prompt_tokens: int = 0
+    snapshot_share_main: bool = False
 
 
 class SfaPDConsumerMetadata(KVConnectorMetadata):
     def __init__(self) -> None:
         self.requests: list[SfaPDConsumerReqMeta] = []
-        self.finished_req_ids: set[str] = set()
 
     def add_request(
         self,
         request_id: str,
         main_block_ids: list[int],
         indexer_block_ids: list[int],
-        *,
-        kvio_generation: str = "",
-        num_tokens: int = 0,
+        snapshot_digest: str | None = None,
+        prompt_tokens: int = 0,
+        snapshot_share_main: bool = False,
     ) -> None:
         self.requests.append(
             SfaPDConsumerReqMeta(
                 req_id=request_id,
                 main_block_ids=list(main_block_ids),
                 indexer_block_ids=list(indexer_block_ids),
-                kvio_generation=kvio_generation,
-                num_tokens=num_tokens,
+                snapshot_digest=snapshot_digest,
+                prompt_tokens=prompt_tokens,
+                snapshot_share_main=snapshot_share_main,
             )
         )
 

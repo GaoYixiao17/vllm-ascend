@@ -149,6 +149,40 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                         self.assertEqual(manager.current_kv_by_layer, {})
                         self.assertFalse(hasattr(context, "_npu_current_kv_stored"))
 
+    def test_tail_preparation_reuses_registered_device_addresses(self):
+        torch = manager_module.torch
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                manager = object.__new__(SparseKVOffloadManager)
+                manager._get_offload_layer_id = MagicMock(return_value=1)
+                manager.offload_layer_names = ["layer.0", "layer.1"]
+                manager.block_size = 4
+                key = torch.empty(1, 16)
+                value = torch.empty(0) if packed else torch.empty(1, 16)
+                manager.topk_buffers_k = [key, key]
+                manager.topk_buffers_v = [value, value]
+                manager.get_fused_overlap_cpu_kv_inputs = MagicMock(return_value=(key, value))
+                manager.tail_addresses = torch.arange(8, dtype=torch.int64).view(4, 2)
+                manager.tail_tags = torch.zeros(2, 2, 1, 2, dtype=torch.int32)
+                manager.tail_valid = manager.tail_dirty = manager.tail_tags
+                manager.tail_errors = torch.zeros(2, 1, dtype=torch.int32)
+                manager.tail_confirmed = manager.tail_origin = torch.zeros(1, dtype=torch.int32)
+                manager.tail_request_pools = manager.tail_host_blocks = manager.tail_confirmed
+                with (
+                    patch("vllm_ascend.ops.triton.sparse_offload_plan.prepare_tail_pages") as prepare,
+                    patch.object(torch, "tensor", side_effect=AssertionError("Host copy during capture")),
+                ):
+                    manager.prepare_npu_tail_pages("layer.1", object())
+                self.assertEqual(prepare.call_count, 1 if packed else 2)
+                for plane, call in enumerate(prepare.call_args_list):
+                    address = call.kwargs["host_address"]
+                    self.assertEqual(address.shape, (1,))
+                    self.assertEqual(address.dtype, torch.int64)
+                    self.assertEqual(address.item(), manager.tail_addresses[plane + 2, 1].item())
+                    self.assertEqual(
+                        address.untyped_storage().data_ptr(), manager.tail_addresses.untyped_storage().data_ptr()
+                    )
+
     def test_fused_lookup_geometry_reserves_alternating_tail_and_fallback(self):
         config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=3))
         for block_size, expected_stride in ((64, 10432), (128, 10624)):

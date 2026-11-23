@@ -249,7 +249,7 @@ On 950PR&950DT Products nodes, add `"memfabric_transfer_protocol": "device_urma"
 | `topk_buffer_size` | Device hot-buffer size. It must be at least `index_topk` and divisible by `block_size`. Twice `index_topk` is a practical starting point. |
 | `dram_size_per_dp_GB` | Host memory reserved per DP rank. It must hold the full KV cache. TP ranks share this pool. |
 | `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
-| `lookup_backend` | `"cpu"` (default), `"turbo_lookup"` (up to 16K persistent slots per request, separate Maintain), or `"fused_lookup_update"` (10K persistent slots, metadata updates inside Lookup). The NPU backends share offload SFA consumption and select their A3/A5 kernels by SoC. |
+| `lookup_backend` | `"turbo_lookup"` (default; up to 16K persistent slots per request, separate Maintain), `"cpu"` (explicit opt-in), or `"fused_lookup_update"` (10K persistent slots, metadata updates inside Lookup). The NPU backends share offload SFA consumption and select their A3/A5 kernels by SoC. |
 | `async_maintain` | `turbo_lookup` only; defaults to `false`. Overlap metadata maintenance with fused attention, joining at the end of each IndexShare group before slots can be reused. |
 | `prefetch_indexshare_kv` | NPU Lookup only; defaults to `false`. Prefetch each IndexShare follower's historical misses on an auxiliary stream and wait for that layer's payload before attention. Each layer gathers its own KV using the owner's unchanged miss plan. |
 | `enable_prefetch_with_hidden_states` | `turbo_lookup` only; defaults to `false`. Predict the next IndexShare leader's historical TopK and Gather its KV on auxiliary streams. Currently supports GLM-5.2 W4A8/W8A8 prediction coefficients. When exact follower prefetch is enabled, the predicted leader Gather waits for the previous group’s last follower Gather. |
@@ -346,3 +346,22 @@ For multi-node deployment, advertise reachable addresses instead of
 - Layerwise buffer reuse cannot currently be combined with
   `MooncakeLayerwiseConnector` because per-buffer transfer completion gating is
   not yet implemented. Support is planned in a follow-up update.
+
+### Replay a Prefill snapshot on a Decode worker
+
+For offline Decode benchmarks, configure the `SfaRemoteD2HConnector` as
+`kv_consumer` and provide `snapshot_dir` in `kv_connector_extra_config`.
+Use TP1, disable prefix caching, and set `keep_device_kv_cache=false`.
+Submit block-aligned token IDs with `kv_transfer_params.do_remote_prefill=true`.
+The worker selects the snapshot using the SHA-256 of the compact JSON token-ID
+array. Use a trusted snapshot directory with a `complete` marker per prompt
+digest and a `rank0/manifest.json` recording the prompt digest, model, page
+layout, component types, and layer file checksums. Each layer file carries the
+packed main KV and its indexer and scale tensors where present.
+
+The worker restores each snapshot into the main and indexer blocks allocated by
+the scheduler. With `transfer_backend=urma_fused`, the main blocks are written
+to the configured remote arena before Decode can consume them. With MemFabric,
+the main blocks are written to its mapped host pool. This fixture exercises the
+Decode path using real Prefill data. Snapshot preparation and restoration happen
+before the steady-state measurement.

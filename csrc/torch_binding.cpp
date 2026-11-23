@@ -51,6 +51,9 @@
 #include "attention/sfa_offload/sfa_offload_torch_adpt.h"
 #include "attention/sfa_offload_opt/sfa_offload_opt_torch_adpt.h"
 #include "attention/dsa_kv_gather/dsa_kv_gather_torch_adpt.h"
+#ifdef VLLM_ASCEND_ENABLE_URMA_GATHER
+#include "attention/dsa_kv_gather/urma_context.h"
+#endif
 #include "attention/lightning_indexer_quant/lightning_indexer_quant_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule/recurrent_gated_delta_rule_torch_adpt.h"
@@ -3864,5 +3867,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(a!) key, Tensor(b!) value, Tensor host_key, Tensor host_value, Tensor(c!) ready, "
             "int page_size, int control, int cores=32) -> Tensor(c!)");
     ops.impl("dsa_kv_gather", torch::kPrivateUse1, &vllm_ascend::dsa_kv_gather);
+#ifdef VLLM_ASCEND_ENABLE_URMA_GATHER
+    register_urma_gather(ops);
+#endif
 }
 #endif

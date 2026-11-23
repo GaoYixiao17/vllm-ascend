@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT,
 )
+from vllm_ascend.ops.triton.sparse_offload_plan import legacy_overlap_membership  # noqa: E402
 
 
 def _make_boundary_decode_metadata():
@@ -595,11 +596,13 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
     impl.enable_sparse_sfa_c8 = True
     impl._is_mtp_layer = False
     layer = "model.layers.2.self_attn"
-    topk = torch.tensor([[10, 11, -1, 12]], dtype=torch.int32)
+    topk = torch.tensor([[10, 11, 12, -1]], dtype=torch.int32)
     membership = torch.zeros((1, 1, 2096), dtype=torch.int16)
     ready = membership.clone()
-    ready[0, 0, 2076:2080] = torch.tensor([3, 4, 0, 6])
+    ready[0, 0, 2076:2080] = torch.tensor([3, 4, 6, 0])
     ready[0, 0, 2084] = 1
+    indices = torch.tensor([[[2, 3, 5, -1]]], dtype=torch.int32)
+    key_lengths = torch.tensor([3], dtype=torch.int32)
     cumulative = torch.tensor([1], dtype=torch.int32)
     lengths = torch.tensor([8], dtype=torch.int32)
     table = torch.tensor([[0], [1]], dtype=torch.int32)
@@ -612,7 +615,6 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
         control_offset=2080,
         group=("model.layers.1.self_attn", layer),
         block_table=table,
-        resident_layout=(None, table, lengths),
         common_inputs=(lengths, cumulative, lengths, table, lengths, cumulative),
     )
     prefetch = MagicMock()
@@ -637,6 +639,10 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
         patch(
+            "vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs",
+            return_value=(indices, table[1:2], cumulative, key_lengths),
+        ) as convert,
+        patch(
             "vllm_ascend.attention.sfa_kv_offload.DeviceOperator._execute_kv_quant_sparse_flash_attention",
             return_value=(query, None, None) if tuple_output else query,
         ) as resident_sfa,
@@ -652,7 +658,10 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
             )
             assert result is query
             args = resident_sfa.call_args.args
-            assert torch.equal(args[5], torch.tensor([[[2, 3, -1, 5]]], dtype=torch.int32))
+            assert args[5] is indices
+            assert args[6] is cumulative and args[7] is key_lengths
+            assert resident_sfa.call_args.kwargs["sparse_mode"] == 0
+            convert.assert_called_once_with(topk, ready, table, 2080)
             assert torch.equal(args[4], table[1:2])
             manager.finish_npu_fused_layer.assert_called_once_with(layer, plan)
         offload_sfa.assert_not_called()
@@ -661,11 +670,11 @@ def test_turbo_prefetched_follower_uses_resident_c8_sfa(missing_ready, tuple_out
 
 @pytest.mark.parametrize("leader,predicted", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("enable_c8", [False, True])
-@pytest.mark.parametrize("attention_backend", ["sfa_offload", "sfa_offload_opt"])
-def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, enable_c8, attention_backend):
+@pytest.mark.parametrize("indexshare", [False, True])
+def test_explicit_gather_backend_uses_gather_and_resident_sfa(leader, predicted, enable_c8, indexshare):
     impl = _make_fused_overlap_impl()
     impl.lookup_backend = "turbo_lookup"
-    impl.offload_attention_backend = attention_backend
+    impl.offload_attention_backend = "gather_sfa"
     impl.use_gather_sfa = True
     impl.enable_sparse_sfa_c8 = enable_c8
     impl._is_mtp_layer = False
@@ -691,6 +700,8 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
     )
     cache = torch.zeros(2, 8, 1, 3, dtype=torch.int8 if enable_c8 else torch.bfloat16)
     prefetch, prediction = MagicMock(), MagicMock()
+    prefetch.prefetch_enabled = indexshare
+    prefetch.gather_layer.side_effect = lambda *args: calls.append("sync_gather") or ready
     prefetch.consume.return_value = membership if leader else ready
     prefetch.gather_leader.side_effect = lambda *args: calls.append("leader_gather") or ready
     prediction.consume.return_value = private_leader
@@ -705,8 +716,6 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
         get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache),
         indexshare_prefetch=prefetch,
         hidden_state_prefetch=prediction if predicted else None,
-        gather_kv=prefetch.gather_leader,
-        plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
         finish_npu_fused_layer=lambda *args: calls.append("finish"),
     )
     metadata = SimpleNamespace(
@@ -723,11 +732,16 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
         assert args[3][1].shape[-1] == (0 if enable_c8 else 1)
         assert args[4] is indices
         assert kwargs["block_table"] is table
+        assert args[6] is cumulative and args[7] is lengths
+        assert kwargs["sparse_mode"] == 0
         return query
 
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
-        patch("vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs", return_value=(indices, table)) as convert,
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs",
+            return_value=(indices, table, cumulative, lengths),
+        ) as convert,
         patch(
             "vllm_ascend.attention.sfa_kv_offload.DeviceOperator.execute_sparse_flash_attention_process",
             side_effect=sfa,
@@ -738,12 +752,16 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
     assert result is query
     convert.assert_called_once_with(topk, ready, table, 2080)
     fused.assert_not_called()
-    if leader:
+    if not indexshare:
+        prefetch.gather_layer.assert_called_once_with(
+            layer, plan, private_leader if predicted and leader else membership if leader else ready
+        )
+    elif leader:
         prefetch.gather_leader.assert_called_once_with(layer, plan, private_leader if predicted else membership)
     else:
         prefetch.gather_leader.assert_not_called()
     assert calls == [
-        *(["leader_gather"] if leader else []),
+        *(["sync_gather"] if not indexshare else ["leader_gather"] if leader else []),
         "sfa",
         "followers",
         *(["prediction"] if predicted else []),
@@ -753,80 +771,89 @@ def test_dual_prefetch_always_uses_gather_and_resident_sfa(leader, predicted, en
         prediction.submit_transfer.assert_called_once_with(layer, event)
 
 
-@pytest.mark.parametrize("leader", [False, True])
-@pytest.mark.parametrize("exact_prefetch,predicted", [(False, False), (True, False), (False, True), (True, True)])
-def test_kvio_prefetch_uses_ready_followers_and_completes_leader_misses(leader, exact_prefetch, predicted):
+def test_hidden_prefetch_legacy_fused_uses_private_wide_plan_and_keeps_transfer_dependency():
     impl = _make_fused_overlap_impl()
     impl.lookup_backend = "turbo_lookup"
-    impl.use_gather_sfa = True
-    impl.enable_sparse_sfa_c8 = True
+    impl.offload_attention_backend = "npu_fused_sparse_attention_overlap"
+    impl.use_gather_sfa = False
+    impl.enable_sparse_sfa_c8 = False
     impl._is_mtp_layer = False
-    group = ("model.layers.1.self_attn", "model.layers.2.self_attn")
-    layer = group[0 if leader else 1]
     query, rope = torch.ones(2, 2, 3), torch.ones(2, 2, 1)
-    topk = torch.zeros(2, 4, dtype=torch.int32)
     lengths = torch.tensor([8, 8], dtype=torch.int32)
     cumulative = torch.tensor([1, 2], dtype=torch.int32)
-    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    topk = torch.zeros(2, 4, dtype=torch.int32)
+    table = torch.tensor([[0], [1]], dtype=torch.int32)
     member = torch.zeros(2, 1, 2096, dtype=torch.int16)
-    ready = torch.ones_like(member)
-    private = torch.full_like(member, 2)
+    predicted = torch.ones_like(member)
+    private = torch.zeros(2, 1, 16400, dtype=torch.int16)
+    layer = "model.layers.2.self_attn"
     plan = SimpleNamespace(
         topk=topk,
         membership=member,
-        group=group,
+        group=(layer,),
         block_table=table,
+        block_status=torch.zeros(2, 1, 2064, dtype=torch.int32),
         control_offset=2080,
         common_inputs=(lengths, cumulative, lengths, table, lengths, cumulative),
     )
-    cache = torch.zeros(2, 8, 1, 3, dtype=torch.int8)
-    calls = []
-    gather = MagicMock(side_effect=lambda *args: calls.append("get_wait") or ready)
-    prefetch = MagicMock()
-    prefetch.consume.return_value = member if leader else ready
-    predictor = MagicMock()
-    predictor.consume.return_value = private
+    cache = torch.zeros(2, 8, 1, 3, dtype=torch.bfloat16)
+    prediction = MagicMock()
+    prediction.consume.return_value = predicted
     manager = SimpleNamespace(
         prepare_npu_fused_plan=MagicMock(return_value=plan),
         topk_buffers_k=[cache],
-        topk_buffers_v=[cache[..., :0]],
+        topk_buffers_v=[cache[..., :1]],
         _get_offload_layer_id=lambda _: 0,
-        get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache[..., :0]),
-        indexshare_prefetch=prefetch if exact_prefetch else None,
-        hidden_state_prefetch=predictor if predicted else None,
-        native_storage=SimpleNamespace(guard_attention_output=lambda output: calls.append("guard") or output),
-        gather_kv=gather,
-        plan_backend=SimpleNamespace(npu_qsfa_cache_lengths=lengths),
-        finish_npu_fused_layer=lambda *args: calls.append("finish"),
+        get_fused_overlap_cpu_kv_inputs=lambda _: (cache, cache[..., :1]),
+        indexshare_prefetch=None,
+        hidden_state_prefetch=prediction,
+        legacy_overlap_plan=private,
+        finish_npu_fused_layer=MagicMock(),
     )
     metadata = SimpleNamespace(
-        num_decodes=2, num_prefills=0, token_to_req=cumulative, req_ids_tensor=cumulative, block_table=table
+        num_decodes=2,
+        num_prefills=0,
+        token_to_req=cumulative,
+        req_ids_tensor=cumulative,
+        block_table=table,
     )
+    fused = MagicMock(return_value=query)
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager", return_value=manager),
-        patch("vllm_ascend.attention.sfa_kv_offload.resident_plan_inputs", return_value=(topk, table)) as convert,
-        patch(
-            "vllm_ascend.attention.sfa_kv_offload.DeviceOperator.execute_sparse_flash_attention_process",
-            side_effect=lambda *args, **kwargs: calls.append("sfa") or query,
-        ),
-        patch.object(impl, "_require_custom_op") as fused,
+        patch("vllm_ascend.attention.sfa_kv_offload.legacy_overlap_membership", return_value=private) as convert,
+        patch.object(impl, "_require_custom_op", return_value=fused) as select,
     ):
-        assert (
-            impl._execute_npu_fused_overlap_offload_decode(query, rope, topk, metadata, cumulative, lengths, layer)
-            is query
+        output = impl._execute_npu_fused_overlap_offload_decode(
+            query,
+            rope,
+            topk,
+            metadata,
+            cumulative,
+            lengths,
+            layer,
         )
-    if leader or not exact_prefetch:
-        gather.assert_called_once_with(layer, plan, private if leader and predicted else member)
-    else:
-        gather.assert_not_called()
-    convert.assert_called_once_with(topk, ready, table, 2080)
-    assert calls == [*(["get_wait"] if leader or not exact_prefetch else []), "sfa", "guard", "finish"]
-    if predicted:
-        if leader:
-            predictor.consume.assert_called_once_with(layer, plan)
-        else:
-            predictor.consume.assert_not_called()
-        predictor.submit_transfer.assert_called_once_with(
-            layer, prefetch.submit_group.return_value if exact_prefetch else None
+    assert output is query
+    select.assert_called_once_with("npu_fused_sparse_attention_overlap")
+    assert convert.call_args.args[0] is predicted
+    assert convert.call_args.kwargs["out"].data_ptr() == private.data_ptr()
+    assert fused.call_args.kwargs["selection_membership_map"] is private
+    assert fused.call_args.kwargs["selection_topk_indices"].shape == (2, 1, 4)
+    prediction.submit_transfer.assert_called_once_with(layer, None)
+    manager.finish_npu_fused_layer.assert_called_once_with(layer, plan)
+
+
+@pytest.mark.parametrize("invalid", ["dtype", "width", "stride", "output_alias"])
+def test_legacy_plan_adapter_rejects_invalid_storage(invalid):
+    control = 16384 if invalid == "output_alias" else 2080
+    member = torch.zeros((4, 1, control + 16), dtype=torch.int16)
+    if invalid == "dtype":
+        member = member.int()
+    elif invalid == "stride":
+        member = torch.zeros((8, 1, control + 16), dtype=torch.int16)[::2]
+    with pytest.raises(ValueError, match="Legacy overlap requires"):
+        legacy_overlap_membership(
+            member,
+            1024 if invalid == "width" else 2048,
+            control,
+            out=member if invalid == "output_alias" else None,
         )
-    fused.assert_not_called()

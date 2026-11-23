@@ -110,6 +110,19 @@ class NPUPlatform(Platform):
         return COMPILATION_PASS_KEY
 
     @classmethod
+    def validate_request(cls, processed_inputs, params) -> None:
+        super().validate_request(processed_inputs, params)
+        if os.environ.get("KVIO_SHARED_PREFIX_DIGEST"):
+            from vllm.exceptions import VLLMValidationError
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import snapshot_prefix
+
+            transfer = (getattr(params, "extra_args", None) or {}).get("kv_transfer_params") or {}
+            try:
+                snapshot_prefix(processed_inputs.get("prompt_token_ids") or [], transfer)
+            except ValueError as error:
+                raise VLLMValidationError(str(error)) from error
+
+    @classmethod
     def manual_seed_all(cls, seed: int) -> None:
         pass
 

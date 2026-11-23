@@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread import (
     MembPullSendingThread,
     ProducerSendState,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.snapshot import SfaSnapshotRestore
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     get_sparse_kv_offload_manager,
 )
@@ -154,6 +155,8 @@ class SFAPDRD2HConsumerWorker:
         self.layer_metadata: dict[str, LayerMetadata] = {}
         self.engine = None
         self._mf_read_thread: MembPullReadThread | None = None
+        self._snapshot_restore: SfaSnapshotRestore | None = None
+        self._snapshot_ready: set[str] = set()
 
         self.offload_manager = None
         self._cpu_blocks_by_req: dict[str, int] = {}
@@ -195,15 +198,30 @@ class SFAPDRD2HConsumerWorker:
     # Producers use :class:`SFAPDRD2HProducerWorker`.
     # ------------------------------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """Bind MemFabric destinations owned by SparseKVOffloadManager."""
-        assert _resolve_kv_transfer_backend(self.vllm_config) == BACKEND_MEMFABRIC, (
-            "SfaRemoteD2HConnector D side supports memfabric pull only (set transfer_backend=memfabric)."
-        )
+        """Bind Decode destinations owned by SparseKVOffloadManager."""
         self.offload_manager = get_sparse_kv_offload_manager()
         if not hasattr(self.offload_manager, "offload_layer_names"):
             raise RuntimeError(
                 "SparseKVOffloadManager.register_kv_caches must run before the PD connector is registered"
             )
+        snapshot_dir = (self.vllm_config.kv_transfer_config.kv_connector_extra_config or {}).get("snapshot_dir")
+        if snapshot_dir:
+            indexers = {_layer_idx(name): name for name in kv_caches if "indexer" in name.lower()}
+            indexer_by_layer = {
+                name: indexers.get(_layer_idx(name)) for name in self.offload_manager.offload_layer_names
+            }
+            self._snapshot_restore = SfaSnapshotRestore(
+                snapshot_dir,
+                self.vllm_config.model_config.model,
+                self.offload_manager,
+                self.kv_cache_config,
+                kv_caches,
+                indexer_by_layer,
+            )
+            return
+        assert _resolve_kv_transfer_backend(self.vllm_config) == BACKEND_MEMFABRIC, (
+            "SfaRemoteD2HConnector D side supports memfabric pull only (set transfer_backend=memfabric)."
+        )
         self._register_memfabric_pull(kv_caches)
 
     # -- D-side forwards to the composed SFA worker (LRU load path) --
@@ -217,6 +235,9 @@ class SFAPDRD2HConsumerWorker:
                 indexer_ids = list(getattr(req, "indexer_block_ids", []) or [])
                 self._dest_blocks_by_req[ext_id] = (main_ids, indexer_ids)
                 self._cpu_blocks_by_req[req_id] = len(main_ids)
+                if getattr(self, "_snapshot_restore", None) is not None:
+                    self._snapshot_restore.restore(req)
+                    self._snapshot_ready.add(req_id)
 
     def save_kv_layer(
         self,
@@ -262,6 +283,14 @@ class SFAPDRD2HConsumerWorker:
         return [status for status in gathered if status is not None]
 
     def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
+        if getattr(self, "_snapshot_restore", None) is not None:
+            ready = self._snapshot_ready
+            self._snapshot_ready = set()
+            if finished_req_ids:
+                self._cleanup_request_state(finished_req_ids)
+                ready.difference_update(finished_req_ids)
+            return set(), ready
+
         done_recving: set[str] = set()
         local_failed: set[str] = set()
 

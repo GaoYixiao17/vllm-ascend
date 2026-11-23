@@ -21,7 +21,7 @@ inline at::Tensor sfa_offload_opt(
 {
     constexpr int64_t RECORD_BYTES = 656;
     constexpr int64_t TOPK = 2048;
-    constexpr int64_t FUSED_CONTROL = 16384;
+    constexpr int64_t WIDE_CONTROL = 16384;
     constexpr int64_t COMPACT_CONTROL = 2080;
     const int64_t control = membership_control_offset;
     TORCH_CHECK(query.dim() == 3 && query.size(2) == 576 && query.size(1) <= 64 && query.size(0) > 0,
@@ -39,10 +39,9 @@ inline at::Tensor sfa_offload_opt(
                 host_kv_cache.size(1) == kv_cache.size(1) &&
                 host_kv_cache.scalar_type() == at::kChar && host_kv_cache.is_contiguous(),
                 "sfa_offload_opt requires contiguous INT8 656B paged device/Host KV");
-    TORCH_CHECK((control == FUSED_CONTROL || control == COMPACT_CONTROL) && membership.dim() >= 2 &&
-                membership.size(0) == rows && membership.size(-1) == control + 16 &&
-                membership.numel() == rows * (control + 16),
-                "sfa_offload_opt requires a complete fused or compact Lookup plan");
+    TORCH_CHECK((control == WIDE_CONTROL || control == COMPACT_CONTROL) && membership.dim() >= 2 &&
+                membership.size(0) == rows && membership.numel() == rows * (control + 16),
+                "sfa_offload_opt requires a complete compact or wide NPU Lookup plan");
     TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.size(0) == rows && topk_indices.size(1) == TOPK &&
                 host_block_table.dim() == 2 && host_block_table.size(0) == rows &&
                 actual_seq_lengths_query.numel() == rows && actual_seq_lengths_kv.numel() == rows &&

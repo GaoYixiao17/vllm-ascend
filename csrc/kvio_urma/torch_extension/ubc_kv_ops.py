@@ -3,7 +3,7 @@
 
 import torch
 import torch_npu  # noqa: F401
-import ubc_kvio_ext  # noqa: F401
+import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 
 def create_context(library):

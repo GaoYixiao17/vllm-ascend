@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Prefetch each IndexShare follower's exact historical KV misses."""
 
+import os
 from dataclasses import dataclass, replace
 
 import torch
@@ -25,12 +26,39 @@ def indexshare_plan_width(backend):
     return control + _PLAN_CONTROL_WORDS
 
 
+def _gather_operator(manager):
+    storage = getattr(manager, "urma_storage", None)
+    return storage if storage is not None else torch.ops._C_ascend.dsa_kv_gather
+
+
 class DsaIndexSharePrefetch:
     def __init__(self, manager):
+        if not hasattr(torch.ops._C_ascend, "dsa_kv_gather"):
+            raise RuntimeError("IndexShare prefetch requires the dsa_kv_gather custom op")
         self.manager = manager
         self.stream = torch_npu.npu.Stream()
         self.pending = {}
-        followers = max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+        config = getattr(manager, "sparse_kv_offload_config", None)
+        self.prefetch_enabled = config is None or getattr(config, "prefetch_indexshare_kv", True)
+        self.lookahead_one = (
+            self.prefetch_enabled
+            and getattr(config, "use_gather_sfa", False)
+            and os.environ.get("KVIO_PREFETCH_LOOKAHEAD_ONE") == "1"
+            and not getattr(config, "enable_prefetch_with_hidden_states", False)
+        )
+        if self.lookahead_one:
+            torch_npu.npu.set_stream_limit(self.stream, vector_num=8)
+            limits = torch_npu.npu.get_stream_limit(self.stream)
+            if limits["vector_core_num"] != 8:
+                raise RuntimeError(f"Unexpected IndexShare stream limits {limits}")
+        followers = (
+            max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+            if self.prefetch_enabled
+            else 0
+        )
+        storage = getattr(manager, "urma_storage", None)
+        if followers and storage is not None:
+            storage.bind_prefetch_stream(self.stream)
         self.consumer_plans = torch.empty(
             (followers, manager.max_num_topk_rows, 1, indexshare_plan_width(manager.lookup_backend)),
             dtype=torch.int16,
@@ -57,13 +85,27 @@ class DsaIndexSharePrefetch:
         """
         if layer_name != plan.group[0]:
             raise ValueError("Leader Gather requires an IndexShare group leader")
+        return self.gather_layer(layer_name, plan, membership)
+
+    def gather_layer(self, layer_name, plan, membership):
+        """Complete this layer's misses synchronously into a private plan."""
         if self.leader_consumer_plan is None:
-            raise RuntimeError("Leader Gather requires both prefetches")
-        return self.manager.gather_kv(
-            layer_name,
-            plan,
+            raise RuntimeError("Independent Gather requires attention_backend='gather_sfa'")
+        layer = self.manager._get_offload_layer_id(layer_name)
+        host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(layer_name)
+        return _gather_operator(self.manager)(
+            plan.topk,
             membership,
-            consumer_plan=self.leader_consumer_plan[: plan.topk.shape[0]],
+            plan.common_inputs.stable_prefix_lens,
+            plan.common_inputs.full_kv_block_table,
+            self.manager.topk_buffers_k[layer],
+            self.manager.topk_buffers_v[layer],
+            host_k,
+            host_v,
+            self.leader_consumer_plan[: plan.topk.shape[0]],
+            self.manager.block_size,
+            plan.control_offset,
+            _GATHER_CORES,
         )
 
     def _join_pending(self):
@@ -77,28 +119,50 @@ class DsaIndexSharePrefetch:
 
     def submit_group(self, layer_name, plan):
         """Queue separate follower copies after the leader SFA; return the last event."""
-        if layer_name != plan.group[0] or len(plan.group) == 1:
+        if not self.prefetch_enabled or layer_name != plan.group[0] or len(plan.group) == 1:
             return None
+        return self._submit_followers(plan, range(len(plan.group) - 1))
+
+    def submit_next(self, layer_name, plan):
+        """Issue the next follower after the current layer's Gather, before its SFA."""
+        ordinal = plan.next_layer
+        if ordinal + 1 >= len(plan.group):
+            return
+        if plan.group[ordinal] != layer_name:
+            raise RuntimeError("IndexShare prefetch requires in-order consumption")
+        self._submit_followers(plan, (ordinal,))
+
+    def _submit_followers(self, plan, ordinals):
         context = get_forward_context()
         finalizers = getattr(context, "_graph_capture_finalizers", None)
         if context.capturing and finalizers is not None and not getattr(context, "_dsa_prefetch_finalizer", False):
             finalizers.callback(self._join_pending)
             context._dsa_prefetch_finalizer = True
-        # Every previous group's reader precedes this leader SFA. Its event
-        # protects reuse of all follower ready plans, each with separate storage.
-        self.stream.wait_event(torch_npu.npu.current_stream().record_event())
         for tensor in (plan.topk, plan.membership, *plan.common_inputs):
             tensor.record_stream(self.stream)
-        for ordinal, follower in enumerate(plan.group[1:]):
+        for ordinal in ordinals:
+            follower = plan.group[ordinal + 1]
             self.pending[follower] = (None, None)
             wait_for_kv_layer_from_connector(follower)
+            # Fork after the connector dependency, the plan producer and every
+            # previous-group reader of this ordinal's private ready buffer.
+            self.stream.wait_event(torch_npu.npu.current_stream().record_event())
+            layer = self.manager._get_offload_layer_id(follower)
+            host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(follower)
             with torch_npu.npu.stream(self.stream):
-                ready = self.manager.gather_kv(
-                    follower,
-                    plan,
+                ready = _gather_operator(self.manager)(
+                    plan.topk,
                     plan.membership,
-                    consumer_plan=self.consumer_plans[ordinal, : plan.topk.shape[0]],
-                    purpose="indexshare",
+                    plan.common_inputs.stable_prefix_lens,
+                    plan.common_inputs.full_kv_block_table,
+                    self.manager.topk_buffers_k[layer],
+                    self.manager.topk_buffers_v[layer],
+                    host_k,
+                    host_v,
+                    self.consumer_plans[ordinal, : plan.topk.shape[0]],
+                    self.manager.block_size,
+                    plan.control_offset,
+                    _GATHER_CORES,
                 )
                 done = self.stream.record_event()
             self.pending[follower] = (done, ready)
@@ -110,6 +174,9 @@ class DsaIndexSharePrefetch:
             return plan.membership
         done, ready = pending
         torch_npu.npu.current_stream().wait_event(done)
+        storage = getattr(self.manager, "urma_storage", None)
+        if storage is not None:
+            storage.join_prefetch()
         return ready
 
 
@@ -153,7 +220,6 @@ class _PendingPrediction:
     plan: object
     capture_generation: object = None
     plan_ready: object = None
-    capture_streams: list | None = None
 
 
 class DsaHiddenStatePrefetch:
@@ -202,11 +268,9 @@ class DsaHiddenStatePrefetch:
         self.transfer_stream.synchronize()
         self.pending.clear()
 
-    def _join_pending(self, streams=None):
-        # A failed prediction can leave transfer_stream unforked. ACLGraph
-        # may only join streams that participated in this capture.
-        for stream in (self.stream, self.transfer_stream) if streams is None else streams:
-            torch_npu.npu.current_stream().wait_stream(stream)
+    def _join_pending(self):
+        torch_npu.npu.current_stream().wait_stream(self.stream)
+        torch_npu.npu.current_stream().wait_stream(self.transfer_stream)
         if self.pending:
             self.manager.plan_backend.npu_capture_needs_reset = True
         self.pending.clear()
@@ -270,20 +334,15 @@ class DsaHiddenStatePrefetch:
             and finalizers is not None
             and not getattr(context, "_dsa_hidden_prefetch_finalizer", False)
         ):
-            context._dsa_hidden_prefetch_streams = []
-            finalizers.callback(self._join_pending, context._dsa_hidden_prefetch_streams)
+            finalizers.callback(self._join_pending)
             context._dsa_hidden_prefetch_finalizer = True
         if name in pending:
             raise RuntimeError("hidden-state prediction reentered before its target consumed it")
         # Register before submitting work so an interrupted plan/Gather is
         # drained before these pool rows are reassigned.
         prediction = _PendingPrediction(None, None, self.manager.plan_backend._capture_generation())
-        if context.capturing and finalizers is not None:
-            prediction.capture_streams = context._dsa_hidden_prefetch_streams
         pending[name] = prediction
         self.stream.wait_event(torch_npu.npu.current_stream().record_event())
-        if prediction.capture_streams is not None and self.stream not in prediction.capture_streams:
-            prediction.capture_streams.append(self.stream)
         with torch_npu.npu.stream(self.stream):
             starts = torch.cat((torch.zeros_like(cumulative[:1]), cumulative[:-1]))
             history = indexer_metadata.actual_seq_lengths_key - (cumulative - starts)
@@ -347,19 +406,25 @@ class DsaHiddenStatePrefetch:
             return
         target = self.targets[name]
         prediction_plan = prediction.plan
+        host_k, host_v = self.manager.get_fused_overlap_cpu_kv_inputs(name)
         self.transfer_stream.wait_event(prediction.plan_ready)
-        if prediction.capture_streams is not None and self.transfer_stream not in prediction.capture_streams:
-            prediction.capture_streams.append(self.transfer_stream)
         self.transfer_stream.wait_event(
             after_event if after_event is not None else torch_npu.npu.current_stream().record_event()
         )
         with torch_npu.npu.stream(self.transfer_stream):
-            self.manager.gather_kv(
-                name,
-                prediction_plan,
+            _gather_operator(self.manager)(
+                prediction_plan.topk,
                 prediction_plan.membership,
-                consumer_plan=target.consumer_plan[: prediction_plan.topk.shape[0]],
-                purpose="hidden_state",
+                prediction_plan.common_inputs.stable_prefix_lens,
+                prediction_plan.common_inputs.full_kv_block_table,
+                self.manager.topk_buffers_k[target.layer_id],
+                self.manager.topk_buffers_v[target.layer_id],
+                host_k,
+                host_v,
+                target.consumer_plan[: prediction_plan.topk.shape[0]],
+                self.manager.block_size,
+                prediction_plan.control_offset,
+                _GATHER_CORES,
             )
             payload_ready = self.transfer_stream.record_event()
             self.manager.plan_backend.set_npu_payload_ready(prediction_plan, payload_ready)

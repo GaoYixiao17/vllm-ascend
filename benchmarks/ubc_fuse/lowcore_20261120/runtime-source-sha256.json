@@ -1,0 +1,10 @@
+{
+  "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py": "5a9743200cb43ef536925de8595927f38433d571fbf4b67904e9855e424cd924",
+  "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py": "3c001a435a30b85821b8399d0ff02b93cabdc339f8eaa04fd4c64949515ede1c",
+  "vllm_ascend/attention/sfa_v1.py": "319e0f70b36980de145c09c1a34027b3bb154fc78e9a9aeaba871cfe0d294788",
+  "vllm_ascend/ops/triton/sparse_offload_plan.py": "4261daaf7dde990fff23dc362b5eca7bfb846055cb32312bc225d158823753cc",
+  "vllm_ascend/ops/triton/kvio_graph.py": "30fa010679de77c14f9ab6aaaa69b48825cab1c2e6087ffb2d8f88af434dacf1",
+  "vllm_ascend/ops/triton/kvio_writeback.py": "bc1dc9bf28f704ef1e2926555fa97b878cf3b0cc2d3a889f2f0f54c991ab06e1",
+  "vllm_ascend/ops/triton/rope.py": "0febe1b61d191d88ce8bc79cc92720c696bcbcd33872251825a2be06ea6f5971",
+  "vllm_ascend/attention/sfa_kv_offload.py": "163d2dd13efe62dbc29b95a8a88fd260aac7b2140e37e98da90ee840ec252a6f"
+}

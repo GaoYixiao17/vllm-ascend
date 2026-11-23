@@ -22,6 +22,7 @@ def _tokens(
     REMOTE: tl.constexpr,
     TOKENS: tl.constexpr,
     CAPACITY: tl.constexpr,
+    PAGED: tl.constexpr,
 ):
     total = tl.full((), 0, tl.int64)
     invalid = tl.full((), False, tl.int1)
@@ -34,7 +35,7 @@ def _tokens(
                 tl.store(mr_ids + total, MR)
                 if not DIRECT:
                     tl.store(blocks + total, block)
-                tl.store(offsets + total, i * WIDTH)
+                tl.store(offsets + total, (slot if PAGED else i) * WIDTH)
                 tl.store(lengths + total, WIDTH)
                 if DIRECT:
                     tl.store(remote_offsets + total, REMOTE + slot * WIDTH)
@@ -49,7 +50,7 @@ def _tokens(
     tl.store(error, tl.where(invalid, -53, 0))
 
 
-def plan_tokens(ws, slots, width, mr, remote, tokens):
+def plan_tokens(ws, slots, width, mr, remote, tokens, *, paged=False):
     if slots.numel() > ws.mr_ids.numel():
         raise ValueError("Native token PUT exceeds descriptor capacity")
     _tokens[(1,)](
@@ -69,6 +70,7 @@ def plan_tokens(ws, slots, width, mr, remote, tokens):
         remote,
         tokens,
         ws.mr_ids.numel(),
+        paged,
         debug=False,
         sanitize_overflow=False,
     )

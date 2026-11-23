@@ -796,13 +796,34 @@ class TestSparseKVOffloadConfig(TestBase):
             with self.assertRaisesRegex(ValueError, "max_model_len <= 1048576"):
                 config._validate_preconditions(vc)
 
+    def test_lookup_defaults_to_turbo_and_allows_explicit_backends(self):
+        self.assertEqual(SparseKVOffloadConfig().lookup_backend, "turbo_lookup")
+        for lookup in ("cpu", "turbo_lookup", "fused_lookup_update"):
+            self.assertEqual(SparseKVOffloadConfig(lookup_backend=lookup).lookup_backend, lookup)
+
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A5)
+    def test_default_turbo_lookup_accepts_a5(self, _device):
+        vc = SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype="fp8"),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048), max_model_len=65536),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+            ),
+            kv_transfer_config=None,
+            speculative_config=None,
+            use_v2_model_runner=False,
+        )
+        config = SparseKVOffloadConfig.from_additional_config(vc, {"enabled": True, "keep_device_kv_cache": True})
+        self.assertEqual(config.lookup_backend, "turbo_lookup")
+        self.assertEqual(config.topk, 2048)
+
     def test_attention_backend_defaults_to_existing_operator(self):
         self.assertEqual(SparseKVOffloadConfig().attention_backend, "sfa_offload")
         with self.assertRaises(ValueError):
             SparseKVOffloadConfig(attention_backend="unknown")
 
     @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
-    def test_opt_attention_requires_fused_lookup_and_int8(self, _device):
+    def test_opt_attention_requires_npu_lookup_and_int8(self, _device):
         vc = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16"))
         for lookup in ("cpu", "turbo_lookup", "fused_lookup_update"):
             config = SparseKVOffloadConfig(enabled=True, attention_backend="sfa_offload_opt", lookup_backend=lookup)
@@ -836,6 +857,7 @@ class TestSparseKVOffloadConfig(TestBase):
             vllm_config,
             {
                 "enabled": "true",
+                "lookup_backend": "cpu",
                 "topk_buffer_size": "256",
                 "dram_size_per_dp_GB": "64",
                 "keep_device_kv_cache": "false",
@@ -851,11 +873,14 @@ class TestSparseKVOffloadConfig(TestBase):
         with self.assertRaises(ValueError):
             SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"use_fused_overlap": False})
 
-    def test_removed_prefetch_options_are_rejected(self):
+    def test_removed_prefetch_is_rejected_and_indexshare_uses_turbo_default(self):
         with self.assertRaises(ValueError):
             SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"prefetch_shared_layers": False})
+        config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"prefetch_indexshare_kv": True})
+        self.assertTrue(config.prefetch_indexshare_kv)
+        self.assertEqual(config.lookup_backend, "turbo_lookup")
         with self.assertRaises(ValueError):
-            SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"prefetch_indexshare_kv": True})
+            SparseKVOffloadConfig(lookup_backend="cpu", prefetch_indexshare_kv=True)
 
     def test_unknown_key_is_rejected_even_when_disabled(self):
         with self.assertRaises(ValueError):

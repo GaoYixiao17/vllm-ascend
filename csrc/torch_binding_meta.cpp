@@ -546,7 +546,8 @@ at::Tensor sfa_offload_meta(
     if (packed) {
         TORCH_CHECK(query.sym_size(2) == 576 && query.sym_size(1) <= 64 && kv_cache.sym_size(2) == 656 &&
                     topk_indices.sym_size(1) == 2048,
-                    "Unsupported packed C8 offload layout");
+                    "Unsupported packed C8 offload layout: query=", query.sym_sizes(),
+                    ", KV=", kv_cache.sym_sizes(), ", TopK=", topk_indices.sym_sizes());
     } else {
         TORCH_CHECK(kv_cache_rope->dim() == 3 && host_kv_cache_rope->dim() == 3 &&
                     kv_cache_rope->scalar_type() == kv_cache.scalar_type() &&

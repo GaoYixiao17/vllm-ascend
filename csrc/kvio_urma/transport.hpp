@@ -4,7 +4,10 @@
 namespace native_urma {
 constexpr uint32_t kMaxAivs = 64;
 constexpr uint32_t kRingDepth = 16384;
-constexpr uint32_t kMaxWindow = 16;
+constexpr uint32_t kMaxWindow = 64;
+// ABI5: SQ producer, CQ consumer and retired SQ positions are independent.
+constexpr uint32_t kQueueError = 0, kCqConsumer = 1, kSqRetired = 2, kPendingCq = 3;
+constexpr uint32_t kMaxInflight = kRingDepth / 2;
 struct Region {
   uint64_t address, bytes;
 };
@@ -20,6 +23,8 @@ struct Params {
   uint64_t remote, remote_bytes;
   uint32_t eid[4];
   uint32_t segment, tpn, capacity, region_count, lanes, read, window;
+  uint32_t completion_interval = 16, max_inflight = 2048;
+  uint32_t reserved_config[2] = {};
 };
-static_assert(sizeof(Params) == 144, "native ABI4 parameter layout changed");
+static_assert(sizeof(Params) == 160, "native ABI5 parameter layout changed");
 }  // namespace native_urma

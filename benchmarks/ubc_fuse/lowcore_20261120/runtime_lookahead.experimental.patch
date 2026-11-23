@@ -1,0 +1,63 @@
+--- a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py
++++ b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/urma_model.py
+@@ -24,6 +24,7 @@
+         self._draft_plans = {}
+         self.manager = manager
+         config = manager.sparse_kv_offload_config.urma_config
++        self.prefetch_aivs = config.get("prefetch_aivs", 8)
+         dp_rank = manager.vllm_config.parallel_config.data_parallel_rank
+         endpoints = config.get("endpoints_by_dp_rank")
+         if endpoints is None:
+@@ -143,7 +144,8 @@
+                 raise ValueError("URMA prefetch stream is immutable")
+             return
+         with torch.npu.stream(stream):
+-            self.prefetch_pool = UrmaGatherPool(self._prefetch_regions, **self._pool_options)
++            options = dict(self._pool_options, aivs=self.prefetch_aivs)
++            self.prefetch_pool = UrmaGatherPool(self._prefetch_regions, **options)
+         self._prefetch_stream = stream
+ 
+     @contextmanager
+--- a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py
++++ b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/dsa_prefetch.py
+@@ -47,16 +47,12 @@
+             and not getattr(config, "enable_prefetch_with_hidden_states", False)
+         )
+         if self.lookahead_one:
+-            import json
+-            from pathlib import Path
+-            torch_npu.npu.set_stream_limit(self.stream, vector_num=8)
++            storage = getattr(manager, "urma_storage", None)
++            prefetch_aivs = storage.prefetch_aivs if storage is not None else 8
++            torch_npu.npu.set_stream_limit(self.stream, vector_num=prefetch_aivs)
+             limits = torch_npu.npu.get_stream_limit(self.stream)
+-            if limits["vector_core_num"] != 8:
++            if limits["vector_core_num"] != prefetch_aivs:
+                 raise RuntimeError(f"Unexpected IndexShare stream limits {limits}")
+-            rank = manager.vllm_config.parallel_config.data_parallel_rank
+-            Path(f"prefetch-limit-rank{rank}.json").write_text(json.dumps(dict(
+-                stream=self.stream.stream_id, limits=limits,
+-                main=torch_npu.npu.get_stream_limit(torch_npu.npu.current_stream()))))
+         followers = (
+             max(len(group) - 1 for group in manager.plan_backend.npu_layer_groups.values())
+             if self.prefetch_enabled
+--- a/vllm_ascend/attention/sfa_kv_offload.py
++++ b/vllm_ascend/attention/sfa_kv_offload.py
+@@ -1104,6 +1104,8 @@
+                 membership = prefetch.gather_leader(layer_name, plan, membership)
+             elif membership is plan.membership:
+                 raise RuntimeError("IndexShare follower requires a completed prefetch plan")
++            if prefetch.lookahead_one:
++                prefetch.submit_next(layer_name, plan)
+             indices, block_table, query_lengths, key_lengths = resident_plan_inputs(
+                 plan.topk, membership, plan.block_table, plan.control_offset
+             )
+@@ -1122,7 +1124,7 @@
+                 block_table=block_table,
+                 sparse_mode=0,
+             )
+-            followers_ready = prefetch.submit_group(layer_name, plan)
++            followers_ready = None if prefetch.lookahead_one else prefetch.submit_group(layer_name, plan)
+             if prediction is not None:
+                 prediction.submit_transfer(layer_name, followers_ready)
+             manager.finish_npu_fused_layer(layer_name, plan)

@@ -4990,6 +4990,7 @@ class NPUModelRunner(GPUModelRunner):
                                         self.tp_rank,
                                         self.sparse_kv_offload_config.keep_device_kv_cache,
                                         self._allocate_int8_cache_tensor,
+                                        transfer_backend=self.sparse_kv_offload_config.transfer_backend,
                                     )
                                 )
                         continue

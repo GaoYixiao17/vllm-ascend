@@ -60,7 +60,11 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
   r.remote_segment = p->segment;
   r.read = p->read;
   for (unsigned k = 0; k < 4; ++k) r.eid[k] = p->eid[k];
-  uint32_t consumed = q->sequence, produced = consumed;
+  flush(reinterpret_cast<__gm__ uint32_t*>(q));
+  if (q->reserved[kPendingCq] || q->reserved[kSqRetired] != q->sequence) {
+    *error = -56; flush(reinterpret_cast<__gm__ uint32_t*>(error)); return;
+  }
+  uint32_t consumed = q->reserved[kCqConsumer], produced = q->sequence;
   uint32_t index = lane;
   uint64_t done = 0;
   while (index < uint64_t(n) && !*error && !*latch) {
@@ -102,6 +106,7 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       r.local = regions[mr].address + uint64_t(offset) + done;
       r.remote = p->remote + uint64_t(remote) + done;
       r.pi = 0;
+      r.pi = produced & (kRingDepth - 1);
       r.owner = 1 ^ ((produced >> 14) & 1);
       const Wqe w = encode(r);
       // Stage contiguous SQEs in UB and publish once per window.
@@ -159,24 +164,27 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       if (ready) idle_polls = 0;
       else if (++idle_polls == 100000) {
         *error = -55;
-        q->sequence = consumed;
+        q->sequence = produced;
+        q->reserved[kCqConsumer] = consumed;
         flush(reinterpret_cast<__gm__ uint32_t*>(q));
         flush(reinterpret_cast<__gm__ uint32_t*>(error));
         return;
       }
     }
+    q->reserved[kSqRetired] = produced;
     st_dev(consumed & 0xffffff, reinterpret_cast<__gm__ uint32_t*>(q->cq_db),
            0);
   }
-  q->sequence = consumed;
+  q->sequence = produced;
+  q->reserved[kCqConsumer] = consumed;
   flush(reinterpret_cast<__gm__ uint32_t*>(q));
   flush(reinterpret_cast<__gm__ uint32_t*>(error));
 }
-extern "C" __global__ __aicore__ void kvio_urma_transfer_v4(GM_ADDR params) {
+extern "C" __global__ __aicore__ void kvio_urma_transfer_v5(GM_ADDR params) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   transfer<false>(reinterpret_cast<__gm__ const Params*>(params), GatherCall{});
 }
-extern "C" __global__ __aicore__ void kvio_urma_finish_v4(GM_ADDR params) {
+extern "C" __global__ __aicore__ void kvio_urma_finish_v5(GM_ADDR params) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   if (GetBlockIdx()) return;
   auto p = reinterpret_cast<__gm__ const Params*>(params);
@@ -206,13 +214,13 @@ extern "C" __global__ __aicore__ void kvio_urma_finish_v4(GM_ADDR params) {
   params, slots, sources, logical_io, logical_error, ready_template, ready, physical_table, counters, key_mr, \
       value_mr, key_base, value_base, key_bytes, value_bytes, logical_capacity, ready_words, table_words, control
 
-extern "C" __global__ __aicore__ void kvio_urma_gather_v1(GATHER_ARGUMENTS) {
+extern "C" __global__ __aicore__ void kvio_urma_gather_v2(GATHER_ARGUMENTS) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   const GatherCall gather{GATHER_VALUES};
   transfer<true>(reinterpret_cast<__gm__ const Params*>(params), gather);
 }
 
-extern "C" __global__ __aicore__ void kvio_urma_finish_gather_v1(GATHER_ARGUMENTS) {
+extern "C" __global__ __aicore__ void kvio_urma_finish_gather_v2(GATHER_ARGUMENTS) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   const auto p = reinterpret_cast<__gm__ const Params*>(params);
   const auto queues = reinterpret_cast<__gm__ const Queue*>(p->queues);
@@ -292,3 +300,5 @@ extern "C" __global__ __aicore__ void kvio_urma_finish_gather_v1(GATHER_ARGUMENT
 }
 #undef GATHER_ARGUMENTS
 #undef GATHER_VALUES
+
+#include "fused_kernel.h"
