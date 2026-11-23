@@ -4,7 +4,13 @@
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+# N (the request's token count) and TOKENS (its block bound) change on every
+# request. Specializing them - N was the constexpr that mattered, because it
+# drives `for i in range(N)` - recompiles this kernel for every unseen prompt
+# length, and that costs ~38 s per new length on the prefill path even though the
+# chip sits idle. Keep both as runtime arguments so one kernel serves all
+# lengths. drive_host_blocks does the same for its request count.
+@triton.jit(do_not_specialize=["N", "TOKENS"])
 def _tokens(
     slots,
     count,
@@ -16,11 +22,11 @@ def _tokens(
     error,
     remote_offsets,
     DIRECT: tl.constexpr,
-    N: tl.constexpr,
+    N,
     WIDTH: tl.constexpr,
     MR: tl.constexpr,
     REMOTE: tl.constexpr,
-    TOKENS: tl.constexpr,
+    TOKENS,
     CAPACITY: tl.constexpr,
     PAGED: tl.constexpr,
 ):
