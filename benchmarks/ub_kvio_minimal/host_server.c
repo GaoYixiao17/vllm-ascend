@@ -4,9 +4,11 @@
 #include <urma_api.h>
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -137,24 +140,120 @@ static void ctrl_close(void) {
 static unsigned int ctrl_port;
 static int ctrl_family;
 static int g_tcp_listen = -1;
-/* Resolve libhccp and bind the RaSocket listener. UMC_PHY_ID selects the
- * Ascend device index whose namespace owns BIND_IP (the NPU side passes the
- * same index to ub_init as phy_id); the URMA device name is a separate
- * numbering domain and cannot supply it. Plain-name dlopen relies on the
- * driver's lib path being in ldconfig or LD_LIBRARY_PATH. */
+/* ---- libhccp discovery ---------------------------------------------------
+ * libhccp ships with the Ascend NPU driver (NPU nodes carry it under
+ * /usr/local/Ascend/driver), and pure host servers often have no Ascend
+ * driver installed at all. Resolution order, mirrored by npu_client.py:
+ *   1. UMC_HCCP_LIB=<path> explicit override; a failing override is a hard
+ *      error and is never silently skipped;
+ *   2. plain sonames via dlopen (ldconfig cache + LD_LIBRARY_PATH) — the
+ *      server package relies on this by shipping libhccp in its lib/ dir;
+ *   3. bounded recursive scan of the driver tree for libhccp.so* (catches
+ *      lib64, lib64/normal and other driver-layout variants).
+ * When nothing resolves, the miss message lists every strategy plus the
+ * fix: copy libhccp from an NPU node (package lib/ dir or UMC_HCCP_LIB),
+ * or fall back to UMC_OOB_MODE=tcp on IP-reachable fabrics. */
+#define HCCP_LIB_ENV "UMC_HCCP_LIB"
+#define HCCP_SCAN_ROOT "/usr/local/Ascend/driver"
+#define HCCP_SCAN_DEPTH 3
+static char g_hccp_path[PATH_MAX];
+
+static int hccp_name_rank(const char *name)
+{
+    const size_t prefix = strlen("libhccp.so");
+    if (strncmp(name, "libhccp.so", prefix) != 0)
+        return 0;
+    const size_t n = strlen(name);
+    if (n == prefix)
+        return 3; /* libhccp.so (usually the dev symlink) */
+    if (n > prefix + 1 && name[prefix] == '.')
+        return 2; /* libhccp.so.<version> */
+    return 0;
+}
+
+static void hccp_scan_dir(const char *dir, int depth, char *best, int *best_rank)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL)
+        return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.')
+            continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, ent->d_name) >= (int)sizeof path)
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth > 0)
+                hccp_scan_dir(path, depth - 1, best, best_rank);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode))
+            continue;
+        const int rank = hccp_name_rank(ent->d_name);
+        if (rank > *best_rank) {
+            *best_rank = rank;
+            memcpy(best, path, strlen(path) + 1);
+        }
+    }
+    closedir(d);
+}
+
+static void *load_libhccp(void)
+{
+    const char *override = getenv(HCCP_LIB_ENV);
+    if (override != NULL && *override != '\0') {
+        void *lib = dlopen(override, RTLD_NOW | RTLD_GLOBAL);
+        if (lib == NULL) {
+            fprintf(stderr, "%s dlopen failed: %s\n", HCCP_LIB_ENV, dlerror());
+            return NULL;
+        }
+        snprintf(g_hccp_path, sizeof g_hccp_path, "%s", override);
+        return lib;
+    }
+    static const char *sonames[] = {"libhccp.so", "libhccp.so.1", "libhccp.so.0"};
+    for (size_t i = 0; i < sizeof sonames / sizeof sonames[0]; ++i) {
+        void *lib = dlopen(sonames[i], RTLD_NOW | RTLD_GLOBAL);
+        if (lib != NULL) {
+            snprintf(g_hccp_path, sizeof g_hccp_path, "%s", sonames[i]);
+            return lib;
+        }
+    }
+    char best[PATH_MAX];
+    best[0] = '\0';
+    int best_rank = 0;
+    hccp_scan_dir(HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, best, &best_rank);
+    if (best_rank > 0) {
+        void *lib = dlopen(best, RTLD_NOW | RTLD_GLOBAL);
+        if (lib == NULL) {
+            fprintf(stderr, "dlopen(%s) failed: %s\n", best, dlerror());
+            return NULL;
+        }
+        snprintf(g_hccp_path, sizeof g_hccp_path, "%s", best);
+        return lib;
+    }
+    return NULL;
+}
+/* Resolve libhccp (see load_libhccp) and bind the RaSocket listener.
+ * UMC_PHY_ID selects the Ascend device index whose namespace owns BIND_IP
+ * (the NPU side passes the same index to ub_init as phy_id); the URMA
+ * device name is a separate numbering domain and cannot supply it. */
 static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_ip) {
     (void)device_name;
-    static const char *candidates[] = {
-        "libhccp.so", "libhccp.so.1", "libhccp.so.0",
-        "/usr/local/Ascend/driver/lib64/libhccp.so",
-        "/usr/local/Ascend/driver/lib64/libhccp.so.1",
-    };
-    void *lib = NULL;
-    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0] && !lib; ++i) {
-        lib = dlopen(candidates[i], RTLD_NOW | RTLD_GLOBAL);
-    }
+    void *lib = load_libhccp();
     if (!lib) {
-        fprintf(stderr, "RaSocket control plane needs libhccp (HCCP runtime): %s\n", dlerror());
+        fprintf(stderr,
+                "libhccp not found: the RaSocket control plane needs the HCCP runtime\n"
+                "shipped with the Ascend NPU driver, and host servers often lack it.\n"
+                "Tried: %s override, dlopen sonames (ldconfig/LD_LIBRARY_PATH),\n"
+                "scan of %s (depth %d).\n"
+                "Fix: copy libhccp.so* from an NPU node's driver lib dir into the\n"
+                "package lib/ dir next to this binary, or set %s=/path/libhccp.so;\n"
+                "IP-reachable fabrics can use UMC_OOB_MODE=tcp instead.\n",
+                HCCP_LIB_ENV, HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, HCCP_LIB_ENV);
         return 0;
     }
     fn_ras_init_t init = (fn_ras_init_t)dlsym(lib, "RaSocketInit");
@@ -200,8 +299,8 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
         g_ras = NULL;
         return 0;
     }
-    fprintf(stderr, "RaSocket control plane: listening port=%u tag=%s phy_id=%u mode=OFFLINE\n",
-            ctrl_port, RAS_TAG, rdev.phy_id);
+    fprintf(stderr, "RaSocket control plane: libhccp=%s port=%u tag=%s phy_id=%u mode=OFFLINE\n",
+            g_hccp_path[0] ? g_hccp_path : "?", ctrl_port, RAS_TAG, rdev.phy_id);
     return 1;
 }
 static int tcp_setup(const hccp_ip_t *bind_ip) {

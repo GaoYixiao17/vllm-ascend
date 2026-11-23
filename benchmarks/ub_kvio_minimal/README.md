@@ -29,6 +29,19 @@ The server dlopen's `libhccp.so` at run time (bundled by
 `package_server.sh`); IP-reachable labs can fall back with `UMC_OOB_MODE=tcp`
 (client `--oob-mode tcp`), which binds/connects the embedded IPv4.
 
+libhccp ships with the Ascend NPU driver, so pure host servers often have none
+of it installed. Both ends resolve it in the same order: an explicit
+`UMC_HCCP_LIB=<path>` override (a failing override is a hard error), dlopen
+sonames through ldconfig/`LD_LIBRARY_PATH` (the package's `lib/` dir is on the
+launcher's `LD_LIBRARY_PATH`, so dropping the file there is enough), then a
+bounded scan of `/usr/local/Ascend/driver`. The usual fix on a host server is
+copying `libhccp.so*` off an NPU node's
+`/usr/local/Ascend/driver/lib64` — either into the package's `lib/` dir or
+pointed at with `UMC_HCCP_LIB`. The packer takes the same file via
+`HCCP_LIB=<path> bash .../package_server.sh` when the build host lacks the
+driver, and `run_server.sh --selftest` reports a NOTE when the target has no
+detectable libhccp.
+
 Both RaSocket ends must use the same connection tag (`kvio-smoke`, hardcoded on
 both sides) and the server needs `UMC_PHY_ID=<n>` (default 0): the Ascend
 device index whose namespace owns the EID — the same index the NPU client

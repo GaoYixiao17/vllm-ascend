@@ -20,6 +20,46 @@ LIBHCCP_CANDIDATES = (
     "/usr/local/Ascend/driver/lib64/libhccp.so",
     "/usr/local/Ascend/driver/lib64/libhccp.so.1",
 )
+LIBHCCP_ENV = "UMC_HCCP_LIB"
+LIBHCCP_SCAN_ROOT = "/usr/local/Ascend/driver"
+LIBHCCP_SCAN_DEPTH = 3
+
+
+def _scan_driver_tree(root, max_depth):
+    """Find libhccp.so* under the Ascend driver tree (bounded depth)."""
+    found = []
+    stack = [(root, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=True):
+                    if depth < max_depth:
+                        stack.append((entry.path, depth + 1))
+                elif entry.is_file(follow_symlinks=True) and entry.name.startswith("libhccp.so"):
+                    found.append(entry.path)
+            except OSError:
+                continue
+    # Exact libhccp.so first, then versioned, mirroring the C-side ranking.
+    found.sort(key=lambda p: (0 if os.path.basename(p) == "libhccp.so" else 1, p))
+    return found
+
+
+def libhccp_candidates():
+    """libhccp load targets in the same order host_server.c uses.
+
+    An explicit UMC_HCCP_LIB override is the whole list: a failing override
+    is a hard error, never silently skipped."""
+    override = os.environ.get(LIBHCCP_ENV, "")
+    if override:
+        return [override]
+    return list(LIBHCCP_CANDIDATES) + _scan_driver_tree(LIBHCCP_SCAN_ROOT, LIBHCCP_SCAN_DEPTH)
 
 
 def ip_text_to_raw(text):
@@ -78,16 +118,25 @@ class RaSocketControl:
         self._lib = None
         self._handle = None
         self._fd = None
-        for name in LIBHCCP_CANDIDATES:
+        override = os.environ.get(LIBHCCP_ENV, "")
+        tried = []
+        for name in libhccp_candidates():
+            tried.append(name)
             try:
                 self._lib = ctypes.CDLL(name)
                 break
             except OSError:
                 continue
         if self._lib is None:
+            if override:
+                raise RuntimeError(
+                    f"{LIBHCCP_ENV}={override} dlopen failed; an explicit "
+                    "override is a hard error, no fallback was attempted"
+                )
             raise RuntimeError(
-                "libhccp not found for the RaSocket control plane; tried: "
-                + ", ".join(LIBHCCP_CANDIDATES)
+                "libhccp not found for the RaSocket control plane; set "
+                f"{LIBHCCP_ENV}=/path/libhccp.so to override; tried: "
+                + ", ".join(tried)
             )
         for struct, size in ((_HccpRdev, 24), (_HccpConnInfo, 224),
                              (_HccpSockInfo, 232), (_HccpCloseInfo, 24)):

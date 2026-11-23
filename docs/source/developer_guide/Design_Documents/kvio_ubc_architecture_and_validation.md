@@ -213,7 +213,10 @@ UB-G 不是独立的 profile：与 UB-C 同为 `Ubc` profile、`NETWORK_OFFLINE`
   命名空间，与 UMC `oob_mode=ra_socket` 同通道）；C ABI 镜像结构体带 `_Static_assert` 尺寸
   校验。`UMC_OOB_MODE=tcp` 保留宿主 TCP 回退（IP 可达实验室）；`UMC_PHY_ID`（默认 0）指定
   EID 所属昇腾设备序号，与 client `ub_init` 的 `phy_id` 对应；连接 tag 双端固定
-  `kvio-smoke`。
+  `kvio-smoke`。libhccp 探测顺序（双端一致）：`UMC_HCCP_LIB` 显式覆盖（失败即硬错）→
+  dlopen soname（ldconfig/`LD_LIBRARY_PATH`，打包 lib/ 目录在此路径上）→
+  `/usr/local/Ascend/driver` 有限深度扫描；纯 host 服务器无昇腾驱动时从 NPU 节点拷贝
+  libhccp 或由打包侧 `HCCP_LIB=` 指定来源。
 - npu_client.py 以 ctypes 镜像同一 ABI，`--oob-mode ra_socket|tcp`（默认 ra_socket，
   亦读 `UMC_OOB_MODE`）；EID 文本直接作为 `--local-ip`/`--server-ip`，控制面与 UMC 数据面
   bootstrap（static_config）互不影响。

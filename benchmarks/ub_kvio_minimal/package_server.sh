@@ -16,6 +16,11 @@
 #              puts it)
 #   NAME       package base name (default: kvio-server)
 #
+# Environment:
+#   HCCP_LIB   explicit libhccp.so path to bundle for the RaSocket control
+#              plane; set it when this host lacks the Ascend driver and you
+#              copied the file off an NPU node.
+#
 # Output: ./NAME.tar.gz containing
 #   NAME/bin/host_server      the server binary
 #   NAME/lib/*.so             URMA closure excluding base system libraries
@@ -64,18 +69,28 @@ done
 # libhccp is dlopen'd by the RaSocket control plane and therefore never shows
 # up in ldd output of the server binary: discover it explicitly and bundle it
 # (plus its own non-base dependency closure) so EID-only fabrics work out of
-# the box. The candidates in host_server.c (libhccp.so, .so.1, .so.0) match
-# whichever file lands in lib/.
-hccp_lib=""
-for cand in $(ldconfig -p 2>/dev/null | awk '/libhccp\.so/{print $NF}' | sort -u) \
-            /usr/local/Ascend/driver/lib64/libhccp.so \
-            /usr/local/Ascend/driver/lib64/libhccp.so.1 \
-            /usr/lib64/libhccp.so.1 /usr/lib/libhccp.so.1; do
-    [ -f "$cand" ] || continue
-    hccp_lib="$cand"
-    break
-done
-if [ -n "$hccp_lib" ]; then
+# the box. Host servers rarely have the Ascend driver installed, so the usual
+# source is an NPU node's /usr/local/Ascend/driver tree — when this build host
+# lacks it, copy the file off an NPU node and point HCCP_LIB=<path> at it.
+# host_server.c re-resolves on the target through UMC_HCCP_LIB, dlopen
+# sonames (the bundled lib/ is on LD_LIBRARY_PATH), or a driver-tree scan.
+hccp_lib="${HCCP_LIB:-}"
+if [ -n "$hccp_lib" ] && [ ! -f "$hccp_lib" ]; then
+    note "WARNING: HCCP_LIB=$hccp_lib does not exist; falling back to auto-detection"
+fi
+if [ -z "$hccp_lib" ] || [ ! -f "$hccp_lib" ]; then
+    hccp_lib="$(ldconfig -p 2>/dev/null | awk '/libhccp\.so/{print $NF}' | sort -u | head -n1 || true)"
+fi
+if [ -z "$hccp_lib" ] || [ ! -f "$hccp_lib" ]; then
+    hccp_lib="$(find /usr/local/Ascend/driver -maxdepth 3 \
+        \( -type f -o -type l \) -name 'libhccp.so*' 2>/dev/null | sort | head -n1 || true)"
+fi
+if [ -z "$hccp_lib" ] || [ ! -f "$hccp_lib" ]; then
+    for cand in /usr/lib64/libhccp.so.1 /usr/lib/libhccp.so.1; do
+        if [ -f "$cand" ]; then hccp_lib="$cand"; break; fi
+    done
+fi
+if [ -n "$hccp_lib" ] && [ -f "$hccp_lib" ]; then
     note "adding RaSocket control-plane library: $hccp_lib"
     bundle+=("$hccp_lib")
     mapfile -t hccp_deps < <(ldd "$hccp_lib" 2>/dev/null | awk '/=> \//{print $3}' | sort -u || true)
@@ -89,8 +104,11 @@ if [ -n "$hccp_lib" ]; then
 else
     note "WARNING: libhccp not found on this build host"
     note "  The default RaSocket control plane (UMC_OOB_MODE=ra_socket) needs"
-    note "  libhccp on the target host (shipped with the Ascend driver stack)."
-    note "  Copy it into $name/lib/ manually, or fall back to UMC_OOB_MODE=tcp."
+    note "  libhccp on the target host. Copy it off an NPU node"
+    note "  (/usr/local/Ascend/driver/lib64) and re-run with HCCP_LIB=<path>,"
+    note "  or drop it into $name/lib/ of the unpacked package, or set"
+    note "  UMC_HCCP_LIB=<path> there; IP-reachable labs can instead use"
+    note "  UMC_OOB_MODE=tcp."
 fi
 # Keep first occurrence, drop duplicates from the libhccp expansion. The
 # guard keeps printf from emitting a phantom empty line for an empty bundle.
@@ -135,6 +153,11 @@ cat > "$root/run_server.sh" <<'EOF'
 #                          device's namespace: the only path that works on
 #                          EID-only fabrics where host TCP cannot route. tcp
 #                          binds the embedded IPv4 for IP-reachable labs.
+#   UMC_HCCP_LIB=<path>   explicit libhccp.so path for the RaSocket control
+#                          plane (hard error if it fails to load). Default
+#                          resolution: dlopen sonames (this package's lib/
+#                          is on LD_LIBRARY_PATH), then a scan of
+#                          /usr/local/Ascend/driver.
 #   UMC_PHY_ID=<n>         Ascend device index whose namespace owns the EID
 #                          (default 0); the NPU client passes the same index
 #                          to ub_init as phy_id.
@@ -150,10 +173,14 @@ if [ "${1:-}" = "--selftest" ]; then
     unresolved="$(ldd "$here/bin/host_server" 2>/dev/null | grep 'not found' || true)"
     [ -z "$unresolved" ] || { echo "SELFTEST_FAIL: missing libraries:$unresolved" >&2; exit 1; }
     if [ "${UMC_OOB_MODE:-ra_socket}" != "tcp" ] \
+        && [ ! -f "${UMC_HCCP_LIB:-/nonexistent}" ] \
         && ! ldconfig -p 2>/dev/null | grep -q libhccp \
-        && ! compgen -G "$here/lib/libhccp.so*" >/dev/null; then
+        && ! compgen -G "$here/lib/libhccp.so*" >/dev/null \
+        && [ -z "$(find /usr/local/Ascend/driver -maxdepth 3 \
+                \( -type f -o -type l \) -name 'libhccp.so*' -print -quit 2>/dev/null || true)" ]; then
         echo "NOTE: libhccp not detected; the default RaSocket control plane needs it" >&2
-        echo "      (set UMC_OOB_MODE=tcp for IP-reachable labs instead)" >&2
+        echo "      (copy it into $here/lib/, or set UMC_HCCP_LIB=<path>, or use" >&2
+        echo "      UMC_OOB_MODE=tcp on IP-reachable fabrics)" >&2
     fi
     set +e
     "$here/bin/host_server" >/dev/null 2>&1
