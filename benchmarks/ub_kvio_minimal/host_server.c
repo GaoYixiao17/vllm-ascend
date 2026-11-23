@@ -37,11 +37,13 @@ static void hex(FILE *f, const void *v, size_t n, size_t padded) {
  * EID-only fabrics address every node by its URMA EID (e.g.
  * 0000:0000:0048:0a80:0010:0000:0a64:0a0a); the IPv4 embedded in the EID's
  * low 32 bits lives in the Ascend device's network namespace, so host TCP
- * cannot route to it. RaSocket is libhccp's socket API whose calls are
- * proxied through the HDC mailbox into that device namespace — the same
- * channel UMC's oob_mode=ra_socket uses. libhccp is dlopen'd at runtime so
- * the server builds and deploys without the HCCP SDK. UMC_OOB_MODE selects
- * ra_socket (default) or tcp for IP-reachable labs. */
+ * cannot route to it. RaSocket is the RA library's socket API whose calls
+ * are proxied through the HDC mailbox into that device namespace — the same
+ * channel UMC's oob_mode=ra_socket uses. The provider (libra.so, shipped
+ * with the Ascend driver/CANN and dlopen'd by production stacks like HCCL
+ * and shmem, or libhccp.so, the hcomm build of the same ABI) is resolved at
+ * runtime so the server builds and deploys without any SDK. UMC_OOB_MODE
+ * selects ra_socket (default) or tcp for IP-reachable labs. */
 #define HCCP_TAG_SIZE 192
 #define HCCP_SOCK_EAGAIN 128201
 #define CTRL_IO_TIMEOUT 120.0
@@ -76,6 +78,7 @@ static fn_ras_send_t g_ras_send;
 static fn_ras_recv_t g_ras_recv;
 static fn_ras_close_t g_ras_close;
 static fn_ras_deinit_t g_ras_deinit;
+static fn_ras_listen_t g_ras_listen_stop;  /* optional cleanup symbol */
 static void *g_ras;            /* RaSocketInit handle */
 static void *g_ras_fd;         /* accepted control connection */
 /* Line-oriented '\n'-terminated request/reply protocol on both transports;
@@ -128,8 +131,21 @@ static int ctrl_recv_line(char *buf, size_t size) {
         return -1;  /* closed or hard error */
     }
 }
+static unsigned int ctrl_port;
+static int ctrl_family;
+static int g_tcp_listen = -1;
 static void ctrl_close(void) {
     if (g_tcp) { fclose(g_tcp); g_tcp = NULL; return; }
+    if (g_ras && g_ras_listen_stop) {
+        /* Stop listening before teardown: a listener left behind on the
+         * device keeps owning the port and the next run fails with
+         * EADDRINUSE. */
+        hccp_listen_t linfo;
+        memset(&linfo, 0, sizeof linfo);
+        linfo.handle = g_ras;
+        linfo.port = ctrl_port;
+        (void)g_ras_listen_stop(&linfo, 1);
+    }
     if (g_ras_fd && g_ras_close) {
         hccp_close_t close_info = {.handle = g_ras, .fd = g_ras_fd, .disuse_linger = 0};
         g_ras_close(&close_info, 1);
@@ -137,37 +153,45 @@ static void ctrl_close(void) {
     }
     if (g_ras && g_ras_deinit) { g_ras_deinit(g_ras); g_ras = NULL; }
 }
-static unsigned int ctrl_port;
-static int ctrl_family;
-static int g_tcp_listen = -1;
-/* ---- libhccp discovery ---------------------------------------------------
- * libhccp ships with the Ascend NPU driver (NPU nodes carry it under
- * /usr/local/Ascend/driver), and pure host servers often have no Ascend
- * driver installed at all. Resolution order, mirrored by npu_client.py:
+/* ---- RaSocket provider discovery -----------------------------------------
+ * The RaSocket API is exported by two same-ABI libraries: libra.so (the
+ * RA library shipped with the Ascend driver / CANN — what production
+ * stacks such as HCCL and shmem dlopen, and what machines on this fabric
+ * actually carry) and libhccp.so (the hcomm build of the same source).
+ * Builds differ in which name style they publish: v1 CamelCase
+ * (RaSocketInit) or v2 lowercase (ra_socket_init), so every symbol is
+ * resolved under both names. Resolution order, mirrored by npu_client.py:
  *   1. UMC_HCCP_LIB=<path> explicit override; a failing override is a hard
  *      error and is never silently skipped;
  *   2. plain sonames via dlopen (ldconfig cache + LD_LIBRARY_PATH) — the
- *      server package relies on this by shipping libhccp in its lib/ dir;
- *   3. bounded recursive scan of the driver tree for libhccp.so* (catches
- *      lib64, lib64/normal and other driver-layout variants).
+ *      server package relies on this by shipping the provider in lib/;
+ *   3. bounded recursive scan of the driver tree (catches lib64,
+ *      lib64/normal and other driver-layout variants); libra outranks
+ *      libhccp when both are present.
  * When nothing resolves, the miss message lists every strategy plus the
- * fix: copy libhccp from an NPU node (package lib/ dir or UMC_HCCP_LIB),
- * or fall back to UMC_OOB_MODE=tcp on IP-reachable fabrics. */
+ * fix: copy libra.so/libhccp.so from a node that has it (package lib/ dir
+ * or UMC_HCCP_LIB), or fall back to UMC_OOB_MODE=tcp on IP-reachable
+ * fabrics. */
 #define HCCP_LIB_ENV "UMC_HCCP_LIB"
 #define HCCP_SCAN_ROOT "/usr/local/Ascend/driver"
 #define HCCP_SCAN_DEPTH 3
 static char g_hccp_path[PATH_MAX];
 
-static int hccp_name_rank(const char *name)
+static int ras_lib_rank(const char *name)
 {
-    const size_t prefix = strlen("libhccp.so");
-    if (strncmp(name, "libhccp.so", prefix) != 0)
-        return 0;
-    const size_t n = strlen(name);
-    if (n == prefix)
-        return 3; /* libhccp.so (usually the dev symlink) */
-    if (n > prefix + 1 && name[prefix] == '.')
-        return 2; /* libhccp.so.<version> */
+    static const struct { const char *prefix; int base; } families[] = {
+        {"libra.so", 3}, {"libhccp.so", 1},
+    };
+    for (size_t i = 0; i < sizeof families / sizeof families[0]; ++i) {
+        const size_t prefix = strlen(families[i].prefix);
+        if (strncmp(name, families[i].prefix, prefix) != 0)
+            continue;
+        const size_t n = strlen(name);
+        if (n == prefix)
+            return families[i].base + 2; /* exact name, usually the dev symlink */
+        if (n > prefix + 1 && name[prefix] == '.')
+            return families[i].base + 1; /* versioned file */
+    }
     return 0;
 }
 
@@ -193,7 +217,7 @@ static void hccp_scan_dir(const char *dir, int depth, char *best, int *best_rank
         }
         if (!S_ISREG(st.st_mode))
             continue;
-        const int rank = hccp_name_rank(ent->d_name);
+        const int rank = ras_lib_rank(ent->d_name);
         if (rank > *best_rank) {
             *best_rank = rank;
             memcpy(best, path, strlen(path) + 1);
@@ -202,7 +226,7 @@ static void hccp_scan_dir(const char *dir, int depth, char *best, int *best_rank
     closedir(d);
 }
 
-static void *load_libhccp(void)
+static void *load_ras_provider(void)
 {
     const char *override = getenv(HCCP_LIB_ENV);
     if (override != NULL && *override != '\0') {
@@ -214,7 +238,9 @@ static void *load_libhccp(void)
         snprintf(g_hccp_path, sizeof g_hccp_path, "%s", override);
         return lib;
     }
-    static const char *sonames[] = {"libhccp.so", "libhccp.so.1", "libhccp.so.0"};
+    static const char *sonames[] = {
+        "libra.so", "libhccp.so", "libhccp.so.1", "libhccp.so.0",
+    };
     for (size_t i = 0; i < sizeof sonames / sizeof sonames[0]; ++i) {
         void *lib = dlopen(sonames[i], RTLD_NOW | RTLD_GLOBAL);
         if (lib != NULL) {
@@ -237,34 +263,48 @@ static void *load_libhccp(void)
     }
     return NULL;
 }
-/* Resolve libhccp (see load_libhccp) and bind the RaSocket listener.
- * UMC_PHY_ID selects the Ascend device index whose namespace owns BIND_IP
- * (the NPU side passes the same index to ub_init as phy_id); the URMA
- * device name is a separate numbering domain and cannot supply it. */
+
+/* Resolve one RaSocket symbol under its v1 CamelCase and v2 lowercase
+ * export names; libra.so/libhccp.so builds differ in which they publish. */
+static void *ras_dlsym(void *lib, const char *v1, const char *v2)
+{
+    void *sym = dlsym(lib, v1);
+    if (sym == NULL)
+        sym = dlsym(lib, v2);
+    return sym;
+}
+/* Resolve the RaSocket provider (see load_ras_provider) and bind the
+ * listener. UMC_PHY_ID selects the Ascend device index whose namespace
+ * owns BIND_IP (the NPU side passes the same index to ub_init as phy_id);
+ * the URMA device name is a separate numbering domain and cannot supply
+ * it. */
 static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_ip) {
     (void)device_name;
-    void *lib = load_libhccp();
+    void *lib = load_ras_provider();
     if (!lib) {
         fprintf(stderr,
-                "libhccp not found: the RaSocket control plane needs the HCCP runtime\n"
-                "shipped with the Ascend NPU driver, and host servers often lack it.\n"
+                "No RaSocket provider found: the control plane needs libra.so\n"
+                "(shipped with the Ascend driver/CANN; what HCCL and shmem use)\n"
+                "or libhccp.so (the hcomm build; same ABI).\n"
                 "Tried: %s override, dlopen sonames (ldconfig/LD_LIBRARY_PATH),\n"
                 "scan of %s (depth %d).\n"
-                "Fix: copy libhccp.so* from an NPU node's driver lib dir into the\n"
-                "package lib/ dir next to this binary, or set %s=/path/libhccp.so;\n"
+                "Fix: copy libra.so from a node that has the Ascend driver into\n"
+                "the package lib/ dir next to this binary, or set %s=/path/libra.so;\n"
                 "IP-reachable fabrics can use UMC_OOB_MODE=tcp instead.\n",
                 HCCP_LIB_ENV, HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, HCCP_LIB_ENV);
         return 0;
     }
-    fn_ras_init_t init = (fn_ras_init_t)dlsym(lib, "RaSocketInit");
-    fn_ras_listen_t ras_listen = (fn_ras_listen_t)dlsym(lib, "RaSocketListenStart");
-    g_ras_get = (fn_ras_get_t)dlsym(lib, "RaGetSockets");
-    g_ras_send = (fn_ras_send_t)dlsym(lib, "RaSocketSend");
-    g_ras_recv = (fn_ras_recv_t)dlsym(lib, "RaSocketRecv");
-    g_ras_close = (fn_ras_close_t)dlsym(lib, "RaSocketBatchClose");
-    g_ras_deinit = (fn_ras_deinit_t)dlsym(lib, "RaSocketDeinit");
+    fn_ras_init_t init = (fn_ras_init_t)ras_dlsym(lib, "RaSocketInit", "ra_socket_init");
+    fn_ras_listen_t ras_listen = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStart", "ra_socket_listen_start");
+    g_ras_get = (fn_ras_get_t)ras_dlsym(lib, "RaGetSockets", "ra_get_sockets");
+    g_ras_send = (fn_ras_send_t)ras_dlsym(lib, "RaSocketSend", "ra_socket_send");
+    g_ras_recv = (fn_ras_recv_t)ras_dlsym(lib, "RaSocketRecv", "ra_socket_recv");
+    g_ras_close = (fn_ras_close_t)ras_dlsym(lib, "RaSocketBatchClose", "ra_socket_batch_close");
+    g_ras_deinit = (fn_ras_deinit_t)ras_dlsym(lib, "RaSocketDeinit", "ra_socket_deinit");
+    g_ras_listen_stop = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStop", "ra_socket_listen_stop");
     if (!init || !ras_listen || !g_ras_get || !g_ras_send || !g_ras_recv || !g_ras_close || !g_ras_deinit) {
-        fprintf(stderr, "libhccp is missing required RaSocket symbols: %s\n", dlerror());
+        fprintf(stderr, "%s is missing required RaSocket symbols (tried v1/v2 names)\n",
+                g_hccp_path);
         return 0;
     }
     const char *phy_env = getenv("UMC_PHY_ID");
@@ -299,7 +339,7 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
         g_ras = NULL;
         return 0;
     }
-    fprintf(stderr, "RaSocket control plane: libhccp=%s port=%u tag=%s phy_id=%u mode=OFFLINE\n",
+    fprintf(stderr, "RaSocket control plane: lib=%s port=%u tag=%s phy_id=%u mode=OFFLINE\n",
             g_hccp_path[0] ? g_hccp_path : "?", ctrl_port, RAS_TAG, rdev.phy_id);
     return 1;
 }

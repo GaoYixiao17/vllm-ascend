@@ -14,9 +14,11 @@ HCCP_NETWORK_OFFLINE = 1
 CTRL_IO_TIMEOUT = 120.0
 CTRL_POLL_INTERVAL = 0.02
 LIBHCCP_CANDIDATES = (
+    "libra.so",
     "libhccp.so",
     "libhccp.so.1",
     "libhccp.so.0",
+    "/usr/local/Ascend/driver/lib64/libra.so",
     "/usr/local/Ascend/driver/lib64/libhccp.so",
     "/usr/local/Ascend/driver/lib64/libhccp.so.1",
 )
@@ -25,8 +27,19 @@ LIBHCCP_SCAN_ROOT = "/usr/local/Ascend/driver"
 LIBHCCP_SCAN_DEPTH = 3
 
 
+def _ras_lib_rank(path):
+    """Mirror host_server.c's ras_lib_rank: libra outranks libhccp."""
+    name = os.path.basename(path)
+    for prefix, base in (("libra.so", 3), ("libhccp.so", 1)):
+        if name == prefix:
+            return base + 2
+        if name.startswith(prefix + "."):
+            return base + 1
+    return 0
+
+
 def _scan_driver_tree(root, max_depth):
-    """Find libhccp.so* under the Ascend driver tree (bounded depth)."""
+    """Find libra.so*/libhccp.so* under the Ascend driver tree (bounded depth)."""
     found = []
     stack = [(root, 0)]
     while stack:
@@ -42,20 +55,25 @@ def _scan_driver_tree(root, max_depth):
                 if entry.is_dir(follow_symlinks=True):
                     if depth < max_depth:
                         stack.append((entry.path, depth + 1))
-                elif entry.is_file(follow_symlinks=True) and entry.name.startswith("libhccp.so"):
+                elif entry.is_file(follow_symlinks=True) and (
+                        entry.name.startswith("libra.so")
+                        or entry.name.startswith("libhccp.so")):
                     found.append(entry.path)
             except OSError:
                 continue
-    # Exact libhccp.so first, then versioned, mirroring the C-side ranking.
-    found.sort(key=lambda p: (0 if os.path.basename(p) == "libhccp.so" else 1, p))
+    # Highest rank first (mirrors the C side's best-pick), then by path.
+    found.sort(key=lambda p: (-_ras_lib_rank(p), p))
     return found
 
 
 def libhccp_candidates():
-    """libhccp load targets in the same order host_server.c uses.
+    """RaSocket provider load targets in the same order host_server.c uses.
 
-    An explicit UMC_HCCP_LIB override is the whole list: a failing override
-    is a hard error, never silently skipped."""
+    The provider is libra.so (shipped with the Ascend driver/CANN — the
+    production path HCCL and shmem dlopen, present on this fabric) or
+    libhccp.so (the hcomm build; same ABI). An explicit UMC_HCCP_LIB
+    override is the whole list: a failing override is a hard error, never
+    silently skipped."""
     override = os.environ.get(LIBHCCP_ENV, "")
     if override:
         return [override]
@@ -107,12 +125,13 @@ class _HccpCloseInfo(ctypes.Structure):
 
 
 class RaSocketControl:
-    """HCCP RaSocket control channel.
+    """RaSocket control channel over the RA provider (libra.so/libhccp.so).
 
     Socket-semantics API whose calls are proxied through the HDC mailbox into
     the Ascend device's network namespace: reachable on EID-only fabrics where
-    host TCP cannot route. Mirrors the ABI host_server.c dlopen's, so both
-    ends must use the same tag. Line-oriented '\\n'-terminated protocol."""
+    host TCP cannot route. Mirrors the ABI host_server.c dlopen's (dual
+    v1/v2 symbol names), so both ends must use the same tag. Line-oriented
+    '\\n'-terminated protocol."""
 
     def __init__(self, phy_id, local_addr, server_addr, port):
         self._lib = None
@@ -134,8 +153,9 @@ class RaSocketControl:
                     "override is a hard error, no fallback was attempted"
                 )
             raise RuntimeError(
-                "libhccp not found for the RaSocket control plane; set "
-                f"{LIBHCCP_ENV}=/path/libhccp.so to override; tried: "
+                "No RaSocket provider found (libra.so from the Ascend "
+                "driver/CANN, or libhccp.so with the same ABI); set "
+                f"{LIBHCCP_ENV}=/path/libra.so to override; tried: "
                 + ", ".join(tried)
             )
         for struct, size in ((_HccpRdev, 24), (_HccpConnInfo, 224),
@@ -145,30 +165,13 @@ class RaSocketControl:
         server_family, server_raw = ip_text_to_raw(server_addr)
         if local_family != server_family:
             raise ValueError("local and server addresses must use the same family")
-        lib = self._lib
-        lib.RaSocketInit.argtypes = [ctypes.c_int, _HccpRdev, ctypes.POINTER(ctypes.c_void_p)]
-        lib.RaSocketInit.restype = ctypes.c_int
-        lib.RaSocketBatchConnect.argtypes = [ctypes.POINTER(_HccpConnInfo), ctypes.c_uint]
-        lib.RaSocketBatchConnect.restype = ctypes.c_int
-        lib.RaGetSockets.argtypes = [ctypes.c_uint, ctypes.POINTER(_HccpSockInfo), ctypes.c_uint,
-                                     ctypes.POINTER(ctypes.c_uint)]
-        lib.RaGetSockets.restype = ctypes.c_int
-        lib.RaSocketSend.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
-                                     ctypes.POINTER(ctypes.c_ulonglong)]
-        lib.RaSocketSend.restype = ctypes.c_int
-        lib.RaSocketRecv.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
-                                     ctypes.POINTER(ctypes.c_ulonglong)]
-        lib.RaSocketRecv.restype = ctypes.c_int
-        lib.RaSocketBatchClose.argtypes = [ctypes.POINTER(_HccpCloseInfo), ctypes.c_uint]
-        lib.RaSocketBatchClose.restype = ctypes.c_int
-        lib.RaSocketDeinit.argtypes = [ctypes.c_void_p]
-        lib.RaSocketDeinit.restype = ctypes.c_int
+        self._fn = self._load_symbols()
         rdev = _HccpRdev()
         rdev.phy_id = phy_id
         rdev.family = local_family
         rdev.ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(local_raw)
         handle = ctypes.c_void_p()
-        ret = lib.RaSocketInit(HCCP_NETWORK_OFFLINE, rdev, ctypes.byref(handle))
+        ret = self._fn["init"](HCCP_NETWORK_OFFLINE, rdev, ctypes.byref(handle))
         if ret != 0 or not handle:
             raise RuntimeError(f"RaSocketInit failed ret={ret} phy_id={phy_id}")
         self._handle = handle
@@ -177,7 +180,7 @@ class RaSocketControl:
         conn.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
         conn.port = port
         conn.tag = HCCP_TAG
-        ret = lib.RaSocketBatchConnect(ctypes.byref(conn), 1)
+        ret = self._fn["connect"](ctypes.byref(conn), 1)
         if ret != 0:
             self.close()
             raise RuntimeError(f"RaSocketBatchConnect failed ret={ret} port={port}")
@@ -188,7 +191,7 @@ class RaSocketControl:
             info.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
             info.tag = HCCP_TAG
             connected = ctypes.c_uint(0)
-            ret = lib.RaGetSockets(1, ctypes.byref(info), 1, ctypes.byref(connected))
+            ret = self._fn["get"](1, ctypes.byref(info), 1, ctypes.byref(connected))
             if ret == 0 and connected.value >= 1:
                 self._fd = info.fd
                 return
@@ -199,6 +202,56 @@ class RaSocketControl:
         self.close()
         raise RuntimeError(f"RaSocket connect timeout after {CTRL_IO_TIMEOUT}s (tag={HCCP_TAG!r})")
 
+    @staticmethod
+    def _load_sym(lib, v1, v2):
+        """Resolve one RaSocket symbol under its v1 CamelCase or v2
+        lowercase export name; provider builds differ in which they use."""
+        try:
+            return getattr(lib, v1)
+        except AttributeError:
+            try:
+                return getattr(lib, v2)
+            except AttributeError:
+                return None
+
+    def _load_symbols(self):
+        """Typed dlsym of the seven required RaSocket functions."""
+        specs = (
+            ("init", ("RaSocketInit", "ra_socket_init"),
+             [ctypes.c_int, _HccpRdev, ctypes.POINTER(ctypes.c_void_p)]),
+            ("connect", ("RaSocketBatchConnect", "ra_socket_batch_connect"),
+             [ctypes.POINTER(_HccpConnInfo), ctypes.c_uint]),
+            ("get", ("RaGetSockets", "ra_get_sockets"),
+             [ctypes.c_uint, ctypes.POINTER(_HccpSockInfo), ctypes.c_uint,
+              ctypes.POINTER(ctypes.c_uint)]),
+            ("send", ("RaSocketSend", "ra_socket_send"),
+             [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
+              ctypes.POINTER(ctypes.c_ulonglong)]),
+            ("recv", ("RaSocketRecv", "ra_socket_recv"),
+             [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
+              ctypes.POINTER(ctypes.c_ulonglong)]),
+            ("close", ("RaSocketBatchClose", "ra_socket_batch_close"),
+             [ctypes.POINTER(_HccpCloseInfo), ctypes.c_uint]),
+            ("deinit", ("RaSocketDeinit", "ra_socket_deinit"),
+             [ctypes.c_void_p]),
+        )
+        fns = {}
+        missing = []
+        for key, (v1, v2), argtypes in specs:
+            fn = self._load_sym(self._lib, v1, v2)
+            if fn is None:
+                missing.append(f"{v1}/{v2}")
+                continue
+            fn.argtypes = argtypes
+            fn.restype = ctypes.c_int
+            fns[key] = fn
+        if missing:
+            raise RuntimeError(
+                "RaSocket provider is missing symbols (tried v1/v2 names): "
+                + ", ".join(missing)
+            )
+        return fns
+
     def command(self, text):
         """Send one command line, return the reply line without the newline."""
         payload = (text + "\n").encode()
@@ -206,8 +259,8 @@ class RaSocketControl:
         deadline = time.monotonic() + CTRL_IO_TIMEOUT
         while sent < len(payload):
             n = ctypes.c_ulonglong(0)
-            ret = self._lib.RaSocketSend(self._fd, payload[sent:], len(payload) - sent,
-                                          ctypes.byref(n))
+            ret = self._fn["send"](self._fd, payload[sent:], len(payload) - sent,
+                                    ctypes.byref(n))
             if ret == 0 and n.value > 0:
                 sent += int(n.value)
                 deadline = time.monotonic() + CTRL_IO_TIMEOUT
@@ -223,7 +276,7 @@ class RaSocketControl:
         while True:
             chunk = ctypes.create_string_buffer(128)
             n = ctypes.c_ulonglong(0)
-            ret = self._lib.RaSocketRecv(self._fd, chunk, len(chunk), ctypes.byref(n))
+            ret = self._fn["recv"](self._fd, chunk, len(chunk), ctypes.byref(n))
             if ret == 0 and n.value > 0:
                 for i in range(int(n.value)):
                     line.append(chunk.raw[i])
@@ -244,10 +297,10 @@ class RaSocketControl:
             close_info.handle = self._handle
             close_info.fd = self._fd
             close_info.disuse_linger = 0
-            self._lib.RaSocketBatchClose(ctypes.byref(close_info), 1)
+            self._fn["close"](ctypes.byref(close_info), 1)
             self._fd = None
         if self._handle is not None:
-            self._lib.RaSocketDeinit(self._handle)
+            self._fn["deinit"](self._handle)
             self._handle = None
 
 

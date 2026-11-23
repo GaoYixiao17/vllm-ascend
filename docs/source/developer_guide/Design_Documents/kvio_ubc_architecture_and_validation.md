@@ -208,16 +208,21 @@ UB-G 不是独立的 profile：与 UB-C 同为 `Ubc` profile、`NETWORK_OFFLINE`
 如 `0000:0000:0048:0a80:0010:0000:0a64:0a0a` → 10.100.10.10），且该 IPv4 属于**昇腾设备自身
 的网络命名空间**，宿主 TCP 无法路由——原 host TCP 控制面在此环境必然建联失败。改造：
 
-- host_server 运行时 dlopen `libhccp.so`，以 `RaSocketInit(NETWORK_OFFLINE, rdev)` + 
+- host_server 运行时 dlopen RaSocket provider——`libra.so`（随昇腾驱动/CANN 发布，
+  HCCL 与 shmem 生产路径所 dlopen 的 RA 库，本 fabric 机器实际持有者）或 `libhccp.so`
+  （hcomm 构建，同一 ABI）——以 `RaSocketInit(NETWORK_OFFLINE, rdev)` + 
   `RaSocketListenStart`/`RaGetSockets` 建立 HCCP RaSocket 控制面（调用经 HDC 邮箱代理进设备
-  命名空间，与 UMC `oob_mode=ra_socket` 同通道）；C ABI 镜像结构体带 `_Static_assert` 尺寸
+  命名空间，与 UMC `oob_mode=ra_socket` 同通道）；符号按 v1 驼峰（`RaSocketInit`）与
+  v2 小写（`ra_socket_init`）双名解析；C ABI 镜像结构体带 `_Static_assert` 尺寸
   校验。`UMC_OOB_MODE=tcp` 保留宿主 TCP 回退（IP 可达实验室）；`UMC_PHY_ID`（默认 0）指定
   EID 所属昇腾设备序号，与 client `ub_init` 的 `phy_id` 对应；连接 tag 双端固定
-  `kvio-smoke`。libhccp 探测顺序（launcher、server 二进制、client 三方一致）：
-  `UMC_HCCP_LIB` 显式覆盖（失败即硬错）→ 包内 lib/ 目录 → ldconfig 缓存 →
-  `/usr/local/Ascend/driver` 有限深度扫描；launcher 在 exec 前检索并把命中目录追加进
-  `LD_LIBRARY_PATH`（包内 lib/ 仍优先），编译机与运行机分离、或打包机无昇腾驱动时由
-  运行机的驱动树兜底（运行机因 URMA/HDC 必然装有驱动）。
+  `kvio-smoke`。provider 探测顺序（launcher、server 二进制、client 三方一致）：
+  `UMC_HCCP_LIB` 显式覆盖（失败即硬错，可指 libra 或 libhccp）→ 包内 lib/ 目录 →
+  ldconfig 缓存 → `/usr/local/Ascend/driver` 有限深度扫描（libra 优先于 libhccp）；
+  launcher 在 exec 前检索并把命中目录追加进 `LD_LIBRARY_PATH`（包内 lib/ 仍优先），
+  编译机与运行机分离、或打包机无昇腾驱动时由运行机的驱动树兜底（运行机因 URMA/HDC
+  必然装有驱动）。关闭路径补 `RaSocketListenStop`（符号存在时调用），避免设备侧
+  监听残留导致下次启动 EADDRINUSE。
 - npu_client.py 以 ctypes 镜像同一 ABI，`--oob-mode ra_socket|tcp`（默认 ra_socket，
   亦读 `UMC_OOB_MODE`）；EID 文本直接作为 `--local-ip`/`--server-ip`，控制面与 UMC 数据面
   bootstrap（static_config）互不影响。
