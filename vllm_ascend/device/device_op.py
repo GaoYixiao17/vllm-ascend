@@ -449,7 +449,7 @@ class BaseDeviceAdaptor:
             )
         else:
             key_rope = kv_cache[1]
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            result = torch.ops.npu.npu_sparse_flash_attention(
                 query=ql_nope,
                 key=kv,
                 value=kv,
@@ -465,7 +465,6 @@ class BaseDeviceAdaptor:
                 layout_kv="PA_BSND",
                 sparse_mode=sparse_mode,
                 attention_mode=2,
-                return_softmax_lse=return_lse,
             )
         if not isinstance(result, tuple):
             if return_lse:
@@ -493,7 +492,7 @@ class BaseDeviceAdaptor:
         # torch.cat allocates a fresh contiguous output, so no extra
         # .contiguous() pass is needed here.
         query = torch.cat([ql_nope, q_pe], dim=-1)
-        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention(
+        return torch.ops.npu.npu_kv_quant_sparse_flash_attention(
             query=query,
             key=kv,
             value=kv,
@@ -512,7 +511,6 @@ class BaseDeviceAdaptor:
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
-            return_softmax_lse=return_lse,
         )
 
     # ===== SWA / Compressor KV Scatter =====
