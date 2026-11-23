@@ -82,8 +82,10 @@ cat > "$root/run_server.sh" <<'EOF'
 # Environment:
 #   UMC_JETTY_TP=ctp|rtp   transport-point type: ctp is UB-C (default), rtp is
 #                          UB-G. Must match the NPU client side.
-#   UMC_PEER_EID=<ipv6>    client EID; UB-G exports publish the server->client
-#                          TP handle (peer_tp_handle) into the endpoint file.
+#   UMC_PEER_EID=<eid>     client EID (plain IPv4, ::ffff:-mapped or full IPv6
+#                          text are all accepted; the fabric routes IPv4);
+#                          UB-G exports publish the server->client TP handle
+#                          (peer_tp_handle) into the endpoint file.
 #   USE_SYSTEM_LIBS=1      use the target host's own URMA libraries instead of
 #                          the bundled ones (needed when the bundled liburma
 #                          does not match the local ubcore kernel driver).

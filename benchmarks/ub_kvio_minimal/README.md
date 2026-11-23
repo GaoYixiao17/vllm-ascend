@@ -37,10 +37,12 @@ native artifacts.
 
 For the UB-G (cross-switch, RTP) variant the server must be started with the
 transport switch and the client's EID so it can publish its server-to-client
-TP handle into the endpoint file:
+TP handle into the endpoint file. The EID is an IPv6-shaped container of an
+IPv4-mapped address (the fabric routes IPv4 only): plain IPv4 text,
+`::ffff:`-mapped IPv6 text and full IPv6 text are all accepted.
 
 ```bash
-UMC_JETTY_TP=rtp UMC_PEER_EID=<client-ipv6-eid> \
+UMC_JETTY_TP=rtp UMC_PEER_EID=<client-eid> \
     ./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
 ```
 

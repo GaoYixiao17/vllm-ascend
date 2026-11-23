@@ -57,12 +57,14 @@ static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const 
 /* The client's EID is a deployment fact, like the exported device name: the
  * endpoint file is copied to the NPU container out of band, and an RTP export
  * must publish the server-to-client TP handle at startup. UMC_PEER_EID holds
- * the client EID as the IPv6-form text used in IMPORT commands. */
+ * the client EID. The fabric EIDs are IPv6-shaped containers carrying
+ * IPv4-mapped addresses (the switches route IPv4 only), so urma_str_to_eid
+ * accepts plain IPv4 text, ::ffff: mapped IPv6 text and full IPv6 text. */
 static int parse_peer_eid(urma_eid_t *peer_eid) {
     const char *env = getenv("UMC_PEER_EID");
     if (!env || !*env) return 0;
-    if (inet_pton(AF_INET6, env, peer_eid) != 1) {
-        fprintf(stderr, "UMC_PEER_EID must be an IPv6-form EID, got %s\n", env);
+    if (urma_str_to_eid(env, peer_eid) != 0) {
+        fprintf(stderr, "UMC_PEER_EID must be IPv4 or IPv6 EID text, got %s\n", env);
         exit(2);
     }
     return 1;
@@ -164,7 +166,7 @@ int main(int argc, char **argv) {
              * for its extended import. CTP deployments never issue this. */
             char eid[64];
             urma_eid_t peer_eid;
-            if (sscanf(line + 3, "%63s", eid) != 1 || inet_pton(AF_INET6, eid, &peer_eid) != 1) {
+            if (sscanf(line + 3, "%63s", eid) != 1 || urma_str_to_eid(eid, &peer_eid) != 0) {
                 fprintf(control, "ERROR invalid TP\n"); continue;
             }
             if (!rtp) { fprintf(control, "ERROR TP requires UMC_JETTY_TP=rtp\n"); continue; }
@@ -181,7 +183,7 @@ int main(int argc, char **argv) {
              * published and imported values cannot diverge. */
             const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
             if (peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
-                inet_pton(AF_INET6, eid, &remote.jetty_id.eid) != 1) {
+                urma_str_to_eid(eid, &remote.jetty_id.eid) != 0) {
                 fprintf(control, "ERROR invalid IMPORT\n"); continue;
             }
             remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
