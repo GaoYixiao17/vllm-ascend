@@ -132,8 +132,37 @@ int main(int argc, char **argv) {
     CHECK(fclose(f) == 0); urma_put_seg_ctx(exported);
     int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
     int one = 1; CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[3]))};
-    CHECK(inet_pton(AF_INET, argv[2], &addr.sin_addr) == 1);
+    /* BIND_IP is the server's plain IPv4 control address. inet_pton returns 0
+     * without touching errno, so the old CHECK printed "<expr>: Success" via
+     * perror and the exit(2) looked like an unexplained crash. EIDs are
+     * IPv6-shaped containers of IPv4-mapped addresses: when BIND_IP carries
+     * such text (::ffff:... or full v4-mapped IPv6), bind the embedded IPv4 —
+     * a pasted EID then still selects the intended NIC. */
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    {
+        char *end = NULL;
+        errno = 0;
+        const long port = strtol(argv[3], &end, 10);
+        if (errno != 0 || !end || *end != '\0' || port < 1 || port > 65535) {
+            fprintf(stderr, "PORT must be 1..65535 decimal, got '%s'\n", argv[3]);
+            return 2;
+        }
+        addr.sin_port = htons((unsigned short)port);
+        urma_eid_t eid;
+        static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (inet_pton(AF_INET, argv[2], &addr.sin_addr) == 1) {
+            /* plain dotted IPv4 */
+        } else if (urma_str_to_eid(argv[2], &eid) == 0 &&
+                   memcmp(eid.raw, v4_mapped, sizeof v4_mapped) == 0) {
+            memcpy(&addr.sin_addr, eid.raw + 12, 4);
+            fprintf(stderr, "BIND_IP '%s' taken as the v4-mapped %u.%u.%u.%u\n",
+                    argv[2], eid.raw[12], eid.raw[13], eid.raw[14], eid.raw[15]);
+        } else {
+            fprintf(stderr, "BIND_IP must be the server's plain IPv4 control address "
+                            "(dotted text, e.g. 192.168.0.214), got '%s'\n", argv[2]);
+            return 2;
+        }
+    }
     CHECK(bind(fd, (void *)&addr, sizeof addr) == 0); CHECK(listen(fd, 1) == 0);
     printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s\n",
            cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP");
