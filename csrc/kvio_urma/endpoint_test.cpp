@@ -13,7 +13,12 @@ static EndpointValues parse(const std::string& text) {
 }
 static void reject(const std::string& text, const std::string& message) {
   try {
-    parse(text);
+    // Mirror the production path: open() parses and then resolves, and the
+    // transport validation lives in resolve_transport, not in the parser.
+    // Clearing the env keeps rejections attributable to the file itself.
+    unsetenv("UMC_JETTY_TP");
+    bool declared = false;
+    resolve_transport(parse(text), declared);
     assert(false);
   } catch (const std::runtime_error& error) {
     assert(std::string(error.what()).find(message) != std::string::npos);
