@@ -359,12 +359,21 @@ def plan_sparse_kv_offload_memory(
     available_device_memory_bytes: int,
     dram_limit_bytes: int,
     keep_device_kv_cache: bool,
+    sparse_kv_offload_config=None,
 ) -> SparseKVOffloadMemoryBudget:
     """Bound sparse KV offload blocks by NPU, DRAM, and active demand."""
     host_specs, device_specs = _split_host_device_kv_specs(kv_cache_spec)
     host_page_size_bytes = sum(spec.page_size_bytes for spec in host_specs)
     device_page_size_bytes = sum(spec.page_size_bytes for spec in device_specs)
     total_page_size_bytes = host_page_size_bytes + device_page_size_bytes
+    # Compact UBC addressing retains offset and size for every remote plane
+    # block. Reserve both MLA planes (packed C8 uses only one) before profiling
+    # turns the remaining HBM into the final number of model blocks.
+    if (
+        getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "kvio"
+        and getattr(sparse_kv_offload_config, "kvio_runtime", "ubc") == "ubc"
+    ):
+        device_page_size_bytes += len(host_specs) * 2 * 2 * torch.int64.itemsize
 
     host_alignment_reserve_bytes = len(host_specs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
     usable_dram_bytes = max(dram_limit_bytes - host_alignment_reserve_bytes, 0)
