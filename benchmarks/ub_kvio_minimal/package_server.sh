@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Bundle the smoke-test host_server with its URMA user-space library closure
-# into a relocatable tar.gz, plus a launcher script.
+# (plus libhccp for the RaSocket control plane, which is dlopen'd and thus
+# invisible to ldd) into a relocatable tar.gz, plus a launcher script.
 #
 # The server side never touches CANN: host_server only needs the URMA UMDK
-# library (and its own dependency closure) plus the kernel ubcore driver that
-# already exists on the target host. This script exists so a machine without
-# gcc or the URMA devel headers can still run the server.
+# library (and its own dependency closure), libhccp, and the kernel ubcore
+# driver that already exists on the target host. This script exists so a
+# machine without gcc or the URMA devel headers can still run the server.
 #
 # Usage:
 #   bash benchmarks/ub_kvio_minimal/package_server.sh [BUILD_DIR] [NAME]
@@ -59,6 +60,43 @@ for lib in "${libs[@]}"; do
         bundle+=("$lib")
     fi
 done
+
+# libhccp is dlopen'd by the RaSocket control plane and therefore never shows
+# up in ldd output of the server binary: discover it explicitly and bundle it
+# (plus its own non-base dependency closure) so EID-only fabrics work out of
+# the box. The candidates in host_server.c (libhccp.so, .so.1, .so.0) match
+# whichever file lands in lib/.
+hccp_lib=""
+for cand in $(ldconfig -p 2>/dev/null | awk '/libhccp\.so/{print $NF}' | sort -u) \
+            /usr/local/Ascend/driver/lib64/libhccp.so \
+            /usr/local/Ascend/driver/lib64/libhccp.so.1 \
+            /usr/lib64/libhccp.so.1 /usr/lib/libhccp.so.1; do
+    [ -f "$cand" ] || continue
+    hccp_lib="$cand"
+    break
+done
+if [ -n "$hccp_lib" ]; then
+    note "adding RaSocket control-plane library: $hccp_lib"
+    bundle+=("$hccp_lib")
+    mapfile -t hccp_deps < <(ldd "$hccp_lib" 2>/dev/null | awk '/=> \//{print $3}' | sort -u || true)
+    for lib in "${hccp_deps[@]}"; do
+        if [ "$(basename "$lib")" =~ $base_lib_re ]; then
+            note "skip (base system lib): $(basename "$lib")"
+        else
+            bundle+=("$lib")
+        fi
+    done
+else
+    note "WARNING: libhccp not found on this build host"
+    note "  The default RaSocket control plane (UMC_OOB_MODE=ra_socket) needs"
+    note "  libhccp on the target host (shipped with the Ascend driver stack)."
+    note "  Copy it into $name/lib/ manually, or fall back to UMC_OOB_MODE=tcp."
+fi
+# Keep first occurrence, drop duplicates from the libhccp expansion. The
+# guard keeps printf from emitting a phantom empty line for an empty bundle.
+if [ "${#bundle[@]}" -gt 0 ]; then
+    mapfile -t bundle < <(printf '%s\n' "${bundle[@]}" | awk '!seen[$0]++')
+fi
 [ "${#bundle[@]}" -gt 0 ] || note "no non-base libraries found; package will rely on the target's own URMA stack"
 
 stage="$(mktemp -d)"
@@ -79,13 +117,27 @@ cat > "$root/run_server.sh" <<'EOF'
 #   ./run_server.sh <urma-device> <bind-ip> <port> <endpoint.yaml> [bytes]
 #   ./run_server.sh --selftest
 #
+# Arguments:
+#   <bind-ip>   the server's own address: plain IPv4, or fabric EID text
+#               (full IPv6-shaped, e.g. 0000:0000:0048:0a80:0010:0000:0a64:0a0a;
+#               the embedded IPv4 in the low 32 bits is the control address).
+#
 # Environment:
 #   UMC_JETTY_TP=ctp|rtp   transport-point type: ctp is UB-C (default), rtp is
 #                          UB-G. Must match the NPU client side.
-#   UMC_PEER_EID=<eid>     client EID (plain IPv4, ::ffff:-mapped or full IPv6
-#                          text are all accepted; the fabric routes IPv4);
-#                          UB-G exports publish the server->client TP handle
+#   UMC_PEER_EID=<eid>     client EID (full IPv6-shaped EID text, ::ffff:-
+#                          mapped or plain IPv4 are all accepted); UB-G
+#                          exports publish the server->client TP handle
 #                          (peer_tp_handle) into the endpoint file.
+#   UMC_OOB_MODE=ra_socket|tcp
+#                          control-plane transport. ra_socket (default) is
+#                          HCCP's socket API proxied through the Ascend
+#                          device's namespace: the only path that works on
+#                          EID-only fabrics where host TCP cannot route. tcp
+#                          binds the embedded IPv4 for IP-reachable labs.
+#   UMC_PHY_ID=<n>         Ascend device index whose namespace owns the EID
+#                          (default 0); the NPU client passes the same index
+#                          to ub_init as phy_id.
 #   USE_SYSTEM_LIBS=1      use the target host's own URMA libraries instead of
 #                          the bundled ones (needed when the bundled liburma
 #                          does not match the local ubcore kernel driver).
@@ -97,6 +149,12 @@ fi
 if [ "${1:-}" = "--selftest" ]; then
     unresolved="$(ldd "$here/bin/host_server" 2>/dev/null | grep 'not found' || true)"
     [ -z "$unresolved" ] || { echo "SELFTEST_FAIL: missing libraries:$unresolved" >&2; exit 1; }
+    if [ "${UMC_OOB_MODE:-ra_socket}" != "tcp" ] \
+        && ! ldconfig -p 2>/dev/null | grep -q libhccp \
+        && ! compgen -G "$here/lib/libhccp.so*" >/dev/null; then
+        echo "NOTE: libhccp not detected; the default RaSocket control plane needs it" >&2
+        echo "      (set UMC_OOB_MODE=tcp for IP-reachable labs instead)" >&2
+    fi
     set +e
     "$here/bin/host_server" >/dev/null 2>&1
     rc=$?
@@ -123,6 +181,10 @@ chmod 0755 "$root/run_server.sh"
     echo "driver. On version mismatch run with USE_SYSTEM_LIBS=1 if the target"
     echo "has its own URMA stack installed."
     echo
+    echo "NOTE: libhccp (RaSocket control plane, UMC_OOB_MODE=ra_socket by"
+    echo "default) must match the target host's Ascend driver. With"
+    echo "USE_SYSTEM_LIBS=1 the launcher leaves dlopen to the system paths."
+    echo
     echo "The NPU client side is NOT part of this package; it needs the native"
     echo "libkvio_urma.so + kernel.o and the NIDS bundle in the NPU container."
     echo
@@ -131,7 +193,6 @@ chmod 0755 "$root/run_server.sh"
 } > "$root/MANIFEST.txt"
 
 tar -czf "$name.tar.gz" -C "$stage" "$name"
-note "wrote $PWD/$name.tar.gz"
 note "wrote $PWD/$name.tar.gz"
 sha256sum "$name.tar.gz"
 note "verify on the target: tar xzf $name.tar.gz && $name/run_server.sh --selftest"

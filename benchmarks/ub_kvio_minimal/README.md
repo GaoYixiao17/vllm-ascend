@@ -13,44 +13,69 @@ and SendWait kernels. It skips the DsaKvGather planner and the unavailable
 `host_server.c` registers 32 MiB of Host memory through native URMA, exports its
 actual segment and jetty metadata, and answers control commands. It never posts
 a CPU READ/WRITE work request. `npu_client.py` registers a small NPU buffer and
-submits GET (`0x46`) and PUT (`0x45`) from the NPU kernel. TCP carries commands
-and verification replies only; no KV payload travels over TCP.
+submits GET (`0x46`) and PUT (`0x45`) from the NPU kernel. The control channel
+carries commands and verification replies only; no KV payload travels over it.
+
+## Control plane: RaSocket (default) or TCP
+
+Machines on this fabric are addressed by their URMA EID — full IPv6-shaped text
+such as `0000:0000:0048:0a80:0010:0000:0a64:0a0a` whose low 32 bits embed the
+device IPv4 (`0a64:0a0a` = 10.100.10.10). That IPv4 lives in the Ascend device's
+network namespace, so **host TCP cannot route between the two machines**: the
+default control plane is HCCP **RaSocket** (`UMC_OOB_MODE=ra_socket`), whose
+listen/connect/send/recv calls are proxied through the HDC mailbox into the
+device namespace — the same channel UMC's `oob_mode=ra_socket` bootstrap uses.
+The server dlopen's `libhccp.so` at run time (bundled by
+`package_server.sh`); IP-reachable labs can fall back with `UMC_OOB_MODE=tcp`
+(client `--oob-mode tcp`), which binds/connects the embedded IPv4.
+
+Both RaSocket ends must use the same connection tag (`kvio-smoke`, hardcoded on
+both sides) and the server needs `UMC_PHY_ID=<n>` (default 0): the Ascend
+device index whose namespace owns the EID — the same index the NPU client
+passes to `ub_init` as `phy_id`.
 
 ## Run
 
-Requirements: two reachable A5 machines with a configured UB fabric, matching
-URMA/CANN drivers, native URMA development headers on the Host server, and the
-Python 3.12 NIDS bundle in the NPU container. The initial target is one 576-byte
+Requirements: two A5 machines with a configured UB fabric, matching
+URMA/CANN drivers, native URMA development headers on the Host server, libhccp
+on both machines (shipped with the Ascend driver stack), and the Python 3.12
+NIDS bundle in the NPU container. The initial target is one 576-byte
 IO. Do not increase the count until both operations pass.
 
-On the remote Host, using the device name corresponding to its intended EID:
+On the remote Host, using the device name corresponding to its intended EID
+(`gcc -ldl` is required for the dlopen'd control plane):
 
 ```bash
 gcc -O2 -Wall -Wextra -Werror -I/usr/include/ub/umdk/urma host_server.c \
-    -L/usr/lib64 -lurma -o host_server
-./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
+    -L/usr/lib64 -lurma -ldl -o host_server
+./host_server udmac0d1e2 0000:0000:0048:0a80:0010:0000:0a64:0a0a 29761 endpoint.yaml
 ```
+
+BIND_IP takes the server's own EID text (or plain IPv4 for TCP labs). The
+URMA device name (`urma_admin show`) and `UMC_PHY_ID` must select the same
+physical device that owns that EID.
 
 `bash csrc/kvio_urma/build_env.sh --with-server` from the repository root
 compiles the same binary (honoring URMA_INC/URMA_LIB overrides) next to the
-native artifacts.
+native artifacts; `bash benchmarks/ub_kvio_minimal/package_server.sh` bundles
+it with the URMA and libhccp closures for deployment without a compiler.
 
 For the UB-G (cross-switch, RTP) variant the server must be started with the
 transport switch and the client's EID so it can publish its server-to-client
-TP handle into the endpoint file. The EID is an IPv6-shaped container of an
-IPv4-mapped address (the fabric routes IPv4 only): plain IPv4 text,
-`::ffff:`-mapped IPv6 text and full IPv6 text are all accepted.
+TP handle into the endpoint file. EID text, `::ffff:`-mapped text and plain
+IPv4 are all accepted.
 
 ```bash
 UMC_JETTY_TP=rtp UMC_PEER_EID=<client-eid> \
-    ./host_server udmac0d1e2 192.168.0.214 29761 endpoint.yaml
+    ./host_server udmac0d1e2 0000:0000:0048:0a80:0010:0000:0a64:0a0a 29761 endpoint.yaml
 ```
 
 Wait for `READY`. Copy the newly generated `endpoint.yaml` into the NPU
 container while this server remains running. Registrations and jetty IDs are
 valid only for that live process; regenerate and copy the file on every run.
 
-Inside the NPU container:
+Inside the NPU container (addresses are EID text; `--device` doubles as the
+RaSocket phy_id):
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -59,10 +84,17 @@ export ASCEND_CUSTOM_OPP_PATH=/vllm-workspace/vllm-ascend/nids_container_e2e/ven
 export UMC_URMA_DEVICE_NAME=udmac0d1e2
 export UMC_JETTY_TP=ctp
 timeout 100 python3 -u npu_client.py \
-    --local-ip 192.168.0.60 --server-ip 192.168.0.214 \
+    --local-ip 0000:0000:0048:0a80:0010:0000:0a14:0802 \
+    --server-ip 0000:0000:0048:0a80:0010:0000:0a64:0a0a \
     --endpoints endpoint.yaml --counts 1 --rounds 3 \
     --result npu-result.json > client.log 2>&1
 ```
+
+The client defaults to the RaSocket control plane too
+(`--oob-mode ra_socket`, also selectable via `UMC_OOB_MODE`); `--oob-mode tcp`
+connects the server's embedded IPv4 instead. This control-plane choice is
+independent of the UMC data-path bootstrap, which stays `static_config`
+through the endpoint file.
 
 UB-G clients must switch the transport-point type explicitly
 (`export UMC_JETTY_TP=rtp` or `--jetty-tp rtp`) and use an endpoint file from

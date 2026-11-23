@@ -1,11 +1,224 @@
 """Real NPU GET/PUT against host_server.c; no CPU data transfer fallback."""
 import argparse
+import ctypes
 import json
 import os
 import re
 import socket
 import time
 from pathlib import Path
+
+HCCP_TAG = b"kvio-smoke"
+HCCP_SOCK_EAGAIN = 128201
+HCCP_NETWORK_OFFLINE = 1
+CTRL_IO_TIMEOUT = 120.0
+CTRL_POLL_INTERVAL = 0.02
+LIBHCCP_CANDIDATES = (
+    "libhccp.so",
+    "libhccp.so.1",
+    "libhccp.so.0",
+    "/usr/local/Ascend/driver/lib64/libhccp.so",
+    "/usr/local/Ascend/driver/lib64/libhccp.so.1",
+)
+
+
+def ip_text_to_raw(text):
+    """Parse IPv4 or full IPv6-shaped EID text into (family, 16 raw bytes)."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            packed = socket.inet_pton(family, text)
+        except OSError:
+            continue
+        raw = bytearray(16)
+        raw[: len(packed)] = packed
+        return family, bytes(raw)
+    raise ValueError(f"{text!r} is neither IPv4 nor IPv6 (EID) text")
+
+
+def eid_embedded_ipv4(text):
+    """Fabric EIDs embed the control IPv4 in their low 32 bits."""
+    family, raw = ip_text_to_raw(text)
+    if family == socket.AF_INET:
+        return text
+    return socket.inet_ntop(socket.AF_INET, raw[12:16])
+
+
+class _HccpIp(ctypes.Union):
+    _fields_ = [("v4", ctypes.c_uint32), ("raw", ctypes.c_ubyte * 16)]
+
+
+class _HccpRdev(ctypes.Structure):
+    _fields_ = [("phy_id", ctypes.c_uint32), ("family", ctypes.c_int), ("ip", _HccpIp)]
+
+
+class _HccpConnInfo(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_void_p), ("remote_ip", _HccpIp),
+                ("port", ctypes.c_uint32), ("tag", ctypes.c_char * 192)]
+
+
+class _HccpSockInfo(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_void_p), ("fd", ctypes.c_void_p), ("remote_ip", _HccpIp),
+                ("status", ctypes.c_int), ("tag", ctypes.c_char * 192)]
+
+
+class _HccpCloseInfo(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_void_p), ("fd", ctypes.c_void_p),
+                ("disuse_linger", ctypes.c_int)]
+
+
+class RaSocketControl:
+    """HCCP RaSocket control channel.
+
+    Socket-semantics API whose calls are proxied through the HDC mailbox into
+    the Ascend device's network namespace: reachable on EID-only fabrics where
+    host TCP cannot route. Mirrors the ABI host_server.c dlopen's, so both
+    ends must use the same tag. Line-oriented '\\n'-terminated protocol."""
+
+    def __init__(self, phy_id, local_addr, server_addr, port):
+        self._lib = None
+        self._handle = None
+        self._fd = None
+        for name in LIBHCCP_CANDIDATES:
+            try:
+                self._lib = ctypes.CDLL(name)
+                break
+            except OSError:
+                continue
+        if self._lib is None:
+            raise RuntimeError(
+                "libhccp not found for the RaSocket control plane; tried: "
+                + ", ".join(LIBHCCP_CANDIDATES)
+            )
+        for struct, size in ((_HccpRdev, 24), (_HccpConnInfo, 224),
+                             (_HccpSockInfo, 232), (_HccpCloseInfo, 24)):
+            assert ctypes.sizeof(struct) == size, f"{struct.__name__} ABI drift"
+        local_family, local_raw = ip_text_to_raw(local_addr)
+        server_family, server_raw = ip_text_to_raw(server_addr)
+        if local_family != server_family:
+            raise ValueError("local and server addresses must use the same family")
+        lib = self._lib
+        lib.RaSocketInit.argtypes = [ctypes.c_int, _HccpRdev, ctypes.POINTER(ctypes.c_void_p)]
+        lib.RaSocketInit.restype = ctypes.c_int
+        lib.RaSocketBatchConnect.argtypes = [ctypes.POINTER(_HccpConnInfo), ctypes.c_uint]
+        lib.RaSocketBatchConnect.restype = ctypes.c_int
+        lib.RaGetSockets.argtypes = [ctypes.c_uint, ctypes.POINTER(_HccpSockInfo), ctypes.c_uint,
+                                     ctypes.POINTER(ctypes.c_uint)]
+        lib.RaGetSockets.restype = ctypes.c_int
+        lib.RaSocketSend.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
+                                     ctypes.POINTER(ctypes.c_ulonglong)]
+        lib.RaSocketSend.restype = ctypes.c_int
+        lib.RaSocketRecv.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulonglong,
+                                     ctypes.POINTER(ctypes.c_ulonglong)]
+        lib.RaSocketRecv.restype = ctypes.c_int
+        lib.RaSocketBatchClose.argtypes = [ctypes.POINTER(_HccpCloseInfo), ctypes.c_uint]
+        lib.RaSocketBatchClose.restype = ctypes.c_int
+        lib.RaSocketDeinit.argtypes = [ctypes.c_void_p]
+        lib.RaSocketDeinit.restype = ctypes.c_int
+        rdev = _HccpRdev()
+        rdev.phy_id = phy_id
+        rdev.family = local_family
+        rdev.ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(local_raw)
+        handle = ctypes.c_void_p()
+        ret = lib.RaSocketInit(HCCP_NETWORK_OFFLINE, rdev, ctypes.byref(handle))
+        if ret != 0 or not handle:
+            raise RuntimeError(f"RaSocketInit failed ret={ret} phy_id={phy_id}")
+        self._handle = handle
+        conn = _HccpConnInfo()
+        conn.handle = handle
+        conn.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
+        conn.port = port
+        conn.tag = HCCP_TAG
+        ret = lib.RaSocketBatchConnect(ctypes.byref(conn), 1)
+        if ret != 0:
+            self.close()
+            raise RuntimeError(f"RaSocketBatchConnect failed ret={ret} port={port}")
+        deadline = time.monotonic() + CTRL_IO_TIMEOUT
+        while time.monotonic() < deadline:
+            info = _HccpSockInfo()
+            info.handle = handle
+            info.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
+            info.tag = HCCP_TAG
+            connected = ctypes.c_uint(0)
+            ret = lib.RaGetSockets(1, ctypes.byref(info), 1, ctypes.byref(connected))
+            if ret == 0 and connected.value >= 1:
+                self._fd = info.fd
+                return
+            if ret != 0 and ret != HCCP_SOCK_EAGAIN:
+                self.close()
+                raise RuntimeError(f"RaGetSockets failed ret={ret} while connecting")
+            time.sleep(CTRL_POLL_INTERVAL)
+        self.close()
+        raise RuntimeError(f"RaSocket connect timeout after {CTRL_IO_TIMEOUT}s (tag={HCCP_TAG!r})")
+
+    def command(self, text):
+        """Send one command line, return the reply line without the newline."""
+        payload = (text + "\n").encode()
+        sent = 0
+        deadline = time.monotonic() + CTRL_IO_TIMEOUT
+        while sent < len(payload):
+            n = ctypes.c_ulonglong(0)
+            ret = self._lib.RaSocketSend(self._fd, payload[sent:], len(payload) - sent,
+                                          ctypes.byref(n))
+            if ret == 0 and n.value > 0:
+                sent += int(n.value)
+                deadline = time.monotonic() + CTRL_IO_TIMEOUT
+                continue
+            if ret == HCCP_SOCK_EAGAIN:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("RaSocket send timeout")
+                time.sleep(CTRL_POLL_INTERVAL)
+                continue
+            raise RuntimeError(f"RaSocketSend failed ret={ret}")
+        line = bytearray()
+        deadline = time.monotonic() + CTRL_IO_TIMEOUT
+        while True:
+            chunk = ctypes.create_string_buffer(128)
+            n = ctypes.c_ulonglong(0)
+            ret = self._lib.RaSocketRecv(self._fd, chunk, len(chunk), ctypes.byref(n))
+            if ret == 0 and n.value > 0:
+                for i in range(int(n.value)):
+                    line.append(chunk.raw[i])
+                    if chunk.raw[i] == 0x0A:
+                        return line.decode().rstrip("\n")
+                deadline = time.monotonic() + CTRL_IO_TIMEOUT
+                continue
+            if ret == HCCP_SOCK_EAGAIN:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("RaSocket recv timeout")
+                time.sleep(CTRL_POLL_INTERVAL)
+                continue
+            raise RuntimeError(f"RaSocketRecv failed ret={ret}")
+
+    def close(self):
+        if self._fd is not None and self._handle is not None:
+            close_info = _HccpCloseInfo()
+            close_info.handle = self._handle
+            close_info.fd = self._fd
+            close_info.disuse_linger = 0
+            self._lib.RaSocketBatchClose(ctypes.byref(close_info), 1)
+            self._fd = None
+        if self._handle is not None:
+            self._lib.RaSocketDeinit(self._handle)
+            self._handle = None
+
+
+class TcpControl:
+    """Host TCP control channel for IP-reachable labs."""
+
+    def __init__(self, server_ip, port):
+        self._sock = socket.create_connection((server_ip, port), timeout=15)
+        self._sock.settimeout(CTRL_IO_TIMEOUT)
+        self._file = self._sock.makefile("rwb", buffering=0)
+
+    def command(self, text):
+        self._file.write((text + "\n").encode())
+        return self._file.readline().decode().rstrip("\n")
+
+    def close(self):
+        try:
+            self._file.close()
+        finally:
+            self._sock.close()
 
 
 def main():
@@ -23,6 +236,11 @@ def main():
     parser.add_argument("--jetty-tp", choices=["ctp", "rtp"], default=os.environ.get("UMC_JETTY_TP", "ctp"),
                         help="Transport-point type: ctp is UB-C (default), rtp is UB-G. "
                              "Forwarded to the UMC runtime through UMC_JETTY_TP and must match the server.")
+    parser.add_argument("--oob-mode", choices=["ra_socket", "tcp"],
+                        default=os.environ.get("UMC_OOB_MODE", "ra_socket"),
+                        help="Control-plane transport to host_server: ra_socket (default, for "
+                             "EID-only fabrics where host TCP cannot route) or tcp (IP-reachable "
+                             "labs). The UMC data-path bootstrap keeps its own static_config OOB.")
     parser.add_argument("--reciprocal-import-log", help="Log receiving this process's UMC stdout/stderr; experimental RM reciprocal import")
     args = parser.parse_args()
     # UB-G keeps the Ubc profile and flips only the transport-point type to RTP;
@@ -55,7 +273,6 @@ def main():
     result = {"passed": False, "scope": "NPU single-sided GET/PUT to remote Host memory"}
     initialized = False
     control = None
-    sock = None
     try:
         ok = ub_kv_ops.ub_init(
             local_ip=args.local_ip, remote_ips=[args.server_ip], port=args.port,
@@ -69,13 +286,13 @@ def main():
         snapshot = ub_kv_ops.ub_get_resource_snapshot()
         print("RESOURCE", snapshot, flush=True)
         result["resource_snapshot"] = str(snapshot)
-        sock = socket.create_connection((args.server_ip, args.port), timeout=15)
-        sock.settimeout(120)
-        control = sock.makefile("rwb", buffering=0)
+        if args.oob_mode == "ra_socket":
+            control = RaSocketControl(args.device, args.local_ip, args.server_ip, args.port)
+        else:
+            control = TcpControl(eid_embedded_ipv4(args.server_ip), args.port)
 
         def command(text):
-            control.write((text + "\n").encode())
-            reply = control.readline().decode().strip()
+            reply = control.command(text)
             assert reply == "OK", (text, reply)
 
         def pattern(n, seed):
@@ -124,8 +341,9 @@ def main():
                         result["failed_io"] = dict(operation=name, count=n, codes=codes,
                             payload_matches=bool(torch.equal(actual[:n * 576], expected)),
                             actual_prefix=actual[:32].tolist(), expected_prefix=expected[:32].tolist())
-                        control.write(f"VERIFY {n} {seed}\n".encode())
-                        result["failed_io"]["remote_verify_reply"] = control.readline().decode().strip()
+                        # Server-side verification reply is diagnostics only.
+                        result["failed_io"]["remote_verify_reply"] = control.command(
+                            f"VERIFY {n} {seed}")
                         print("FAILED_IO", json.dumps(result["failed_io"]), flush=True)
                         try:
                             diag = ub_kv_ops.ub_dump_diag()
@@ -153,13 +371,10 @@ def main():
         Path(args.result).write_text(json.dumps(result, indent=2) + "\n")
         if control:
             try:
-                control.write(b"QUIT\n")
-                control.readline()
-            except OSError:
+                control.command("QUIT")
+            except (OSError, RuntimeError):
                 pass
             control.close()
-        if sock:
-            sock.close()
         if initialized:
             ub_kv_ops.ub_destroy()
 

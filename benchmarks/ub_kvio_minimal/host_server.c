@@ -4,14 +4,17 @@
 #include <urma_api.h>
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_CAP (32U * 1024U * 1024U)
@@ -26,6 +29,243 @@ static unsigned char pattern(size_t i, unsigned seed) {
 static void hex(FILE *f, const void *v, size_t n, size_t padded) {
     const unsigned char *p = v;
     for (size_t i = 0; i < padded; ++i) fprintf(f, "%02x", i < n ? p[i] : 0);
+}
+/* ---- Control plane: HCCP RaSocket (default) or host TCP -----------------
+ * EID-only fabrics address every node by its URMA EID (e.g.
+ * 0000:0000:0048:0a80:0010:0000:0a64:0a0a); the IPv4 embedded in the EID's
+ * low 32 bits lives in the Ascend device's network namespace, so host TCP
+ * cannot route to it. RaSocket is libhccp's socket API whose calls are
+ * proxied through the HDC mailbox into that device namespace — the same
+ * channel UMC's oob_mode=ra_socket uses. libhccp is dlopen'd at runtime so
+ * the server builds and deploys without the HCCP SDK. UMC_OOB_MODE selects
+ * ra_socket (default) or tcp for IP-reachable labs. */
+#define HCCP_TAG_SIZE 192
+#define HCCP_SOCK_EAGAIN 128201
+#define CTRL_IO_TIMEOUT 120.0
+enum { HCCP_NETWORK_PEER_ONLINE = 0, HCCP_NETWORK_OFFLINE = 1 };
+enum { HCCP_LISTEN_OK = 0 };
+enum { HCCP_ROLE_SERVER = 0 };
+/* ABI mirror of libhccp's public hccp_common.h structs; that layout is the
+ * library's stable public contract. The device side matches connections by
+ * tag (both ends must use the same string) and by the rdev local IP. */
+typedef union { struct in_addr v4; struct in6_addr v6; unsigned char raw[16]; } hccp_ip_t;
+typedef struct { unsigned int phy_id; int family; hccp_ip_t local_ip; } hccp_rdev_t;
+typedef struct { void *handle; unsigned int port; unsigned int phase; unsigned int err; } hccp_listen_t;
+typedef struct { void *handle; hccp_ip_t remote_ip; unsigned int port; char tag[HCCP_TAG_SIZE]; } hccp_connect_t;
+typedef struct { void *handle; void *fd; hccp_ip_t remote_ip; int status; char tag[HCCP_TAG_SIZE]; } hccp_sockinfo_t;
+typedef struct { void *handle; void *fd; int disuse_linger; } hccp_close_t;
+_Static_assert(sizeof(hccp_rdev_t) == 24, "rdev ABI drift");
+_Static_assert(sizeof(hccp_listen_t) == 24, "listen info ABI drift");
+_Static_assert(sizeof(hccp_connect_t) == 224, "connect info ABI drift");
+_Static_assert(sizeof(hccp_sockinfo_t) == 232, "socket info ABI drift");
+_Static_assert(sizeof(hccp_close_t) == 24, "close info ABI drift");
+#define RAS_TAG "kvio-smoke"
+typedef int (*fn_ras_init_t)(int, hccp_rdev_t, void **);
+typedef int (*fn_ras_listen_t)(hccp_listen_t[], unsigned int);
+typedef int (*fn_ras_get_t)(unsigned int, hccp_sockinfo_t[], unsigned int, unsigned int *);
+typedef int (*fn_ras_send_t)(const void *, const void *, unsigned long long, unsigned long long *);
+typedef int (*fn_ras_recv_t)(const void *, void *, unsigned long long, unsigned long long *);
+typedef int (*fn_ras_close_t)(hccp_close_t[], unsigned int);
+typedef int (*fn_ras_deinit_t)(void *);
+static FILE *g_tcp;            /* UMC_OOB_MODE=tcp control stream */
+static fn_ras_get_t g_ras_get;
+static fn_ras_send_t g_ras_send;
+static fn_ras_recv_t g_ras_recv;
+static fn_ras_close_t g_ras_close;
+static fn_ras_deinit_t g_ras_deinit;
+static void *g_ras;            /* RaSocketInit handle */
+static void *g_ras_fd;         /* accepted control connection */
+/* Line-oriented '\n'-terminated request/reply protocol on both transports;
+ * fputs on an unbuffered stream and the RaSocket send loop behave alike. */
+static int ctrl_sendf(const char *fmt, ...) {
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    const int len = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (len < 0 || (size_t)len >= sizeof buf) return -1;
+    if (g_tcp) return fputs(buf, g_tcp) == EOF ? -1 : 0;
+    size_t sent = 0;
+    time_t start = time(NULL);
+    while (sent < (size_t)len) {
+        unsigned long long n = 0;
+        const int ret = g_ras_send(g_ras_fd, buf + sent, (unsigned long long)((size_t)len - sent), &n);
+        if (ret == 0 && n > 0) { sent += (size_t)n; start = time(NULL); continue; }
+        if (ret == HCCP_SOCK_EAGAIN) {
+            if (difftime(time(NULL), start) > CTRL_IO_TIMEOUT) return -1;
+            usleep(2000);
+            continue;
+        }
+        return -1;  /* closed or hard error */
+    }
+    return 0;
+}
+static int ctrl_recv_line(char *buf, size_t size) {
+    if (g_tcp) return fgets(buf, (int)size, g_tcp) ? 0 : -1;
+    size_t used = 0;
+    time_t start = time(NULL);
+    for (;;) {
+        char chunk[128];
+        unsigned long long got = 0;
+        const int ret = g_ras_recv(g_ras_fd, chunk, sizeof chunk, &got);
+        if (ret == 0 && got > 0) {
+            for (unsigned long long i = 0; i < got; ++i) {
+                if (used + 1 >= size) return -1;  /* overlong line */
+                buf[used++] = chunk[i];
+                if (chunk[i] == '\n') { buf[used] = '\0'; return 0; }
+            }
+            start = time(NULL);
+            continue;
+        }
+        if (ret == HCCP_SOCK_EAGAIN) {
+            if (difftime(time(NULL), start) > CTRL_IO_TIMEOUT) return -1;
+            usleep(2000);
+            continue;
+        }
+        return -1;  /* closed or hard error */
+    }
+}
+static void ctrl_close(void) {
+    if (g_tcp) { fclose(g_tcp); g_tcp = NULL; return; }
+    if (g_ras_fd && g_ras_close) {
+        hccp_close_t close_info = {.handle = g_ras, .fd = g_ras_fd, .disuse_linger = 0};
+        g_ras_close(&close_info, 1);
+        g_ras_fd = NULL;
+    }
+    if (g_ras && g_ras_deinit) { g_ras_deinit(g_ras); g_ras = NULL; }
+}
+static unsigned int ctrl_port;
+static int ctrl_family;
+static int g_tcp_listen = -1;
+/* Resolve libhccp and bind the RaSocket listener. UMC_PHY_ID selects the
+ * Ascend device index whose namespace owns BIND_IP (the NPU side passes the
+ * same index to ub_init as phy_id); the URMA device name is a separate
+ * numbering domain and cannot supply it. Plain-name dlopen relies on the
+ * driver's lib path being in ldconfig or LD_LIBRARY_PATH. */
+static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_ip) {
+    (void)device_name;
+    static const char *candidates[] = {
+        "libhccp.so", "libhccp.so.1", "libhccp.so.0",
+        "/usr/local/Ascend/driver/lib64/libhccp.so",
+        "/usr/local/Ascend/driver/lib64/libhccp.so.1",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0] && !lib; ++i) {
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!lib) {
+        fprintf(stderr, "RaSocket control plane needs libhccp (HCCP runtime): %s\n", dlerror());
+        return 0;
+    }
+    fn_ras_init_t init = (fn_ras_init_t)dlsym(lib, "RaSocketInit");
+    fn_ras_listen_t ras_listen = (fn_ras_listen_t)dlsym(lib, "RaSocketListenStart");
+    g_ras_get = (fn_ras_get_t)dlsym(lib, "RaGetSockets");
+    g_ras_send = (fn_ras_send_t)dlsym(lib, "RaSocketSend");
+    g_ras_recv = (fn_ras_recv_t)dlsym(lib, "RaSocketRecv");
+    g_ras_close = (fn_ras_close_t)dlsym(lib, "RaSocketBatchClose");
+    g_ras_deinit = (fn_ras_deinit_t)dlsym(lib, "RaSocketDeinit");
+    if (!init || !ras_listen || !g_ras_get || !g_ras_send || !g_ras_recv || !g_ras_close || !g_ras_deinit) {
+        fprintf(stderr, "libhccp is missing required RaSocket symbols: %s\n", dlerror());
+        return 0;
+    }
+    const char *phy_env = getenv("UMC_PHY_ID");
+    hccp_rdev_t rdev;
+    memset(&rdev, 0, sizeof rdev);
+    if (phy_env && *phy_env) {
+        char *end = NULL;
+        errno = 0;
+        const long phy = strtol(phy_env, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || phy < 0 || phy > 63) {
+            fprintf(stderr, "UMC_PHY_ID must be 0..63 decimal, got '%s'\n", phy_env);
+            return 0;
+        }
+        rdev.phy_id = (unsigned int)phy;
+    }
+    rdev.family = family;
+    rdev.local_ip = *bind_ip;
+    if (init(HCCP_NETWORK_OFFLINE, rdev, &g_ras) != 0 || !g_ras) {
+        fprintf(stderr, "RaSocketInit failed (phy_id=%u family=%d)\n", rdev.phy_id, rdev.family);
+        return 0;
+    }
+    hccp_listen_t linfo;
+    memset(&linfo, 0, sizeof linfo);
+    linfo.handle = g_ras;
+    linfo.port = ctrl_port;
+    const int ret = ras_listen(&linfo, 1);
+    if (ret != 0 || linfo.phase != HCCP_LISTEN_OK) {
+        fprintf(stderr, "RaSocketListenStart failed ret=%d phase=%u err=%u port=%u "
+                        "(EADDRINUSE: a stale server still owns this port on the device)\n",
+                ret, linfo.phase, linfo.err, ctrl_port);
+        g_ras_deinit(g_ras);
+        g_ras = NULL;
+        return 0;
+    }
+    fprintf(stderr, "RaSocket control plane: listening port=%u tag=%s phy_id=%u mode=OFFLINE\n",
+            ctrl_port, RAS_TAG, rdev.phy_id);
+    return 1;
+}
+static int tcp_setup(const hccp_ip_t *bind_ip) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)ctrl_port);
+    if (ctrl_family == AF_INET) {
+        addr.sin_addr = bind_ip->v4;
+    } else {
+        /* EID text: the low 32 bits embed the control NIC's IPv4. */
+        memcpy(&addr.sin_addr, bind_ip->raw + 12, 4);
+        fprintf(stderr, "BIND_IP is EID text; control plane binds the embedded IPv4 %s\n",
+                inet_ntoa(addr.sin_addr));
+    }
+    g_tcp_listen = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_tcp_listen < 0) return 0;
+    const int one = 1;
+    if (setsockopt(g_tcp_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) return 0;
+    if (bind(g_tcp_listen, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        perror("bind");
+        return 0;
+    }
+    if (listen(g_tcp_listen, 1) != 0) {
+        perror("listen");
+        return 0;
+    }
+    return 1;
+}
+/* Block until the control connection arrives: TCP accept, or RaSocket poll
+ * (role=server matches by rdev local_ip and tag). */
+static int ctrl_ready(void) {
+    if (g_tcp_listen >= 0) {
+        const int conn = accept(g_tcp_listen, NULL, NULL);
+        close(g_tcp_listen);
+        g_tcp_listen = -1;
+        if (conn < 0) return 0;
+        struct timeval tv = {.tv_sec = (time_t)CTRL_IO_TIMEOUT};
+        setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        g_tcp = fdopen(conn, "r+");
+        if (!g_tcp) return 0;
+        setbuf(g_tcp, NULL);
+        return 1;
+    }
+    fprintf(stderr, "RaSocket control plane: waiting for client connection (tag=%s)\n", RAS_TAG);
+    for (;;) {
+        hccp_sockinfo_t info;
+        memset(&info, 0, sizeof info);
+        info.handle = g_ras;
+        snprintf(info.tag, sizeof info.tag, "%s", RAS_TAG);
+        unsigned int connected = 0;
+        const int ret = g_ras_get(HCCP_ROLE_SERVER, &info, 1, &connected);
+        if (ret == 0 && connected >= 1) {
+            g_ras_fd = info.fd;
+            fprintf(stderr, "RaSocket control plane: client connected\n");
+            return 1;
+        }
+        if (ret != 0 && ret != HCCP_SOCK_EAGAIN) {
+            fprintf(stderr, "RaGetSockets failed ret=%d\n", ret);
+            return 0;
+        }
+        usleep(20000);
+    }
 }
 /* UB-G keeps the Ubc profile and flips only the transport-point type: the
  * server mirrors the NIDS UMC switch, defaulting to CTP under RM and using RTP
@@ -57,9 +297,9 @@ static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const 
 /* The client's EID is a deployment fact, like the exported device name: the
  * endpoint file is copied to the NPU container out of band, and an RTP export
  * must publish the server-to-client TP handle at startup. UMC_PEER_EID holds
- * the client EID. The fabric EIDs are IPv6-shaped containers carrying
- * IPv4-mapped addresses (the switches route IPv4 only), so urma_str_to_eid
- * accepts plain IPv4 text, ::ffff: mapped IPv6 text and full IPv6 text. */
+ * the client EID. Fabric EIDs are full IPv6-shaped text whose low 32 bits
+ * embed an IPv4 (the fabric routes IPv4 only); urma_str_to_eid accepts that
+ * text, ::ffff: mapped text and plain IPv4 alike. */
 static int parse_peer_eid(urma_eid_t *peer_eid) {
     const char *env = getenv("UMC_PEER_EID");
     if (!env || !*env) return 0;
@@ -130,15 +370,20 @@ int main(int argc, char **argv) {
         }
     }
     CHECK(fclose(f) == 0); urma_put_seg_ctx(exported);
-    int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
-    int one = 1; CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
-    /* BIND_IP is the server's plain IPv4 control address. inet_pton returns 0
-     * without touching errno, so the old CHECK printed "<expr>: Success" via
-     * perror and the exit(2) looked like an unexplained crash. EIDs are
-     * IPv6-shaped containers of IPv4-mapped addresses: when BIND_IP carries
-     * such text (::ffff:... or full v4-mapped IPv6), bind the embedded IPv4 —
-     * a pasted EID then still selects the intended NIC. */
-    struct sockaddr_in addr = {.sin_family = AF_INET};
+    /* ---- Bring the control plane up ----
+     * BIND_IP is the server's own address: plain IPv4, or fabric EID text
+     * (full IPv6-shaped whose low 32 bits embed the device IPv4). RaSocket
+     * needs the EID itself as rdev local_ip plus phy_id (device index) and
+     * mode=NETWORK_OFFLINE (NIC on the Ascend device, matching the NIDS UMC
+     * profile). TCP needs the embedded IPv4 and a routable control NIC.
+     * The device-side connection list matches the rdev local_ip and the tag,
+     * so the client's connect request must carry the same values. */
+    hccp_ip_t bind_ip;
+    memset(&bind_ip, 0, sizeof bind_ip);
+    const char *oob_mode = getenv("UMC_OOB_MODE");
+    if (!oob_mode || !*oob_mode || !strcasecmp(oob_mode, "ra_socket")) oob_mode = "ra_socket";
+    else if (!strcasecmp(oob_mode, "tcp")) oob_mode = "tcp";
+    else { fprintf(stderr, "UMC_OOB_MODE must be ra_socket or tcp, got %s\n", oob_mode); return 2; }
     {
         char *end = NULL;
         errno = 0;
@@ -147,32 +392,29 @@ int main(int argc, char **argv) {
             fprintf(stderr, "PORT must be 1..65535 decimal, got '%s'\n", argv[3]);
             return 2;
         }
-        addr.sin_port = htons((unsigned short)port);
-        urma_eid_t eid;
-        static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        if (inet_pton(AF_INET, argv[2], &addr.sin_addr) == 1) {
-            /* plain dotted IPv4 */
-        } else if (urma_str_to_eid(argv[2], &eid) == 0 &&
-                   memcmp(eid.raw, v4_mapped, sizeof v4_mapped) == 0) {
-            memcpy(&addr.sin_addr, eid.raw + 12, 4);
-            fprintf(stderr, "BIND_IP '%s' taken as the v4-mapped %u.%u.%u.%u\n",
-                    argv[2], eid.raw[12], eid.raw[13], eid.raw[14], eid.raw[15]);
+        ctrl_port = (unsigned int)port;
+        if (inet_pton(AF_INET, argv[2], &bind_ip.v4) == 1) {
+            ctrl_family = AF_INET;
+        } else if (inet_pton(AF_INET6, argv[2], &bind_ip.v6) == 1) {
+            ctrl_family = AF_INET6;
+            /* rdev carries the address for the device-side stack; family stays
+             * the address's own family. The device namespace owns this IP. */
         } else {
-            fprintf(stderr, "BIND_IP must be the server's plain IPv4 control address "
-                            "(dotted text, e.g. 192.168.0.214), got '%s'\n", argv[2]);
+            fprintf(stderr, "BIND_IP must be the server's plain IPv4 or its EID text, got '%s'\n", argv[2]);
             return 2;
         }
     }
-    CHECK(bind(fd, (void *)&addr, sizeof addr) == 0); CHECK(listen(fd, 1) == 0);
-    printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s\n",
-           cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP");
-    int conn = accept(fd, NULL, NULL); CHECK(conn >= 0); close(fd);
-    struct timeval tv = {.tv_sec = 120};
-    setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    FILE *control = fdopen(conn, "r+"); CHECK(control); setbuf(control, NULL);
+    if (!strcmp(oob_mode, "ra_socket")) {
+        if (!ra_setup(argv[1], ctrl_family, &bind_ip)) return 2;
+    } else {
+        if (!tcp_setup(&bind_ip)) return 2;
+    }
+    printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s oob=%s\n",
+           cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP", oob_mode);
+    if (!ctrl_ready()) return 2;
     urma_target_jetty_t *peer = NULL;
     char line[128];
-    while (fgets(line, sizeof line, control)) {
+    while (ctrl_recv_line(line, sizeof line) == 0) {
         unsigned n, seed; char op[16];
         if (!strncmp(line, "CRC", 3)) {
             /* Verification only; never used to move KV payload. */
@@ -185,10 +427,10 @@ int main(int argc, char **argv) {
             atomic_thread_fence(memory_order_seq_cst);
             uint32_t crc = 0xffffffffU;
             for (size_t i = 0; i < cap; ++i) crc = table[(crc ^ buf[i]) & 255] ^ (crc >> 8);
-            fprintf(control, "CRC %08x\n", crc ^ 0xffffffffU);
+            ctrl_sendf("CRC %08x\n", crc ^ 0xffffffffU);
             continue;
         }
-        if (!strncmp(line, "QUIT", 4)) { fprintf(control, "OK\n"); break; }
+        if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); break; }
         if (!strncmp(line, "TP ", 3)) {
             /* OOB phase 2: publish this server's RTP transport-point handle
              * towards the client EID. The client passes it as peer_tp_handle
@@ -196,11 +438,11 @@ int main(int argc, char **argv) {
             char eid[64];
             urma_eid_t peer_eid;
             if (sscanf(line + 3, "%63s", eid) != 1 || urma_str_to_eid(eid, &peer_eid) != 0) {
-                fprintf(control, "ERROR invalid TP\n"); continue;
+                ctrl_sendf("ERROR invalid TP\n"); continue;
             }
-            if (!rtp) { fprintf(control, "ERROR TP requires UMC_JETTY_TP=rtp\n"); continue; }
+            if (!rtp) { ctrl_sendf("ERROR TP requires UMC_JETTY_TP=rtp\n"); continue; }
             const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
-            fprintf(control, "TP_OK %llu\n", (unsigned long long)handle);
+            ctrl_sendf("TP_OK %llu\n", (unsigned long long)handle);
             continue;
         }
         if (!strncmp(line, "IMPORT ", 7)) {
@@ -213,7 +455,7 @@ int main(int argc, char **argv) {
             const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
             if (peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
                 urma_str_to_eid(eid, &remote.jetty_id.eid) != 0) {
-                fprintf(control, "ERROR invalid IMPORT\n"); continue;
+                ctrl_sendf("ERROR invalid IMPORT\n"); continue;
             }
             remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
             urma_token_t tok = {.token = token};
@@ -228,11 +470,11 @@ int main(int argc, char **argv) {
             } else {
                 peer = urma_import_jetty(ctx, &remote, &tok);
             }
-            fprintf(control, peer ? "OK\n" : "ERROR peer import failed\n");
+            ctrl_sendf(peer ? "OK\n" : "ERROR peer import failed\n");
             continue;
         }
         if (sscanf(line, "%15s %u %u", op, &n, &seed) != 3 || n < 1 || n > MAX_IO) {
-            fprintf(control, "ERROR invalid command\n"); continue;
+            ctrl_sendf("ERROR invalid command\n"); continue;
         }
         if (!strcmp(op, "FILL") || !strcmp(op, "CLEAR")) {
             memset(buf, 0xa5, cap);
@@ -240,7 +482,7 @@ int main(int argc, char **argv) {
                 for (unsigned k = 0; k < WIDTH; ++k)
                     buf[(j + 1) * STRIDE + k] = pattern(j * WIDTH + k, seed);
             atomic_thread_fence(memory_order_seq_cst);
-            fprintf(control, "OK\n");
+            ctrl_sendf("OK\n");
         } else if (!strcmp(op, "VERIFY")) {
             atomic_thread_fence(memory_order_seq_cst);
             size_t bad = cap;
@@ -250,11 +492,11 @@ int main(int argc, char **argv) {
                     ? pattern((b - 1) * WIDTH + k, seed) : 0xa5;
                 if (buf[i] != want) { bad = i; break; }
             }
-            if (bad == cap) fprintf(control, "OK\n");
-            else fprintf(control, "ERROR mismatch offset=%zu got=%u\n", bad, buf[bad]);
-        } else fprintf(control, "ERROR unknown command\n");
+            if (bad == cap) ctrl_sendf("OK\n");
+            else ctrl_sendf("ERROR mismatch offset=%zu got=%u\n", bad, buf[bad]);
+        } else ctrl_sendf("ERROR unknown command\n");
     }
-    fclose(control);
+    ctrl_close();
     if (peer) CHECK(urma_unimport_jetty(peer) == 0);
     CHECK(urma_unregister_seg(mr) == 0); free(buf);
     CHECK(urma_delete_jetty(jetty) == 0); CHECK(urma_delete_jfr(rq) == 0);

@@ -202,6 +202,27 @@ UB-G 不是独立的 profile：与 UB-C 同为 `Ubc` profile、`NETWORK_OFFLINE`
 - WQE/SQE 线格式与传输类型无关，`kernel.cpp`/`wire.hpp` 不变；token_id>>8、EID swap 等既有
   约定保持。
 
+### 控制面 RaSocket 化（2026-11-24，未真机验证）
+
+部署侧事实：该 fabric 上机器只以 URMA EID 互相可达（完整 IPv6 形态文本，低 32 位内嵌 IPv4，
+如 `0000:0000:0048:0a80:0010:0000:0a64:0a0a` → 10.100.10.10），且该 IPv4 属于**昇腾设备自身
+的网络命名空间**，宿主 TCP 无法路由——原 host TCP 控制面在此环境必然建联失败。改造：
+
+- host_server 运行时 dlopen `libhccp.so`，以 `RaSocketInit(NETWORK_OFFLINE, rdev)` + 
+  `RaSocketListenStart`/`RaGetSockets` 建立 HCCP RaSocket 控制面（调用经 HDC 邮箱代理进设备
+  命名空间，与 UMC `oob_mode=ra_socket` 同通道）；C ABI 镜像结构体带 `_Static_assert` 尺寸
+  校验。`UMC_OOB_MODE=tcp` 保留宿主 TCP 回退（IP 可达实验室）；`UMC_PHY_ID`（默认 0）指定
+  EID 所属昇腾设备序号，与 client `ub_init` 的 `phy_id` 对应；连接 tag 双端固定
+  `kvio-smoke`。
+- npu_client.py 以 ctypes 镜像同一 ABI，`--oob-mode ra_socket|tcp`（默认 ra_socket，
+  亦读 `UMC_OOB_MODE`）；EID 文本直接作为 `--local-ip`/`--server-ip`，控制面与 UMC 数据面
+  bootstrap（static_config）互不影响。
+- package_server.sh 显式打包 dlopen 的 libhccp 及其依赖闭包（ldd 不可见）；build_env.sh
+  server 编译补 `-ldl`。
+- RaSocket 语义勘定：设备侧 `RsSocketListenStart` 在设备 OS 里做真实 socket/bind/listen，
+  重试错误码经 `CONVER_ERROR_CODE` 映射（`SOCK_EAGAIN=128201`，已按宏展开式核算），白名单
+  默认关闭；server 侧 `RaGetSockets(role=0)` 依 rdev local_ip + tag 匹配。
+
 依据：NIDS UB-G 路径改动记录与建联/数据路径易错点清单（2026-11-23）。**本节改动仅完成代码
 级实现与 CPU 合约测试更新，未做真机验证**：RTP import、TP 激活、跨交换机数据搬运及 0x3002
 相关排查都待 A5 跨交换机环境实测。已知未决项与 UMC 运行时相同：用户态无法设置 RTP 重传参数，
