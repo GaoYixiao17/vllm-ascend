@@ -234,7 +234,7 @@ if [ "$with_server" = 1 ]; then
         note "server: no liburma.so devel symlink; linking ${urma_link[0]} directly"
     fi
     note "server: building smoke host_server (urma: $urma_inc $urma_lib; extended-import capable liburma required for RTP)"
-    gcc -O2 -Wall -Wextra -Werror -I"$urma_inc" \
+    gcc -O2 -g -Wall -Wextra -Werror -I"$urma_inc" \
         "$repo/benchmarks/ub_kvio_minimal/host_server.c" \
         "${urma_link[@]}" -o "$out/host_server"
     note "host_server written to $out"
