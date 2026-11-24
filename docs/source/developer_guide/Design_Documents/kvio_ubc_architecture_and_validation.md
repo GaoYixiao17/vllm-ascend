@@ -208,26 +208,50 @@ UB-G 不是独立的 profile：与 UB-C 同为 `Ubc` profile、`NETWORK_OFFLINE`
 如 `0000:0000:0048:0a80:0010:0000:0a64:0a0a` → 10.100.10.10），且该 IPv4 属于**昇腾设备自身
 的网络命名空间**，宿主 TCP 无法路由——原 host TCP 控制面在此环境必然建联失败。改造：
 
-- host_server 运行时 dlopen RaSocket provider——`libra.so`（随昇腾驱动/CANN 发布，
-  HCCL 与 shmem 生产路径所 dlopen 的 RA 库，本 fabric 机器实际持有者）或 `libhccp.so`
-  （hcomm 构建，同一 ABI）——以 `RaSocketInit(NETWORK_OFFLINE, rdev)` + 
-  `RaSocketListenStart`/`RaGetSockets` 建立 HCCP RaSocket 控制面（调用经 HDC 邮箱代理进设备
-  命名空间，与 UMC `oob_mode=ra_socket` 同通道）；符号按 v1 驼峰（`RaSocketInit`）与
-  v2 小写（`ra_socket_init`）双名解析；C ABI 镜像结构体带 `_Static_assert` 尺寸
-  校验。`UMC_OOB_MODE=tcp` 保留宿主 TCP 回退（IP 可达实验室）；`UMC_PHY_ID`（默认 0）指定
+- host_server 运行时按三层 provider 解析 RaSocket API：`libra.so`（CANN 发布的 RA 库，
+  HCCL 与 shmem 生产路径所 dlopen，NPU 侧经 CANN 环境持有）或 `libhccp.so`（hcomm 构建，
+  同一 ABI）；两者皆无时回落 **HAL 直连后端**——libra/libhccp 本身只是 HDC RPC 的薄封装，
+  其入口（`drvHdcClientCreate`/`halHdcSend` 等 12 个符号）全部位于 `libascend_hal.so`，
+  而后者是**驱动组件**，任何装有昇腾驱动的宿主都有（server 侧"有驱动、无 CANN"的实况），
+  后端自行组装 `MsgHead`+opcode 报文与 AICPU rdma socket 服务对话，即生产 server
+  "自封装内核接口、不走 hccp"的做法。以 `RaSocketInit(NETWORK_OFFLINE, rdev)` +
+  `RaSocketListenStart`/`RaGetSockets` 建立 HCCP RaSocket 控制面（调用经 HDC 邮箱代理进
+  设备命名空间，与 UMC `oob_mode=ra_socket` 同通道）；符号按 v1 驼峰（`RaSocketInit`）与
+  v2 小写（`ra_socket_init`）双名解析；C ABI 镜像结构体带 `_Static_assert` 尺寸校验
+  （含 HDC wire 结构：MsgHead 72B、listen/sockinfo/send 等 per-op union，逐字段对齐
+  hcomm `ra_rs_comm.h`/`ra_hdc_socket.h`，union 级 phyId 恒 0 以字节对齐 hccp）。
+  `UMC_OOB_MODE=tcp` 保留宿主 TCP 回退（IP 可达实验室）；`UMC_PHY_ID`（默认 0）指定
   EID 所属昇腾设备序号，与 client `ub_init` 的 `phy_id` 对应；连接 tag 双端固定
-  `kvio-smoke`。provider 探测顺序（launcher、server 二进制、client 三方一致）：
+  `kvio-smoke`；HAL 后端 `UMC_HDC_TYPE=6|18`（默认 6，即 shmem 所用
+  HDC_SERVICE_TYPE_RDMA；18 为多进程 V2，需 `halQueryDevpid`+`halHdcSessionConnectEx`，
+  弱符号按需解析）。provider 探测顺序（launcher、server 二进制、client 三方一致）：
   `UMC_HCCP_LIB` 显式覆盖（失败即硬错，可指 libra 或 libhccp）→ 包内 lib/ 目录 →
-  ldconfig 缓存 → `/usr/local/Ascend/driver` 有限深度扫描（libra 优先于 libhccp）；
-  launcher 在 exec 前检索并把命中目录追加进 `LD_LIBRARY_PATH`（包内 lib/ 仍优先），
-  编译机与运行机分离、或打包机无昇腾驱动时由运行机的驱动树兜底（运行机因 URMA/HDC
-  必然装有驱动）。关闭路径补 `RaSocketListenStop`（符号存在时调用），避免设备侧
+  ldconfig 缓存 → `/usr/local/Ascend/driver` 有限深度扫描（libra 优先于 libhccp，再
+  libascend_hal）；launcher 在 exec 前检索并把命中目录追加进 `LD_LIBRARY_PATH`
+  （包内 lib/ 仍优先），编译机与运行机分离、或打包机无昇腾驱动时由运行机的驱动树兜底
+  （运行机因 URMA/HDC 必然装有驱动；HAL 后端亦不打包 libascend_hal——驱动组件必须与
+  运行机内核驱动匹配，只在运行机上解析）。启动横幅 `backend=hal-rpc|ra-lib` 标明
+  实际后端。关闭路径补 `RaSocketListenStop`（符号存在时调用），避免设备侧
   监听残留导致下次启动 EADDRINUSE。
+- HAL 后端协议镜像要点（源：hcomm `rdma_agent` 客户端）：HDC 会话 =
+  `drvDeviceGetIndexByPhyId` → `drvHdcClientCreate(2, hdcType, 0)` →
+  `drvHdcSessionConnect(peerNode=0, logicId)` → `drvHdcSetSessionReference` →
+  SET_PID(1004，pid 取 `drvGetProcessSign` 的 tgid/sign)；每条 RPC =
+  AllocMsg→AddMsgBuffer→`halHdcSend(flag=2,120000ms)`→ReuseMsg→
+  `halHdcRecv(65536,2,120000ms)`→GetMsgBuffer→FreeMsg，响应覆写请求缓冲；
+  MsgHead.ret 为设备侧 errno（负值直通，短包时按 -EACCES→-EAGAIN、
+  -EPROTONOSUPPORT、-EPERM 特判，DRV_ERROR_WAIT_TIMEOUT=16 置会话损坏粘滞位）；
+  LISTEN 前 GET_INTERFACE_VERSION(24) 协商，version≥2 才置 num bit31（USE_PORT，
+  否则设备改用默认端口）；SEND/RECV 以 SOCKET_SEND_MAXLEN=2048 分块，wire 恒整
+  union 大小（2064/16+size），realSize 负值即 errno；GET_SOCKET tx 恒全 0 fd、
+  rx.num 为计数（错误走 MsgHead.ret）；错误码按 ConverReturnCode 表
+  （SOCKET_OP=2、HCCP=28）映射，EAGAIN→128201 供上层轮询。
 - npu_client.py 以 ctypes 镜像同一 ABI，`--oob-mode ra_socket|tcp`（默认 ra_socket，
   亦读 `UMC_OOB_MODE`）；EID 文本直接作为 `--local-ip`/`--server-ip`，控制面与 UMC 数据面
-  bootstrap（static_config）互不影响。
-- package_server.sh 显式打包 dlopen 的 libhccp 及其依赖闭包（ldd 不可见）；build_env.sh
-  server 编译补 `-ldl`。
+  bootstrap（static_config）互不影响。client 侧不变：CANN 的 libra 经环境
+  LD_LIBRARY_PATH 命中（用户确认 client 算子侧需要 libra）。
+- package_server.sh 显式打包 dlopen 的 libra/libhccp 及其依赖闭包（ldd 不可见，命中才
+  打包；两者皆无则提示运行机 HAL 兜底）；build_env.sh server 编译补 `-ldl`。
 - RaSocket 语义勘定：设备侧 `RsSocketListenStart` 在设备 OS 里做真实 socket/bind/listen，
   重试错误码经 `CONVER_ERROR_CODE` 映射（`SOCK_EAGAIN=128201`，已按宏展开式核算），白名单
   默认关闭；server 侧 `RaGetSockets(role=0)` 依 rdev local_ip + tag 匹配。

@@ -30,25 +30,39 @@ The server dlopen's the RaSocket provider at run time (bundled by
 (client `--oob-mode tcp`), which binds/connects the embedded IPv4.
 
 The RaSocket API lives in two same-ABI provider libraries: **`libra.so`** —
-the RA library shipped with the Ascend driver / CANN, which production
-stacks (HCCL, shmem) dlopen and which this fabric's machines actually
-carry — and `libhccp.so`, the hcomm build of the same source. Builds export
-the symbols under v1 CamelCase (`RaSocketInit`) or v2 lowercase
-(`ra_socket_init`) names; both are tried. The launcher, the server binary
-and the client all resolve the provider in the same order: an explicit
-`UMC_HCCP_LIB=<path>` override (a failing override is a hard error), this
-package's `lib/` dir, the ldconfig cache, then a bounded scan of
-`/usr/local/Ascend/driver` — libra outranks libhccp when both are present.
-The launcher (`run_server.sh`) performs the search before exec'ing the
-binary, appends the found library's directory to `LD_LIBRARY_PATH` (bundled
-`lib/` keeps precedence), and prints `RaSocket provider: <path>` — so a
-package built on a host without the driver picks up the run host's libra.so
-automatically. The build host and run host may differ (the package is
-relocatable; the bundled liburma must match the run host's ubcore kernel
+the RA library shipped with CANN (the NPU side has it; production stacks
+such as HCCL and shmem dlopen it) — and `libhccp.so`, the hcomm build of
+the same source. Builds export the symbols under v1 CamelCase
+(`RaSocketInit`) or v2 lowercase (`ra_socket_init`) names; both are tried.
+The launcher, the server binary and the client all resolve the provider in
+the same order: an explicit `UMC_HCCP_LIB=<path>` override (a failing
+override is a hard error), this package's `lib/` dir, the ldconfig cache,
+then a bounded scan of `/usr/local/Ascend/driver` — libra outranks libhccp
+when both are present. The launcher (`run_server.sh`) performs the search
+before exec'ing the binary, appends the found library's directory to
+`LD_LIBRARY_PATH` (bundled `lib/` keeps precedence), and prints
+`RaSocket provider: <path>` — so a package built on a host without the
+driver picks up the run host's libra.so automatically.
+
+When no RA library exists — the server host's case: Ascend driver but no
+CANN — the server falls back to its **HAL-direct backend**: libra/libhccp
+are themselves only RPC shims over HDC, whose entry points live in
+`libascend_hal.so`, a **driver** component present on every host with the
+Ascend driver. The backend speaks the same wire protocol (opcode RPC to
+the AICPU rdma socket service) directly against `libascend_hal.so`, so the
+server needs no provider file at all; the startup banner then shows
+`backend=hal-rpc`. Optionally force the HDC service type with
+`UMC_HDC_TYPE=6` (default; shmem's classic RDMA service) or `18` (V2
+multi-process service). The build host and run host may differ (the package
+is relocatable; the bundled liburma must match the run host's ubcore kernel
 driver, else `USE_SYSTEM_LIBS=1`), and the run host must carry the Ascend
-driver anyway (URMA and the HDC mailbox both need it). Otherwise copy the
-provider off a node that has it — into the package's `lib/` dir, or pointed
-at with `UMC_HCCP_LIB`, or given to the packer via `HCCP_LIB=<path>`.
+driver anyway (URMA, the HDC mailbox and the HAL backend all need it).
+Otherwise copy the provider off a node that has it — into the package's
+`lib/` dir, or pointed at with `UMC_HCCP_LIB`, or given to the packer via
+`HCCP_LIB=<path>`.
+
+The NPU client keeps using CANN's own libra.so (found through the CANN
+environment's `LD_LIBRARY_PATH`) — no change is needed there.
 
 Both RaSocket ends must use the same connection tag (`kvio-smoke`, hardcoded on
 both sides) and the server needs `UMC_PHY_ID=<n>` (default 0): the Ascend
@@ -58,9 +72,11 @@ passes to `ub_init` as `phy_id`.
 ## Run
 
 Requirements: two A5 machines with a configured UB fabric, matching
-URMA/CANN drivers, native URMA development headers on the Host server, the
-RaSocket provider (libra.so or libhccp.so) on both machines, and the Python
-3.12 NIDS bundle in the NPU container. The initial target is one 576-byte
+URMA/CANN drivers, native URMA development headers on the Host server,
+libra.so (CANN's copy) on the NPU machine for the client, and the Python
+3.12 NIDS bundle in the NPU container. The server host needs only the
+Ascend driver (its libascend_hal.so carries the HAL-direct RaSocket
+backend). The initial target is one 576-byte
 IO. Do not increase the count until both operations pass.
 
 On the remote Host, using the device name corresponding to its intended EID

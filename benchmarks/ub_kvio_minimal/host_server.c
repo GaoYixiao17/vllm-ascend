@@ -39,11 +39,17 @@ static void hex(FILE *f, const void *v, size_t n, size_t padded) {
  * low 32 bits lives in the Ascend device's network namespace, so host TCP
  * cannot route to it. RaSocket is the RA library's socket API whose calls
  * are proxied through the HDC mailbox into that device namespace — the same
- * channel UMC's oob_mode=ra_socket uses. The provider (libra.so, shipped
- * with the Ascend driver/CANN and dlopen'd by production stacks like HCCL
- * and shmem, or libhccp.so, the hcomm build of the same ABI) is resolved at
- * runtime so the server builds and deploys without any SDK. UMC_OOB_MODE
- * selects ra_socket (default) or tcp for IP-reachable labs. */
+ * channel UMC's oob_mode=ra_socket uses. Three providers resolve the API
+ * at runtime, in order, so the server needs no SDK:
+ *   1. libra.so — the RA library shipped with CANN (client/NPU side) or
+ *      copied next to the binary; what HCCL and shmem dlopen;
+ *   2. libhccp.so — the hcomm build of the same ABI;
+ *   3. the HAL-direct backend below: libra/libhccp are themselves only
+ *      RPC shims over HDC, whose entry points live in libascend_hal.so —
+ *      a DRIVER component present on every host with the Ascend driver.
+ *      When no RA library exists (the server's case: driver but no CANN)
+ *      we speak the same wire protocol ourselves. UMC_OOB_MODE selects
+ *      ra_socket (default) or tcp for IP-reachable labs. */
 #define HCCP_TAG_SIZE 192
 #define HCCP_SOCK_EAGAIN 128201
 #define CTRL_IO_TIMEOUT 120.0
@@ -73,6 +79,8 @@ typedef int (*fn_ras_recv_t)(const void *, void *, unsigned long long, unsigned 
 typedef int (*fn_ras_close_t)(hccp_close_t[], unsigned int);
 typedef int (*fn_ras_deinit_t)(void *);
 static FILE *g_tcp;            /* UMC_OOB_MODE=tcp control stream */
+static fn_ras_init_t g_ras_init;
+static fn_ras_listen_t g_ras_listen;
 static fn_ras_get_t g_ras_get;
 static fn_ras_send_t g_ras_send;
 static fn_ras_recv_t g_ras_recv;
@@ -195,7 +203,25 @@ static int ras_lib_rank(const char *name)
     return 0;
 }
 
-static void hccp_scan_dir(const char *dir, int depth, char *best, int *best_rank)
+/* libascend_hal.so is the driver's user-space HAL; unlike libra it ships
+ * with the driver package itself, so a driver-only host (no CANN) has it. */
+static int hal_lib_rank(const char *name)
+{
+    static const char prefix[] = "libascend_hal.so";
+    if (strncmp(name, prefix, sizeof prefix - 1) != 0)
+        return 0;
+    const size_t n = strlen(name);
+    if (n == sizeof prefix - 1)
+        return 3; /* exact name (dev symlink) */
+    if (n > sizeof prefix && name[sizeof prefix - 1] == '.')
+        return 2; /* versioned file */
+    return 0;
+}
+
+/* Bounded recursive scan of the driver tree; keeps the highest-ranked
+ * regular file per the callback (libra over libhccp, exact over versioned). */
+static void scan_dir_ranked(const char *dir, int depth, int (*rank)(const char *),
+                            char *best, int *best_rank)
 {
     DIR *d = opendir(dir);
     if (d == NULL)
@@ -212,12 +238,12 @@ static void hccp_scan_dir(const char *dir, int depth, char *best, int *best_rank
             continue;
         if (S_ISDIR(st.st_mode)) {
             if (depth > 0)
-                hccp_scan_dir(path, depth - 1, best, best_rank);
+                scan_dir_ranked(path, depth - 1, rank, best, best_rank);
             continue;
         }
         if (!S_ISREG(st.st_mode))
             continue;
-        const int rank = ras_lib_rank(ent->d_name);
+        const int rank = rank(ent->d_name);
         if (rank > *best_rank) {
             *best_rank = rank;
             memcpy(best, path, strlen(path) + 1);
@@ -251,7 +277,7 @@ static void *load_ras_provider(void)
     char best[PATH_MAX];
     best[0] = '\0';
     int best_rank = 0;
-    hccp_scan_dir(HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, best, &best_rank);
+    scan_dir_ranked(HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, ras_lib_rank, best, &best_rank);
     if (best_rank > 0) {
         void *lib = dlopen(best, RTLD_NOW | RTLD_GLOBAL);
         if (lib == NULL) {
@@ -273,38 +299,663 @@ static void *ras_dlsym(void *lib, const char *v1, const char *v2)
         sym = dlsym(lib, v2);
     return sym;
 }
-/* Resolve the RaSocket provider (see load_ras_provider) and bind the
- * listener. UMC_PHY_ID selects the Ascend device index whose namespace
- * owns BIND_IP (the NPU side passes the same index to ub_init as phy_id);
- * the URMA device name is a separate numbering domain and cannot supply
- * it. */
+
+/* ---- HAL-direct RaSocket backend -----------------------------------------
+ * Provider tier 3 for servers with the Ascend driver but no CANN. Every
+ * RaSocket call in libra/libhccp is one synchronous RPC on an HDC session
+ * to the AICPU rdma_service: a MsgHead plus an op-specific payload, sent
+ * through the driver's libascend_hal.so. This backend speaks that wire
+ * protocol directly (the "wrap the kernel interface, skip the RA library"
+ * approach the production host server used) and binds the same g_ras_*
+ * function pointers, so the control-plane code above never sees a
+ * difference. Layouts mirror hcomm's private ra_rs_comm.h / ra_hdc.h /
+ * ra_hdc_socket.h and are assert-pinned so ABI drift fails the build. */
+enum {
+    HAL_OP_SOCKET_CLOSE = 1, HAL_OP_LISTEN_START = 2, HAL_OP_LISTEN_STOP = 3,
+    HAL_OP_GET_SOCKET = 4, HAL_OP_SOCKET_SEND = 5, HAL_OP_SOCKET_RECV = 6,
+    HAL_OP_SOCKET_DEINIT = 18, HAL_OP_GET_IFACE_VERSION = 24,
+    HAL_OP_HDC_SESSION_CLOSE = 1000, HAL_OP_SET_PID = 1004,
+};
+#define HAL_MAX_SOCKETS 16      /* MAX_SOCKET_NUM */
+#define HAL_MAX_PHY_ID 64       /* RA_MAX_PHY_ID_NUM */
+#define HAL_SEND_MAX 2048       /* SOCKET_SEND_MAXLEN */
+#define HAL_SIGN_LEN 49         /* PROCESS_RA_SIGN_LENGTH */
+#define HAL_HDC_FLAG 2ULL       /* RA_HDC_WAIT_TIMEOUT recv mode as send flag */
+#define HAL_HDC_TIMEOUT_MS 120000U /* RA_HDC_RECV_SEND_TIMEOUT */
+#define HAL_HDC_BUF_MAX 65536   /* MAX_HDC_DATA */
+#define HAL_DRV_WAIT_TIMEOUT 16 /* DRV_ERROR_WAIT_TIMEOUT */
+#define HAL_HDC_TYPE_RDMA 6         /* HDC_SERVICE_TYPE_RDMA (shmem server) */
+#define HAL_HDC_TYPE_RDMA_V2 18     /* HDC_SERVICE_TYPE_RDMA_V2 (multi-process) */
+#define HAL_PROC_TYPE_HCCP 4    /* DEVDRV_PROCESS_HCCP */
+
+struct hal_msg_head {
+    unsigned int opcode;
+    int ret;
+    unsigned int rsvd;
+    unsigned int msg_data_len;
+    int host_tgid;
+    char pid_sign[HAL_SIGN_LEN];
+};
+struct hal_wire_listen {        /* SocketListenInfo */
+    unsigned int phy_id;
+    int family;
+    hccp_ip_t local_ip;
+    unsigned int port;
+    unsigned int phase;
+    unsigned int err;
+};
+struct hal_wire_fd {            /* SocketFdData */
+    int fd;
+    unsigned int phy_id;
+    int family;
+    hccp_ip_t local_ip;
+    hccp_ip_t remote_ip;
+    int status;
+    char tag[HCCP_TAG_SIZE];
+};
+struct hal_close_fd {           /* CloseFdData */
+    unsigned int phy_id;
+    int close_fd;
+};
+union hal_op_listen {           /* OpSocketListenData */
+    struct { unsigned int phy_id; unsigned int num; struct hal_wire_listen conn[HAL_MAX_SOCKETS]; } tx;
+    struct { unsigned int rsvd; struct hal_wire_listen conn[HAL_MAX_SOCKETS]; } rx;
+};
+union hal_op_sockinfo {         /* OpSocketInfoData */
+    struct { unsigned int num; unsigned int role; struct hal_wire_fd conn[HAL_MAX_SOCKETS]; } tx;
+    struct { int num; unsigned int rsvd; struct hal_wire_fd conn[HAL_MAX_SOCKETS]; } rx;
+};
+union hal_op_send {             /* OpSocketSendData */
+    struct { unsigned int fd; unsigned int rsvd; unsigned long long send_size;
+             char data[HAL_SEND_MAX]; } tx;
+    struct { unsigned long long real_size; unsigned int rsvd[2]; } rx;
+};
+union hal_op_recv {             /* OpSocketRecvData: response data follows the union */
+    struct { unsigned int fd; unsigned int rsvd; unsigned long long recv_size; } tx;
+    struct { unsigned long long real_size; unsigned int rsvd[2]; } rx;
+};
+union hal_op_close {            /* OpSocketCloseData */
+    struct { unsigned int num; struct hal_close_fd conn[HAL_MAX_SOCKETS]; } tx;
+    struct { unsigned int rsvd[33]; } rx;
+};
+union hal_op_set_pid {          /* OpSetPidData */
+    struct { unsigned int phy_id; int pid; unsigned int rsvd[2];
+             char pid_sign[HAL_SIGN_LEN]; char resv[4]; } tx;
+    struct { unsigned int rsvd[4]; } rx;
+};
+union hal_op_version {          /* OpGetVersionData */
+    struct { unsigned int opcode; } tx;
+    struct { unsigned int version; } rx;
+};
+union hal_op_deinit {           /* OpSocketDeinitData */
+    struct { hccp_rdev_t rdev; unsigned int rsvd; } tx;
+    struct { unsigned int rsvd; } rx;
+};
+union hal_op_hdc_close {        /* OpHdcCloseData */
+    struct { unsigned int phy_id; char resv[4]; } tx;
+    struct { unsigned int rsvd[4]; } rx;
+};
+struct hal_process_sign {       /* process_sign */
+    pid_t tgid;
+    char sign[HAL_SIGN_LEN];
+    char resv[4];
+};
+struct hal_query_devpid {       /* halQueryDevpidInfo */
+    pid_t hostpid;
+    unsigned int devid;
+    unsigned int vfid;
+    unsigned int proc_type;
+    char resv[8];
+};
+struct hal_hdc_msg;             /* driver-owned drvHdcMsg descriptor */
+
+_Static_assert(sizeof(struct hal_msg_head) == 72, "msg head ABI drift");
+_Static_assert(sizeof(struct hal_wire_listen) == 36, "wire listen ABI drift");
+_Static_assert(sizeof(struct hal_wire_fd) == 240, "wire fd ABI drift");
+_Static_assert(sizeof(struct hal_close_fd) == 8, "close fd ABI drift");
+_Static_assert(sizeof(union hal_op_listen) == 584, "listen op ABI drift");
+_Static_assert(sizeof(union hal_op_sockinfo) == 3848, "sockinfo op ABI drift");
+_Static_assert(sizeof(union hal_op_send) == 2064, "send op ABI drift");
+_Static_assert(sizeof(union hal_op_recv) == 16, "recv op ABI drift");
+_Static_assert(sizeof(union hal_op_close) == 132, "close op ABI drift");
+_Static_assert(sizeof(union hal_op_set_pid) == 72, "set pid op ABI drift");
+_Static_assert(sizeof(union hal_op_version) == 4, "version op ABI drift");
+_Static_assert(sizeof(union hal_op_deinit) == 28, "deinit op ABI drift");
+_Static_assert(sizeof(union hal_op_hdc_close) == 16, "hdc close op ABI drift");
+_Static_assert(sizeof(struct hal_process_sign) == 60, "process sign ABI drift");
+_Static_assert(sizeof(struct hal_query_devpid) == 24, "query devpid ABI drift");
+
+/* HDC entry points, dlsym'd from libascend_hal.so exactly like hccp's
+ * DlHalInit does. */
+static int (*hal_client_create)(void **, int, int, int);
+static int (*hal_client_destroy)(void *);
+static int (*hal_session_connect)(int, int, void *, void **);
+static int (*hal_session_connect_ex)(int, int, int, void *, void **);
+static int (*hal_session_close)(void *);
+static int (*hal_alloc_msg)(void *, struct hal_hdc_msg **, int);
+static int (*hal_free_msg)(struct hal_hdc_msg *);
+static int (*hal_reuse_msg)(struct hal_hdc_msg *);
+static int (*hal_add_msg_buffer)(struct hal_hdc_msg *, char *, int);
+static int (*hal_get_msg_buffer)(struct hal_hdc_msg *, int, char **, int *);
+static int (*hal_hdc_recv)(void *, struct hal_hdc_msg *, int, unsigned long long, int *, unsigned int);
+static int (*hal_hdc_send)(void *, struct hal_hdc_msg *, unsigned long long, unsigned int);
+static int (*hal_session_set_ref)(void *);
+static int (*hal_index_by_phyid)(unsigned int, unsigned int *);
+static int (*hal_process_sign_fn)(struct hal_process_sign *);
+static int (*hal_bare_tgid)(void);
+static int (*hal_query_devpid)(struct hal_query_devpid, pid_t *);
+
+static void *hal_client;
+static void *hal_session;
+static hccp_rdev_t hal_rdev;
+static int hal_hdc_type = HAL_HDC_TYPE_RDMA;
+static int hal_broken; /* last recv timed out: the session is unusable */
+
+/* Mirror of hccp's ConverReturnCode for the socket module: the public Ra
+ * API translates raw errnos into ACL-style module codes (EAGAIN -> 128201)
+ * and our control-plane loops poll on exactly those codes. */
+static int hal_conv(int raw)
+{
+    if (raw == 0)
+        return 0;
+    if (raw / 100000 != 0)
+        return raw; /* ACL codes pass through */
+    static const struct { int orig; int type; int code; } table[] = {
+        {-EPERM, 1, 0}, {-EAGAIN, 1, 1}, {-EACCES, 1, 2}, {-EINVAL, 1, 3},
+        {-258 /* ESYSFUNC */, 1, 4}, {-EADDRINUSE, 1, 5}, {-EADDRNOTAVAIL, 1, 6},
+        {-261 /* ESOCKCLOSED */, 1, 7}, {-EUSERS, 1, 8},
+        {-ENOENT, 2, 0}, {-ESRCH, 2, 1}, {-ENODEV, 2, 2}, {-ENOSPC, 2, 3},
+        {-EPROTONOSUPPORT, 2, 4}, {-257 /* EFILEOPER */, 2, 5},
+        {-ENOMEM, 3, 0}, {-EFAULT, 3, 1}, {-EEXIST, 3, 2}, {-EPIPE, 3, 3},
+        {-ENOLINK, 3, 4}, {-ENETUNREACH, 3, 5}, {-256 /* ESAFEFUNC */, 3, 6},
+        {-260 /* EDEFAULT */, 3, 7}, {-262 /* EINVALIDIP */, 3, 8},
+        {-524 /* ENOTSUPP */, 5, 2},
+    };
+    for (size_t i = 0; i < sizeof table / sizeof table[0]; ++i)
+        if (table[i].orig == raw)
+            return table[i].type * 100000 + 28 * 1000 + 2 * 100 + table[i].code;
+    return 3 * 100000 + 28 * 1000 + 2 * 100 + 7; /* DEFAULT(3,7) */
+}
+
+/* One synchronous RPC: send (head + payload) and receive the response into
+ * the same buffer, exactly hccp's HdcSendRecvPkt flow. Returns negative
+ * errno on failure; on success the payload is overwritten with rxData. */
+static int hal_rpc(unsigned int opcode, void *payload, unsigned int data_len)
+{
+    if (hal_session == NULL || payload == NULL || hal_broken)
+        return hal_broken ? -ETIMEDOUT : -EINVAL;
+    const unsigned int total = (unsigned int)sizeof(struct hal_msg_head) + data_len;
+    unsigned char *buf = calloc(1, total);
+    if (buf == NULL)
+        return -ENOMEM;
+    struct hal_msg_head *head = (struct hal_msg_head *)buf;
+    head->opcode = opcode;
+    head->msg_data_len = data_len;
+    head->host_tgid = hal_bare_tgid != NULL ? hal_bare_tgid() : (int)getpid();
+    memcpy(buf + sizeof *head, payload, data_len);
+
+    struct hal_hdc_msg *msg = NULL;
+    int ret = hal_alloc_msg(hal_session, &msg, 1);
+    if (ret != 0 || msg == NULL) {
+        free(buf);
+        return -EPIPE;
+    }
+    ret = hal_add_msg_buffer(msg, (char *)buf, (int)total);
+    if (ret == 0)
+        ret = hal_hdc_send(hal_session, msg, HAL_HDC_FLAG, HAL_HDC_TIMEOUT_MS);
+    if (ret == 0)
+        ret = hal_reuse_msg(msg);
+    char *rbuf = NULL;
+    int rlen = 0;
+    if (ret == 0) {
+        int cnt = 0;
+        ret = hal_hdc_recv(hal_session, msg, HAL_HDC_BUF_MAX, HAL_HDC_FLAG, &cnt, HAL_HDC_TIMEOUT_MS);
+        if (ret == 0)
+            ret = hal_get_msg_buffer(msg, 0, &rbuf, &rlen);
+    }
+    if (ret != 0 || rbuf == NULL) {
+        /* HdcSendRecvPkt: a recv timeout (DRV_ERROR_WAIT_TIMEOUT=16) marks
+         * the session broken — every later RPC fails fast until re-init. */
+        if (ret == HAL_DRV_WAIT_TIMEOUT) {
+            hal_broken = 1;
+            ret = -ETIMEDOUT;
+        } else {
+            ret = -EPIPE;
+        }
+        hal_free_msg(msg);
+        free(buf);
+        return ret;
+    }
+    head = (struct hal_msg_head *)rbuf;
+    if (rlen != (int)total) {
+        /* HdcSendRecvPktRecvCheck: the special rets are honored on short
+         * replies (-EACCES is the device-side speed limit). */
+        if (head->ret == -EACCES)
+            ret = -EAGAIN;
+        else if (head->ret == -EPROTONOSUPPORT)
+            ret = -EPROTONOSUPPORT;
+        else if (head->ret == -EPERM)
+            ret = -EPERM;
+        else
+            ret = -EPIPE;
+        hal_free_msg(msg);
+        free(buf);
+        return ret;
+    }
+    memcpy(buf, rbuf, total);
+    hal_free_msg(msg);
+    head = (struct hal_msg_head *)buf;
+    const int wire_ret = head->ret;
+    const unsigned int wire_opcode = head->opcode;
+    const unsigned int wire_len = head->msg_data_len;
+    memcpy(payload, buf + sizeof *head, data_len);
+    free(buf);
+    if (wire_ret < 0)
+        return wire_ret; /* device-side errno wins */
+    if (wire_opcode != opcode || wire_len != data_len)
+        return -EPERM;
+    return 0;
+}
+
+/* Device-side opcode version (GET_INTERFACE_VERSION): 0 when unsupported.
+ * Version >= 2 means listen carries the real port (USE_PORT bit). */
+static int hal_iface_version(unsigned int opcode)
+{
+    union hal_op_version v;
+    memset(&v, 0, sizeof v);
+    v.tx.opcode = opcode;
+    if (hal_rpc(HAL_OP_GET_IFACE_VERSION, &v, sizeof v) != 0)
+        return 0;
+    return (int)v.rx.version;
+}
+
+static void hal_session_teardown(void)
+{
+    if (hal_session != NULL) {
+        hal_session_close(hal_session);
+        hal_session = NULL;
+    }
+    if (hal_client != NULL) {
+        hal_client_destroy(hal_client);
+        hal_client = NULL;
+    }
+    hal_broken = 0;
+}
+
+/* RaSocketInit: create the HDC session to the local device's AICPU service
+ * and register this process (SET_PID with the driver-issued process sign).
+ * The SOCKET_INIT RPC is deliberately skipped: hccp sends it only when
+ * local_ip is a vnic index (< 128), never for a real address, and the
+ * listen payload carries the full address anyway. */
+static int hal_ras_init(int mode, hccp_rdev_t rdev, void **handle)
+{
+    if (mode != HCCP_NETWORK_OFFLINE || handle == NULL || rdev.phy_id >= HAL_MAX_PHY_ID)
+        return hal_conv(-EINVAL);
+    unsigned int logic_id = 0;
+    int ret = hal_index_by_phyid(rdev.phy_id, &logic_id);
+    if (ret != 0)
+        return hal_conv(-ENODEV);
+    ret = hal_client_create(&hal_client, 2, hal_hdc_type, 0);
+    if (ret != 0) {
+        hal_client = NULL;
+        return hal_conv(-EPERM);
+    }
+    if (hal_hdc_type == HAL_HDC_TYPE_RDMA_V2) {
+        struct hal_query_devpid qi;
+        memset(&qi, 0, sizeof qi);
+        qi.hostpid = getpid();
+        qi.devid = logic_id;
+        qi.proc_type = HAL_PROC_TYPE_HCCP;
+        pid_t dev_pid = 0;
+        if (hal_query_devpid(qi, &dev_pid) != 0) {
+            hal_session_teardown();
+            return hal_conv(-EPERM);
+        }
+        ret = hal_session_connect_ex(0, (int)logic_id, (int)dev_pid, hal_client, &hal_session);
+    } else {
+        ret = hal_session_connect(0, (int)logic_id, hal_client, &hal_session);
+    }
+    if (ret != 0 || hal_session == NULL) {
+        hal_session_teardown();
+        return hal_conv(-EPERM);
+    }
+    (void)hal_session_set_ref(hal_session);
+    struct hal_process_sign sign;
+    memset(&sign, 0, sizeof sign);
+    if (hal_process_sign_fn(&sign) != 0) {
+        hal_session_teardown();
+        return hal_conv(-EPERM);
+    }
+    union hal_op_set_pid op;
+    memset(&op, 0, sizeof op);
+    op.tx.phy_id = rdev.phy_id;
+    op.tx.pid = (int)sign.tgid;
+    memcpy(op.tx.pid_sign, sign.sign, sizeof op.tx.pid_sign);
+    ret = hal_rpc(HAL_OP_SET_PID, &op, sizeof op);
+    if (ret != 0) {
+        hal_session_teardown();
+        return hal_conv(ret);
+    }
+    hal_rdev = rdev;
+    *handle = &hal_rdev; /* opaque, non-NULL marker */
+    return 0;
+}
+
+/* Listen on the rdev address: the device side owns the port, so a stale
+ * listener blocks the next start with EADDRINUSE (see ctrl_close). */
+static int hal_ras_listen_start(hccp_listen_t conn[], unsigned int num)
+{
+    if (conn == NULL || num == 0 || num > HAL_MAX_SOCKETS || conn[0].handle == NULL)
+        return hal_conv(-EINVAL);
+    union hal_op_listen *op = calloc(1, sizeof *op);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    /* hccp leaves the union-level phyId at 0: the device reads only the
+     * per-conn fields (and num, after clearing the compat bit). */
+    op->tx.num = num;
+    for (unsigned int i = 0; i < num; ++i) {
+        op->tx.conn[i].phy_id = hal_rdev.phy_id;
+        op->tx.conn[i].family = hal_rdev.family;
+        op->tx.conn[i].local_ip = hal_rdev.local_ip;
+        op->tx.conn[i].port = conn[i].port;
+    }
+    if (hal_iface_version(HAL_OP_LISTEN_START) >= 2)
+        op->tx.num |= 1U << 31; /* USE_PORT compat bit */
+    int ret = hal_rpc(HAL_OP_LISTEN_START, op, sizeof *op);
+    if (ret == 0)
+        for (unsigned int i = 0; i < num; ++i) {
+            /* RaGetSocketListenResult: phase/err/port come back (port may
+             * be reassigned by the device side); rdev fields stay ours. */
+            conn[i].phase = op->rx.conn[i].phase;
+            conn[i].err = op->rx.conn[i].err;
+            conn[i].port = op->rx.conn[i].port;
+        }
+    free(op);
+    return hal_conv(ret);
+}
+
+static int hal_ras_listen_stop(hccp_listen_t conn[], unsigned int num)
+{
+    if (conn == NULL || num == 0 || num > HAL_MAX_SOCKETS || conn[0].handle == NULL)
+        return hal_conv(-EINVAL);
+    union hal_op_listen *op = calloc(1, sizeof *op);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    /* Same shape as LISTEN_START (hccp leaves the union-level phyId 0). */
+    op->tx.num = num;
+    for (unsigned int i = 0; i < num; ++i) {
+        op->tx.conn[i].phy_id = hal_rdev.phy_id;
+        op->tx.conn[i].family = hal_rdev.family;
+        op->tx.conn[i].local_ip = hal_rdev.local_ip;
+        op->tx.conn[i].port = conn[i].port;
+    }
+    if (hal_iface_version(HAL_OP_LISTEN_STOP) >= 2)
+        op->tx.num |= 1U << 31;
+    int ret = hal_rpc(HAL_OP_LISTEN_STOP, op, sizeof *op);
+    free(op);
+    return hal_conv(ret);
+}
+
+/* Server-role socket query: fd 0 means "not known yet"; the device matches
+ * by phy_id + local address + tag. conn[i].fd carries the device fd as an
+ * intptr for our own send/recv/close calls. */
+static int hal_ras_get(unsigned int role, hccp_sockinfo_t conn[], unsigned int num,
+                       unsigned int *connected)
+{
+    if (conn == NULL || connected == NULL || num == 0 || num > HAL_MAX_SOCKETS)
+        return hal_conv(-EINVAL);
+    union hal_op_sockinfo *op = calloc(1, sizeof *op);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    op->tx.num = num;
+    op->tx.role = role;
+    for (unsigned int i = 0; i < num; ++i) {
+        op->tx.conn[i].phy_id = hal_rdev.phy_id;
+        op->tx.conn[i].family = hal_rdev.family;
+        op->tx.conn[i].local_ip = hal_rdev.local_ip;
+        op->tx.conn[i].remote_ip = conn[i].remote_ip;
+        memcpy(op->tx.conn[i].tag, conn[i].tag, HCCP_TAG_SIZE);
+    }
+    int ret = hal_rpc(HAL_OP_GET_SOCKET, op, sizeof *op);
+    if (ret != 0) {
+        free(op);
+        *connected = 0;
+        return hal_conv(ret);
+    }
+    const int n = op->rx.num;
+    for (unsigned int i = 0; i < num; ++i) {
+        conn[i].fd = (void *)(intptr_t)op->rx.conn[i].fd;
+        conn[i].remote_ip = op->rx.conn[i].remote_ip;
+        conn[i].status = op->rx.conn[i].status;
+    }
+    free(op);
+    if (n < 0) {
+        *connected = 0;
+        return hal_conv(n);
+    }
+    *connected = (unsigned int)n;
+    return 0;
+}
+
+static int hal_ras_send(const void *fd, const void *data, unsigned long long size,
+                        unsigned long long *sent)
+{
+    if (fd == NULL || data == NULL || sent == NULL || size == 0)
+        return hal_conv(-EINVAL);
+    if (size > HAL_SEND_MAX)
+        size = HAL_SEND_MAX;
+    union hal_op_send *op = calloc(1, sizeof *op);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    op->tx.fd = (unsigned int)(intptr_t)fd;
+    op->tx.send_size = size;
+    memcpy(op->tx.data, data, (size_t)size);
+    int ret = hal_rpc(HAL_OP_SOCKET_SEND, op, sizeof *op);
+    int raw = ret;
+    if (ret == 0) {
+        /* public-layer mapping: >0 bytes sent, ==0 peer closed, <0 errno */
+        raw = (int)op->rx.real_size;
+        if (raw > 0) {
+            *sent = op->rx.real_size;
+            free(op);
+            return 0;
+        }
+        if (raw == 0)
+            raw = -261; /* ESOCKCLOSED */
+    }
+    free(op);
+    *sent = 0;
+    return hal_conv(raw);
+}
+
+static int hal_ras_recv(const void *fd, void *data, unsigned long long size,
+                        unsigned long long *got)
+{
+    if (fd == NULL || data == NULL || got == NULL || size == 0)
+        return hal_conv(-EINVAL);
+    if (size > HAL_SEND_MAX)
+        size = HAL_SEND_MAX;
+    const unsigned int payload = (unsigned int)sizeof(union hal_op_recv) + (unsigned int)size;
+    union hal_op_recv *op = calloc(1, payload);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    op->tx.fd = (unsigned int)(intptr_t)fd;
+    op->tx.recv_size = size;
+    int ret = hal_rpc(HAL_OP_SOCKET_RECV, op, payload);
+    int raw = ret;
+    if (ret == 0) {
+        /* public-layer mapping: >0 bytes received, ==0 peer closed, <0 errno */
+        raw = (int)op->rx.real_size;
+        if (raw > 0) {
+            memcpy(data, (char *)op + sizeof *op, (size_t)raw);
+            *got = op->rx.real_size;
+            free(op);
+            return 0;
+        }
+        if (raw == 0)
+            raw = -261; /* ESOCKCLOSED */
+    }
+    free(op);
+    *got = 0;
+    return hal_conv(raw);
+}
+
+static int hal_ras_close(hccp_close_t conn[], unsigned int num)
+{
+    if (conn == NULL || num == 0 || num > HAL_MAX_SOCKETS || conn[0].fd == NULL)
+        return hal_conv(-EINVAL);
+    union hal_op_close *op = calloc(1, sizeof *op);
+    if (op == NULL)
+        return hal_conv(-ENOMEM);
+    op->tx.num = num;
+    for (unsigned int i = 0; i < num; ++i) {
+        op->tx.conn[i].phy_id = hal_rdev.phy_id;
+        op->tx.conn[i].close_fd = (int)(intptr_t)conn[i].fd;
+    }
+    /* disuse_linger is always 0 in our teardown, so the compat bit (31)
+     * stays clear and close waits out the default linger. */
+    int ret = hal_rpc(HAL_OP_SOCKET_CLOSE, op, sizeof *op);
+    free(op);
+    return hal_conv(ret);
+}
+
+/* RaSocketDeinit + RaDeinit in one: socket deinit RPC (best effort), HDC
+ * session-close RPC, then the driver-side session/client teardown. */
+static int hal_ras_deinit(void *handle)
+{
+    (void)handle;
+    if (hal_session == NULL)
+        return 0;
+    union hal_op_deinit deinit;
+    memset(&deinit, 0, sizeof deinit);
+    deinit.tx.rdev = hal_rdev;
+    (void)hal_rpc(HAL_OP_SOCKET_DEINIT, &deinit, sizeof deinit);
+    union hal_op_hdc_close hc;
+    memset(&hc, 0, sizeof hc);
+    hc.tx.phy_id = hal_rdev.phy_id;
+    (void)hal_rpc(HAL_OP_HDC_SESSION_CLOSE, &hc, sizeof hc);
+    hal_session_teardown();
+    return 0;
+}
+
+/* dlopen libascend_hal.so (ldconfig/LD_LIBRARY_PATH, then the driver tree)
+ * and bind the HAL RPC backend to the shared g_ras_* function pointers. */
+static int hal_provider_bind(void)
+{
+    void *lib = dlopen("libascend_hal.so", RTLD_NOW | RTLD_GLOBAL);
+    char found[PATH_MAX];
+    found[0] = '\0';
+    if (lib != NULL) {
+        snprintf(found, sizeof found, "libascend_hal.so");
+    } else {
+        char best[PATH_MAX];
+        best[0] = '\0';
+        int best_rank = 0;
+        scan_dir_ranked(HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, hal_lib_rank, best, &best_rank);
+        if (best_rank > 0) {
+            lib = dlopen(best, RTLD_NOW | RTLD_GLOBAL);
+            if (lib != NULL)
+                snprintf(found, sizeof found, "%s", best);
+            else
+                fprintf(stderr, "dlopen(%s) failed: %s\n", best, dlerror());
+        }
+    }
+    if (lib == NULL)
+        return 0;
+    struct { void **slot; const char *name; int optional; } syms[] = {
+        {(void **)&hal_client_create, "drvHdcClientCreate", 0},
+        {(void **)&hal_client_destroy, "drvHdcClientDestroy", 0},
+        {(void **)&hal_session_connect, "drvHdcSessionConnect", 0},
+        {(void **)&hal_session_close, "drvHdcSessionClose", 0},
+        {(void **)&hal_alloc_msg, "drvHdcAllocMsg", 0},
+        {(void **)&hal_free_msg, "drvHdcFreeMsg", 0},
+        {(void **)&hal_reuse_msg, "drvHdcReuseMsg", 0},
+        {(void **)&hal_add_msg_buffer, "drvHdcAddMsgBuffer", 0},
+        {(void **)&hal_get_msg_buffer, "drvHdcGetMsgBuffer", 0},
+        {(void **)&hal_hdc_recv, "halHdcRecv", 0},
+        {(void **)&hal_hdc_send, "halHdcSend", 0},
+        {(void **)&hal_session_set_ref, "drvHdcSetSessionReference", 0},
+        {(void **)&hal_index_by_phyid, "drvDeviceGetIndexByPhyId", 0},
+        {(void **)&hal_process_sign_fn, "drvGetProcessSign", 0},
+        {(void **)&hal_bare_tgid, "drvDeviceGetBareTgid", 0},
+        /* V2-only and weak-exported on older drivers: resolved leniently
+         * like hccp's DlHalApiInit and checked where they are used. */
+        {(void **)&hal_session_connect_ex, "halHdcSessionConnectEx", 1},
+        {(void **)&hal_query_devpid, "halQueryDevpid", 1},
+    };
+    for (size_t i = 0; i < sizeof syms / sizeof syms[0]; ++i) {
+        *syms[i].slot = dlsym(lib, syms[i].name);
+        if (*syms[i].slot == NULL && !syms[i].optional) {
+            fprintf(stderr, "%s is missing %s\n", found, syms[i].name);
+            return 0;
+        }
+    }
+    const char *type_env = getenv("UMC_HDC_TYPE");
+    if (type_env != NULL && *type_env != '\0') {
+        if (strcmp(type_env, "18") == 0) {
+            if (hal_session_connect_ex == NULL || hal_query_devpid == NULL) {
+                fprintf(stderr, "%s lacks halHdcSessionConnectEx/halQueryDevpid"
+                                " (hdcType 18 needs them); using 6\n", found);
+            } else {
+                hal_hdc_type = HAL_HDC_TYPE_RDMA_V2;
+            }
+        } else if (strcmp(type_env, "6") != 0) {
+            fprintf(stderr, "UMC_HDC_TYPE must be 6 or 18, got '%s'; using 6\n", type_env);
+        }
+    }
+    snprintf(g_hccp_path, sizeof g_hccp_path, "%s", found);
+    g_ras_init = hal_ras_init;
+    g_ras_listen = hal_ras_listen_start;
+    g_ras_get = hal_ras_get;
+    g_ras_send = hal_ras_send;
+    g_ras_recv = hal_ras_recv;
+    g_ras_close = hal_ras_close;
+    g_ras_deinit = hal_ras_deinit;
+    g_ras_listen_stop = hal_ras_listen_stop;
+    return 1;
+}
+/* Bind the RaSocket control plane (provider tiers, see the header comment)
+ * and start the listener. UMC_PHY_ID selects the Ascend device index whose
+ * namespace owns BIND_IP (the NPU side passes the same index to ub_init as
+ * phy_id); the URMA device name is a separate numbering domain and cannot
+ * supply it. */
 static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_ip) {
     (void)device_name;
+    int backend = 0; /* 1 = RA library dlopen, 2 = HAL-direct RPC */
     void *lib = load_ras_provider();
-    if (!lib) {
-        fprintf(stderr,
-                "No RaSocket provider found: the control plane needs libra.so\n"
-                "(shipped with the Ascend driver/CANN; what HCCL and shmem use)\n"
-                "or libhccp.so (the hcomm build; same ABI).\n"
-                "Tried: %s override, dlopen sonames (ldconfig/LD_LIBRARY_PATH),\n"
-                "scan of %s (depth %d).\n"
-                "Fix: copy libra.so from a node that has the Ascend driver into\n"
-                "the package lib/ dir next to this binary, or set %s=/path/libra.so;\n"
-                "IP-reachable fabrics can use UMC_OOB_MODE=tcp instead.\n",
-                HCCP_LIB_ENV, HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, HCCP_LIB_ENV);
-        return 0;
+    if (lib != NULL) {
+        fn_ras_init_t init = (fn_ras_init_t)ras_dlsym(lib, "RaSocketInit", "ra_socket_init");
+        fn_ras_listen_t ras_listen = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStart", "ra_socket_listen_start");
+        g_ras_get = (fn_ras_get_t)ras_dlsym(lib, "RaGetSockets", "ra_get_sockets");
+        g_ras_send = (fn_ras_send_t)ras_dlsym(lib, "RaSocketSend", "ra_socket_send");
+        g_ras_recv = (fn_ras_recv_t)ras_dlsym(lib, "RaSocketRecv", "ra_socket_recv");
+        g_ras_close = (fn_ras_close_t)ras_dlsym(lib, "RaSocketBatchClose", "ra_socket_batch_close");
+        g_ras_deinit = (fn_ras_deinit_t)ras_dlsym(lib, "RaSocketDeinit", "ra_socket_deinit");
+        g_ras_listen_stop = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStop", "ra_socket_listen_stop");
+        if (init && ras_listen && g_ras_get && g_ras_send && g_ras_recv && g_ras_close && g_ras_deinit) {
+            g_ras_init = init;
+            g_ras_listen = ras_listen;
+            backend = 1;
+        } else {
+            fprintf(stderr, "%s loaded but lacks RaSocket symbols (tried v1/v2 names);"
+                            " falling back to the HAL backend\n",
+                    g_hccp_path);
+        }
     }
-    fn_ras_init_t init = (fn_ras_init_t)ras_dlsym(lib, "RaSocketInit", "ra_socket_init");
-    fn_ras_listen_t ras_listen = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStart", "ra_socket_listen_start");
-    g_ras_get = (fn_ras_get_t)ras_dlsym(lib, "RaGetSockets", "ra_get_sockets");
-    g_ras_send = (fn_ras_send_t)ras_dlsym(lib, "RaSocketSend", "ra_socket_send");
-    g_ras_recv = (fn_ras_recv_t)ras_dlsym(lib, "RaSocketRecv", "ra_socket_recv");
-    g_ras_close = (fn_ras_close_t)ras_dlsym(lib, "RaSocketBatchClose", "ra_socket_batch_close");
-    g_ras_deinit = (fn_ras_deinit_t)ras_dlsym(lib, "RaSocketDeinit", "ra_socket_deinit");
-    g_ras_listen_stop = (fn_ras_listen_t)ras_dlsym(lib, "RaSocketListenStop", "ra_socket_listen_stop");
-    if (!init || !ras_listen || !g_ras_get || !g_ras_send || !g_ras_recv || !g_ras_close || !g_ras_deinit) {
-        fprintf(stderr, "%s is missing required RaSocket symbols (tried v1/v2 names)\n",
-                g_hccp_path);
+    if (backend == 0 && hal_provider_bind() != 0)
+        backend = 2;
+    if (backend == 0) {
+        fprintf(stderr,
+                "No RaSocket provider found. Tried, in order:\n"
+                "  1. %s override; dlopen sonames libra.so/libhccp.so\n"
+                "     (ldconfig/LD_LIBRARY_PATH); scan of %s (depth %d)\n"
+                "  2. libascend_hal.so (dlopen + the same driver-tree scan)\n"
+                "     for the HAL-direct RPC backend\n"
+                "Fix: the run host needs the Ascend driver (it ships\n"
+                "libascend_hal.so for the HAL backend), or a copy of libra.so\n"
+                "next to the binary / via %s. IP-reachable fabrics can use\n"
+                "UMC_OOB_MODE=tcp instead.\n",
+                HCCP_LIB_ENV, HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, HCCP_LIB_ENV);
         return 0;
     }
     const char *phy_env = getenv("UMC_PHY_ID");
@@ -322,7 +973,7 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
     }
     rdev.family = family;
     rdev.local_ip = *bind_ip;
-    if (init(HCCP_NETWORK_OFFLINE, rdev, &g_ras) != 0 || !g_ras) {
+    if (g_ras_init(HCCP_NETWORK_OFFLINE, rdev, &g_ras) != 0 || !g_ras) {
         fprintf(stderr, "RaSocketInit failed (phy_id=%u family=%d)\n", rdev.phy_id, rdev.family);
         return 0;
     }
@@ -330,7 +981,7 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
     memset(&linfo, 0, sizeof linfo);
     linfo.handle = g_ras;
     linfo.port = ctrl_port;
-    const int ret = ras_listen(&linfo, 1);
+    const int ret = g_ras_listen(&linfo, 1);
     if (ret != 0 || linfo.phase != HCCP_LISTEN_OK) {
         fprintf(stderr, "RaSocketListenStart failed ret=%d phase=%u err=%u port=%u "
                         "(EADDRINUSE: a stale server still owns this port on the device)\n",
@@ -339,8 +990,10 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
         g_ras = NULL;
         return 0;
     }
-    fprintf(stderr, "RaSocket control plane: lib=%s port=%u tag=%s phy_id=%u mode=OFFLINE\n",
-            g_hccp_path[0] ? g_hccp_path : "?", ctrl_port, RAS_TAG, rdev.phy_id);
+    fprintf(stderr, "RaSocket control plane: lib=%s backend=%s port=%u tag=%s phy_id=%u mode=OFFLINE\n",
+            g_hccp_path[0] ? g_hccp_path : "?",
+            backend == 2 ? "hal-rpc" : "ra-lib",
+            ctrl_port, RAS_TAG, rdev.phy_id);
     return 1;
 }
 static int tcp_setup(const hccp_ip_t *bind_ip) {
