@@ -243,9 +243,11 @@ static void scan_dir_ranked(const char *dir, int depth, int (*rank)(const char *
         }
         if (!S_ISREG(st.st_mode))
             continue;
-        const int rank = rank(ent->d_name);
-        if (rank > *best_rank) {
-            *best_rank = rank;
+        /* Local named 'score': the callback parameter is itself 'rank',
+         * and a same-block redeclaration would shadow it mid-initializer. */
+        const int score = rank(ent->d_name);
+        if (score > *best_rank) {
+            *best_rank = score;
             memcpy(best, path, strlen(path) + 1);
         }
     }
