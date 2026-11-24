@@ -1,0 +1,6 @@
+# Normalize repo text files to LF on checkout regardless of the platform's
+# core.autocrlf: the build scripts and benchmarks are executed on Linux
+# hosts reached via archives copied from Windows clones, where CRLF
+# checkouts break bash ("\\r command not found") before anything runs.
+# git archive output follows these attributes too.
+* text=auto eol=lf
