@@ -18,6 +18,7 @@ LIBHCCP_CANDIDATES = (
     "libhccp.so",
     "libhccp.so.1",
     "libhccp.so.0",
+    "/usr/local/Ascend/ascend-toolkit/latest/lib64/libra.so",
     "/usr/local/Ascend/driver/lib64/libra.so",
     "/usr/local/Ascend/driver/lib64/libhccp.so",
     "/usr/local/Ascend/driver/lib64/libhccp.so.1",
@@ -69,11 +70,13 @@ def _scan_driver_tree(root, max_depth):
 def libhccp_candidates():
     """RaSocket provider load targets in the same order host_server.c uses.
 
-    The provider is libra.so (shipped with the Ascend driver/CANN — the
-    production path HCCL and shmem dlopen, present on this fabric) or
-    libhccp.so (the hcomm build; same ABI). An explicit UMC_HCCP_LIB
-    override is the whole list: a failing override is a hard error, never
-    silently skipped."""
+    The provider is libra.so (CANN ships it in its lib64 — the NPU side
+    has CANN, and the production path HCCL/shmem dlopens the same library)
+    or libhccp.so (the hcomm build; same ABI). The client-side HAL-direct
+    fallback that host_server.c carries is deliberately NOT mirrored: the
+    client runs where CANN exists, so libra always resolves. An explicit
+    UMC_HCCP_LIB override is the whole list: a failing override is a hard
+    error, never silently skipped."""
     override = os.environ.get(LIBHCCP_ENV, "")
     if override:
         return [override]
@@ -153,8 +156,8 @@ class RaSocketControl:
                     "override is a hard error, no fallback was attempted"
                 )
             raise RuntimeError(
-                "No RaSocket provider found (libra.so from the Ascend "
-                "driver/CANN, or libhccp.so with the same ABI); set "
+                "No RaSocket provider found (libra.so from CANN's lib64, or"
+                " libhccp.so with the same ABI); set "
                 f"{LIBHCCP_ENV}=/path/libra.so to override; tried: "
                 + ", ".join(tried)
             )
