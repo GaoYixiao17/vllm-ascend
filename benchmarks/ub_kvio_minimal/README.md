@@ -48,13 +48,18 @@ fabric carries no host-level IPv4 routing, `UMC_OOB_MODE=tcp` (client
 `--oob-mode tcp`, both ends host TCP) remains the IP-reachable-lab fallback;
 the launcher skips the RaSocket provider search in both TCP modes.
 
-**BIND_IP on pure-CPU UB hosts**: pass the fabric-facing NIC's real IPv4
-(`ip -4 addr`), not the EID text. Their EIDs often carry a fabric logical
-node id (255.x.x.x style) in the low 32 bits, which is not assigned to any
-interface and fails to bind; the data plane resolves its EID from the URMA
-device name regardless. The NPU client's `--server-ip` must pass the same
-real IPv4 in these modes. EID text as BIND_IP remains the form for A5-class
-hosts whose EIDs embed a routable IPv4.
+**BIND_IP on pure-CPU UB hosts — bind `::`** (production parity with
+kv_hash_staged_server's `--bind ::`): one dual-stack wildcard listener
+accepts connections addressed to any local IPv4/IPv6 address, so the server
+never needs to know its own fabric IP and the "EID low 32 bits is a fabric
+node id (255.x.x.x) that cannot be bound" failure class cannot occur.
+`IPV6_V6ONLY` is explicitly disabled per socket, which also neutralizes a
+`net.ipv6.bindv6only=1` sysctl that would otherwise silently drop IPv4
+peers. The NPU client's `--server-ip` then carries whichever server
+address is routable from the device namespace (usually the fabric NIC's
+real IPv4; EID text only on hosts whose EIDs embed a routable IPv4).
+Concrete-IPv4 BIND_IP also still works; EID text remains the form for
+A5-class RaSocket servers, where it doubles as the rdev local_ip.
 
 The RaSocket API lives in two same-ABI provider libraries: **`libra.so`** —
 the RA library shipped with CANN (the NPU side has it; production stacks

@@ -151,6 +151,7 @@ static unsigned int ctrl_port;
 static int ctrl_family;
 static int g_tcp_listen = -1;
 static int g_ras_wire;          /* UMC_OOB_MODE=ras_tcp: drain the RaSocket frame */
+static int g_bind_any;          /* BIND_IP ::/any/*: wildcard, production style */
 static void ctrl_close(void) {
     if (g_tcp) { fclose(g_tcp); g_tcp = NULL; return; }
     if (g_ras && g_ras_listen_stop) {
@@ -1010,7 +1011,51 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
             ctrl_port, RAS_TAG, rdev.phy_id);
     return 1;
 }
+/* Production-style wildcard bind (kv_hash_staged_server --bind ::): one
+ * AF_INET6 any-socket with IPV6_V6ONLY explicitly disabled, so a single
+ * listener accepts connections addressed to any local IPv6 *and* any IPv4
+ * (mapped) address. Forcing V6ONLY=0 per socket instead of relying on the
+ * net.ipv6.bindv6only default (usually 0 but host-configurable) keeps IPv4
+ * peers connectable even on hosts where the sysctl was set to 1. The client
+ * decides which of this host's addresses to dial, so the server never has
+ * to know its own fabric IP — the whole class of "embedded node id is not
+ * bindable" failures cannot occur. */
+static int tcp_setup_any(void) {
+    const int zero = 0, one = 1;
+    struct sockaddr_in6 any;
+    memset(&any, 0, sizeof any);
+    any.sin6_family = AF_INET6;
+    any.sin6_addr = in6addr_any;
+    any.sin6_port = htons((unsigned short)ctrl_port);
+    g_tcp_listen = socket(AF_INET6, SOCK_STREAM, 0);
+    if (g_tcp_listen >= 0 &&
+        setsockopt(g_tcp_listen, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero) == 0 &&
+        setsockopt(g_tcp_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0 &&
+        bind(g_tcp_listen, (struct sockaddr *)&any, sizeof any) == 0 &&
+        listen(g_tcp_listen, 1) == 0) {
+        fprintf(stderr, "Control plane binds :: (dual-stack wildcard; "
+                "clients dial any routable local IPv4/IPv6)\n");
+        return 1;
+    }
+    if (g_tcp_listen >= 0) {
+        perror("bind");
+        close(g_tcp_listen);
+        g_tcp_listen = -1;
+    }
+    return 0;
+}
 static int tcp_setup(const hccp_ip_t *bind_ip) {
+    if (g_bind_any && tcp_setup_any()) return 1;
+    /* No IPv6 in the kernel (or the wildcard bind failed): an IPv4 wildcard
+     * still accepts every local IPv4 address, which covers the fabric NIC. */
+    if (g_bind_any) {
+        fprintf(stderr, "falling back to an IPv4 wildcard bind\n");
+        hccp_ip_t any4;
+        memset(&any4, 0, sizeof any4);
+        any4.v4.s_addr = htonl(INADDR_ANY);
+        bind_ip = &any4;
+        ctrl_family = AF_INET;
+    }
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
@@ -1038,13 +1083,14 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
     if (bind(g_tcp_listen, (struct sockaddr *)&addr, sizeof addr) != 0) {
         perror("bind");
         /* EID text whose low 32 bits are a fabric logical node id (255.x.x.x
-         * style) rather than a NIC IPv4 cannot be bound: pass the UB-attached
-         * NIC's real IPv4 as BIND_IP in that case. */
+         * style) rather than a NIC IPv4 cannot be bound: bind the wildcard
+         * (::) instead, or pass the UB-attached NIC's real IPv4. */
         if (ctrl_family == AF_INET6) {
             fprintf(stderr, "BIND_IP was EID text and the embedded IPv4 is not "
-                    "assigned to any local interface. Pass the fabric-facing "
-                    "NIC's real IPv4 (ip -4 addr) as BIND_IP instead; the data "
-                    "plane still resolves its EID from the device name.\n");
+                    "assigned to any local interface. Restart with BIND_IP '::' "
+                    "(wildcard, production style) or the fabric-facing NIC's "
+                    "real IPv4 (ip -4 addr); the data plane still resolves its "
+                    "EID from the device name.\n");
         }
         return 0;
     }
@@ -1170,7 +1216,7 @@ static int parse_peer_eid(urma_eid_t *peer_eid) {
 }
 int main(int argc, char **argv) {
     if (argc != 5 && argc != 6) {
-        fprintf(stderr, "usage: %s DEVICE BIND_IP PORT ENDPOINT_YAML [BYTES]\n", argv[0]);
+        fprintf(stderr, "usage: %s DEVICE {BIND_IP|::|any|*} PORT ENDPOINT_YAML [BYTES]\n", argv[0]);
         return 2;
     }
     size_t cap = DEFAULT_CAP;
@@ -1277,18 +1323,30 @@ int main(int argc, char **argv) {
             return 2;
         }
         ctrl_port = (unsigned int)port;
-        if (inet_pton(AF_INET, argv[2], &bind_ip.v4) == 1) {
+        if (!strcmp(argv[2], "::") || !strcasecmp(argv[2], "any") || !strcmp(argv[2], "*")) {
+            /* Production-parity wildcard bind (kv_hash_staged_server's
+             * --bind ::): the server does not name an address at all; the
+             * client picks whichever of this host's addresses is routable
+             * for it. Only meaningful for the TCP-based control planes. */
+            g_bind_any = 1;
+        } else if (inet_pton(AF_INET, argv[2], &bind_ip.v4) == 1) {
             ctrl_family = AF_INET;
         } else if (inet_pton(AF_INET6, argv[2], &bind_ip.v6) == 1) {
             ctrl_family = AF_INET6;
             /* rdev carries the address for the device-side stack; family stays
              * the address's own family. The device namespace owns this IP. */
         } else {
-            fprintf(stderr, "BIND_IP must be the server's plain IPv4 or its EID text, got '%s'\n", argv[2]);
+            fprintf(stderr, "BIND_IP must be ::/any/*, the server's plain IPv4 or its EID text, got '%s'\n", argv[2]);
             return 2;
         }
     }
     if (!strcmp(oob_mode, "ra_socket")) {
+        if (g_bind_any) {
+            fprintf(stderr, "BIND_IP ::/any/* needs a TCP control plane "
+                    "(UMC_OOB_MODE=ras_tcp or tcp); ra_socket requires the "
+                    "server's real EID as the rdev local_ip\n");
+            return 2;
+        }
         if (!ra_setup(argv[1], ctrl_family, &bind_ip)) return 2;
     } else {
         if (!strcmp(oob_mode, "ras_tcp")) g_ras_wire = 1;
