@@ -285,10 +285,12 @@ if [ "$tier" = "native" ]; then
         cat <<EOF
 
 Next (UB-G wire-bootstrap smoke, no endpoint file copy):
-  pip install $out/kvio_ubc-*.whl
+  pip install --no-deps --no-index --force-reinstall $out/kvio_ubc-*.whl
   python benchmarks/npu_urma_minimal/native_backend_e2e.py \\
       --bootstrap --server <ASU-ipv4> --port 29763
-  (the driver finds libkvio_urma.so and kernel.o in this output directory)
+  (the driver finds libkvio_urma.so and kernel.o in this output directory;
+   offline hosts: rebuild vllm-ascend itself with
+   'pip install --no-deps --no-build-isolation --force-reinstall -e .')
 EOF
     else
         cat <<'EOF'

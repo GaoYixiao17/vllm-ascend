@@ -254,20 +254,30 @@ tier plus the companion wheel — everything lands in `~/kvio-build`:
 
 ```bash
 bash csrc/kvio_urma/build_env.sh --tier native --with-wheel
-python -m pip install --no-deps --force-reinstall ~/kvio-build/kvio_ubc-*.whl
+python -m pip install --no-deps --no-index --force-reinstall ~/kvio-build/kvio_ubc-*.whl
 ```
 
 Wheel rebuilds carry a source-derived version (`0.1.0.g<sha>`), so pip
 upgrades normally; `--force-reinstall` stays as a belt-and-braces
-option. The wheel is only the Python wrapper layer
+option, and `--no-index` keeps the install fully offline. The wheel is
+only the Python wrapper layer
 (`ubc_kv_ops.aiv_init_wire/aiv_attach/local_eid`). The C++ context
 methods they call live in the main `vllm_ascend_C` extension
 (`csrc/attention/dsa_kv_gather/urma_context.cpp`, compiled when
 SOC_VERSION is ascend950), so **rebuild the vllm-ascend package itself
-the way this host originally installed it** (for example
-`pip install --no-build-isolation -e .`) when updating from an older
-source tree — a stale `vllm_ascend_C` fails `--bootstrap` with
-`initialize_wire` missing on the `kvio_ubc.Context` class.
+when updating from an older source tree** — a stale `vllm_ascend_C`
+fails `--bootstrap` with `initialize_wire` missing on the
+`kvio_ubc.Context` class. Keep the rebuild offline too: all
+dependencies (vllm, torch, torch_npu) are already installed, and
+dependency resolution would try to reach the package index:
+
+```bash
+python -m pip install --no-deps --no-build-isolation --force-reinstall -e .
+```
+
+`--force-reinstall` without `--no-deps` re-resolves and re-downloads
+every dependency, which is the usual source of a connect timeout on
+air-gapped hosts.
 
 On the ASU host, build and start the RTP exporter with no client
 identity at all (the smoke needs only `host_server`, not the wheel):
