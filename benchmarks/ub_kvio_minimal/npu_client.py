@@ -406,6 +406,34 @@ def main():
     initialized = False
     control = None
     try:
+        # Control plane first: the client announces its EID so an RTP server
+        # without UMC_PEER_EID can append peer_tp_handle to the endpoint
+        # file; ub_init then consumes a complete file. The announcement is
+        # harmless (one extra line) for CTP servers, which reply OK and
+        # never need the handle.
+        if args.oob_mode == "ra_socket":
+            control = RaSocketControl(args.device, args.local_ip, args.server_ip, args.port)
+        else:
+            control = TcpControl(eid_embedded_ipv4(args.server_ip), args.port)
+
+        def command(text):
+            reply = control.command(text)
+            assert reply == "OK", (text, reply)
+
+        command(f"EID {args.local_ip}")
+        if jetty_tp == "rtp" and "peer_tp_handle" not in endpoint_text:
+            deadline = time.monotonic() + CTRL_IO_TIMEOUT
+            while time.monotonic() < deadline:
+                text = Path(args.endpoints).read_text()
+                if "peer_tp_handle" in text:
+                    endpoint_text = text
+                    print("endpoint file gained peer_tp_handle", flush=True)
+                    break
+                time.sleep(CTRL_POLL_INTERVAL)
+            else:
+                raise RuntimeError(
+                    "endpoint file never gained peer_tp_handle; the RTP server "
+                    "did not complete its export (check its stderr)")
         ok = ub_kv_ops.ub_init(
             local_ip=args.local_ip, remote_ips=[args.server_ip], port=args.port,
             qp_num=args.qp_num, phy_id=args.device, stripe_count=256,
@@ -418,15 +446,6 @@ def main():
         snapshot = ub_kv_ops.ub_get_resource_snapshot()
         print("RESOURCE", snapshot, flush=True)
         result["resource_snapshot"] = str(snapshot)
-        if args.oob_mode == "ra_socket":
-            control = RaSocketControl(args.device, args.local_ip, args.server_ip, args.port)
-        else:
-            control = TcpControl(eid_embedded_ipv4(args.server_ip), args.port)
-
-        def command(text):
-            reply = control.command(text)
-            assert reply == "OK", (text, reply)
-
         def pattern(n, seed):
             return torch.tensor([
                 ((i * 73 + (i >> 8) * 19 + seed * 31) ^ ((i >> 3) + seed)) & 255

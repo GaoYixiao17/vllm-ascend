@@ -61,13 +61,15 @@ wins — the usual pure-CPU UB host case), `UMC_OOB_MODE` defaults to
 every local address. `UMC_JETTY_TP` also auto-defaults to `rtp` on
 pure-CPU UB hosts (their only deployment shape is cross-switch UB-G; the
 reference ASU server defaults the same way) — set `UMC_JETTY_TP=ctp` to
-override. RTP additionally needs `UMC_PEER_EID=<client EID>` so the
-endpoint file carries `peer_tp_handle`; the server warns at startup when
-it is missing. The client side needs no matching flag: an unset
-`--jetty-tp` follows the endpoint file's `transport:` field, and an
-explicit value that contradicts it is rejected with guidance instead of
-the silent empty-CQ hang a mismatched pair produces. Explicit values
-still override each default.
+override. No server-side client knowledge is required anywhere: the
+endpoint file's `peer_tp_handle` is appended at runtime after the
+connected client announces its EID over the control plane
+(`UMC_PEER_EID` remains an optional shortcut for file-copy deployments
+that want a complete file before any client exists). The client side
+needs no matching flag: an unset `--jetty-tp` follows the endpoint file's
+`transport:` field, and an explicit value that contradicts it is rejected
+with guidance instead of the silent empty-CQ hang a mismatched pair
+produces. Explicit values still override each default.
 
 **BIND_IP `::`** is production parity with kv_hash_staged_server's
 `--bind ::`: one dual-stack wildcard listener accepts connections addressed
@@ -165,19 +167,22 @@ native artifacts; `bash benchmarks/ub_kvio_minimal/package_server.sh` bundles
 it with the URMA and RaSocket provider (libra.so/libhccp.so) closures for
 deployment without a compiler.
 
-For the UB-G (cross-switch, RTP) variant the server must be started with the
-transport switch and the client's EID so it can publish its server-to-client
-TP handle into the endpoint file. EID text, `::ffff:`-mapped text and plain
-IPv4 are all accepted.
+For the UB-G (cross-switch, RTP) variant the transport switch is all a
+server needs — no client EID. The client announces its EID over the
+control plane right after connecting, and the server appends
+`peer_tp_handle` to the endpoint file at that moment (copy the file into
+the NPU container after the client has connected at least once, or use
+`UMC_PEER_EID=<client-eid>` to have the complete file from startup for
+file-copy deployments). EID text, `::ffff:`-mapped text and plain IPv4
+are all accepted.
 
 ```bash
-UMC_JETTY_TP=rtp UMC_PEER_EID=<client-eid> \
+UMC_JETTY_TP=rtp \
     ./host_server udmac0d1e2 0000:0000:0048:0a80:0010:0000:0a64:0a0a 29761 endpoint.yaml
 ```
 
-Wait for `READY`. Copy the newly generated `endpoint.yaml` into the NPU
-container while this server remains running. Registrations and jetty IDs are
-valid only for that live process; regenerate and copy the file on every run.
+Wait for `READY`. Registrations and jetty IDs are valid only for that
+live process; regenerate and copy the file on every run.
 
 Inside the NPU container (addresses are EID text; `--device` doubles as the
 RaSocket phy_id):

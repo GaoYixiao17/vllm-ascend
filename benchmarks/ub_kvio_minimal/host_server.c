@@ -1229,6 +1229,24 @@ static int parse_peer_eid(urma_eid_t *peer_eid) {
     }
     return 1;
 }
+/* Runtime-learned peer EID and the deferred peer_tp_handle append: RTP needs
+ * a peer-directed transport point, which by definition cannot exist before
+ * the client does. The endpoint file gains peer_tp_handle lazily, from
+ * UMC_PEER_EID at startup or from the connected client's self-announcement,
+ * so the server never has to pre-configure the client. */
+static urma_eid_t g_peer_eid;
+static int peer_eid_known;
+static int peer_tp_handle_pending;
+static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
+                           urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
+    const uint64_t handle = lookup_tp(ctx, jetty, peer_eid);
+    FILE *f = fopen(yaml_path, "a");
+    CHECK(f);
+    fprintf(f, "    peer_tp_handle: %llu\n", (unsigned long long)handle);
+    CHECK(fclose(f) == 0);
+    fprintf(stderr, "peer_tp_handle=%llu appended to %s\n",
+            (unsigned long long)handle, yaml_path);
+}
 int main(int argc, char **argv) {
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "usage: %s DEVICE {BIND_IP|::|any|*} PORT ENDPOINT_YAML [BYTES]\n", argv[0]);
@@ -1244,14 +1262,12 @@ int main(int argc, char **argv) {
     }
     setbuf(stdout, NULL);
     const int rtp = use_rtp(argv[1]);
-    if (rtp && !getenv("UMC_PEER_EID")) {
-        /* The RTP export publishes the server-to-client TP handle from
-         * UMC_PEER_EID; without it the endpoint file carries none and the
-         * client's import fails with an opaque EINVAL. Warn now, not there. */
-        fprintf(stderr, "WARNING: UMC_JETTY_TP=rtp without UMC_PEER_EID: the "
-                "endpoint file will carry no peer_tp_handle and the NPU "
-                "client's import will fail. Set UMC_PEER_EID=<client EID>.\n");
-    }
+    /* UMC_PEER_EID is optional everywhere now: with it the RTP endpoint file
+     * carries peer_tp_handle from the start (file-copy deployments); without
+     * it the handle is appended at runtime once the connected client
+     * announces its EID, so a server that does not know its clients still
+     * exports a complete file. */
+    peer_eid_known = parse_peer_eid(&g_peer_eid);
     urma_init_attr_t init = {0}; CHECK(urma_init(&init) == 0);
     urma_device_t *dev = urma_get_device_by_name(argv[1]);
     if (dev == NULL) {
@@ -1310,18 +1326,22 @@ int main(int argc, char **argv) {
     fprintf(f, "\n        segs:\n          - seg_id: 0\n            mem_key:\n              size: %u\n              value: ", exported_size);
     hex(f, exported, exported_size, 128);
     fprintf(f, "\n            remote_addr: %" PRIu64 "\n            remote_size: %zu\n", (uint64_t)(uintptr_t)buf, cap);
-    if (rtp) {
-        urma_eid_t peer_eid;
-        if (parse_peer_eid(&peer_eid)) {
-            /* OOB phase 2, persisted for file-copy deployments: the NPU
-             * client imports with this as peer_tp_handle. Zero is rejected
-             * by the client for RTP, so fail loudly instead of exporting a
-             * silent CTP-style value. */
-            const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
-            fprintf(f, "    peer_tp_handle: %llu\n", (unsigned long long)handle);
-        }
-    }
+    /* The RTP peer_tp_handle is a peer-directed fact: the server cannot know
+     * it before a client exists. UMC_PEER_EID still works for file-copy
+     * deployments, but the endpoint file gains it lazily — appended after
+     * the connected client announces its EID — so no server-side pre-
+     * configuration is required. CTP exports never carry it. */
+    if (rtp && !peer_eid_known) { peer_tp_handle_pending = 1; }
     CHECK(fclose(f) == 0); urma_put_seg_ctx(exported);
+    /* Append the RTP peer_tp_handle to the endpoint file once the peer EID
+     * is known: at startup from UMC_PEER_EID (file-copy deployments), or at
+     * runtime when the connected client announces itself. The client's copy
+     * of the file becomes complete only after the append, so the smoke flow
+     * re-reads it lazily. */
+    if (peer_tp_handle_pending && peer_eid_known) {
+        append_peer_tp(argv[4], ctx, jetty, &g_peer_eid);
+        peer_tp_handle_pending = 0;
+    }
     /* ---- Bring the control plane up ----
      * BIND_IP is the server's own address: plain IPv4, or fabric EID text
      * (full IPv6-shaped whose low 32 bits embed the device IPv4). RaSocket
@@ -1404,6 +1424,29 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); break; }
+        if (!strncmp(line, "EID ", 4)) {
+            /* Client self-announcement: the server learns its peer lazily,
+             * exactly like the reference server's onPeerConnect callback.
+             * Completing a pending RTP export needs no pre-configuration. */
+            char eid[64];
+            urma_eid_t announced;
+            if (sscanf(line + 4, "%63s", eid) != 1 || urma_str_to_eid(eid, &announced) != 0) {
+                ctrl_sendf("ERROR invalid EID\n"); continue;
+            }
+            if (!peer_eid_known) {
+                g_peer_eid = announced;
+                peer_eid_known = 1;
+                fprintf(stderr, "peer EID announced by client: %s\n", eid);
+            } else if (memcmp(&g_peer_eid, &announced, sizeof g_peer_eid) != 0) {
+                fprintf(stderr, "WARNING: client EID %s differs from the configured peer\n", eid);
+            }
+            if (peer_tp_handle_pending && peer_eid_known) {
+                append_peer_tp(argv[4], ctx, jetty, &g_peer_eid);
+                peer_tp_handle_pending = 0;
+            }
+            ctrl_sendf("OK\n");
+            continue;
+        }
         if (!strncmp(line, "TP ", 3)) {
             /* OOB phase 2: publish this server's RTP transport-point handle
              * towards the client EID. The client passes it as peer_tp_handle
