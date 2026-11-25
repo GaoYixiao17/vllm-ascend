@@ -331,7 +331,11 @@ def main():
     parser.add_argument("--local-ip", required=True)
     parser.add_argument("--server-ip", required=True)
     parser.add_argument("--port", type=int, default=29761)
-    parser.add_argument("--endpoints", required=True)
+    parser.add_argument("--endpoints",
+                        help="Optional server snapshot file; the live control plane "
+                             "(DESC) is the bootstrap source of truth, and an "
+                             "--endpoints file is only read to pre-select the "
+                             "transport type before the server is asked.")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--qp-num", type=int, default=8)
     parser.add_argument("--counts", type=int, nargs="+", default=[1])
@@ -352,28 +356,32 @@ def main():
     args = parser.parse_args()
     # UB-G keeps the Ubc profile and flips only the transport-point type to RTP;
     # nothing normalizes CTP into RTP implicitly, so the choice must be symmetric
-    # on both ends. The server declares its type in the endpoint file
-    # (transport: UB_RTP/UB_CTP); an explicit --jetty-tp or UMC_JETTY_TP env
-    # still overrides, but disagreeing with the file is refused loudly instead
-    # of the silent empty-CQ hang a mismatch otherwise produces.
+    # on both ends. Resolution order: explicit --jetty-tp, UMC_JETTY_TP env, an
+    # optional --endpoints snapshot's transport field, ctp. The DESC handshake
+    # then re-checks the server's live answer and refuses a disagreement loudly
+    # instead of the silent empty-CQ hang a mismatched pair otherwise produces.
     endpoint_tp = None
-    try:
-        endpoint_text = Path(args.endpoints).read_text()
-        m = re.search(r"^\s*transport:\s*UB_(RTP|CTP)\b", endpoint_text, re.M)
-        if m:
-            endpoint_tp = m.group(1).lower()
-    except OSError:
-        pass  # ub_init reports the missing file with full context
+    if args.endpoints:
+        try:
+            endpoint_text = Path(args.endpoints).read_text()
+            m = re.search(r"^\s*transport:\s*UB_(RTP|CTP)\b", endpoint_text, re.M)
+            if m:
+                endpoint_tp = m.group(1).lower()
+        except OSError:
+            pass  # a stale/missing snapshot is fine; DESC is authoritative
     if args.jetty_tp is not None:
         jetty_tp = args.jetty_tp
     elif os.environ.get("UMC_JETTY_TP"):
         jetty_tp = os.environ["UMC_JETTY_TP"]
     else:
         jetty_tp = endpoint_tp or "ctp"
-        print(f"jetty-tp: following endpoint file transport={jetty_tp}", flush=True)
+        if endpoint_tp:
+            print(f"jetty-tp: following endpoint snapshot transport={jetty_tp}", flush=True)
+        else:
+            print("jetty-tp: ctp (pass --jetty-tp or a snapshot to override)", flush=True)
     if endpoint_tp and endpoint_tp != jetty_tp:
         parser.error(
-            f"--jetty-tp {jetty_tp} contradicts the endpoint file's transport "
+            f"--jetty-tp {jetty_tp} contradicts the endpoint snapshot's transport "
             f"UB_{endpoint_tp.upper()}; a mismatched pair hangs with empty CQs. "
             f"Restart the server with UMC_JETTY_TP={jetty_tp} or pass "
             f"--jetty-tp {endpoint_tp}.")
@@ -406,41 +414,75 @@ def main():
     initialized = False
     control = None
     try:
-        # Control plane first: the client announces its EID so an RTP server
-        # without UMC_PEER_EID can append peer_tp_handle to the endpoint
-        # file; ub_init then consumes a complete file. The announcement is
-        # harmless (one extra line) for CTP servers, which reply OK and
-        # never need the handle.
+        # Control plane first: it is the sole source of truth for the data
+        # plane's bootstrap facts (EID, jetty id, qp key, mem key, remote
+        # addr/size, peer TP handle). DESC pulls them straight from the live
+        # server; a YAML written from the reply is only the bridge's required
+        # input format, regenerated per run next to the result file. The
+        # server's own endpoint file remains a human-readable snapshot.
         if args.oob_mode == "ra_socket":
             control = RaSocketControl(args.device, args.local_ip, args.server_ip, args.port)
         else:
             control = TcpControl(eid_embedded_ipv4(args.server_ip), args.port)
 
+        reply = control.command("DESC")
+        fields = reply.split()
+        if len(fields) < 7 or fields[0] != "DESC":
+            raise RuntimeError(f"bad DESC reply: {reply!r}")
+
         def command(text):
             reply = control.command(text)
             assert reply == "OK", (text, reply)
 
+        (server_eid, server_jetty, server_qp, server_key,
+         server_addr, server_size) = fields[1:7]
+        peer_tp_handle = fields[7] if len(fields) > 7 else None
+        if jetty_tp == "rtp":
+            assert peer_tp_handle and int(peer_tp_handle) != 0, (
+                f"RTP data plane needs a nonzero peer_tp_handle, server "
+                f"replied: {reply!r} (CTP server? restart it with "
+                f"UMC_JETTY_TP=rtp)")
+        # Announce ourselves so the server's snapshot file gains the same
+        # peer_tp_handle it just answered with (RTP without UMC_PEER_EID).
         command(f"EID {args.local_ip}")
-        if jetty_tp == "rtp" and "peer_tp_handle" not in endpoint_text:
-            deadline = time.monotonic() + CTRL_IO_TIMEOUT
-            while time.monotonic() < deadline:
-                text = Path(args.endpoints).read_text()
-                if "peer_tp_handle" in text:
-                    endpoint_text = text
-                    print("endpoint file gained peer_tp_handle", flush=True)
-                    break
-                time.sleep(CTRL_POLL_INTERVAL)
-            else:
-                raise RuntimeError(
-                    "endpoint file never gained peer_tp_handle; the RTP server "
-                    "did not complete its export (check its stderr)")
+        # The bridge consumes a YAML path, so the DESC reply is rendered into
+        # that format on a memory filesystem (no disk, no cross-machine copy,
+        # deleted after ub_init): the control plane stays the only source of
+        # truth, and the server-side endpoint file is just a snapshot.
+        generated = Path("/dev/shm") / f"kvio-endpoint-{os.getpid()}.yaml"
+        generated.write_text(
+            "version: 1\n"
+            "cluster:\n"
+            "  protocol: UB_PROTO\n"
+            f"  transport: UB_{jetty_tp.upper()}\n"
+            "  token_policy: NONE\n"
+            "peers:\n"
+            "  - name: host-memory\n"
+            f"    eid: {server_eid}\n"
+            "    net_addr:\n"
+            "      kind: NONE\n"
+            "    jetties:\n"
+            f"      - jetty_id: {server_jetty}\n"
+            "        qp_key:\n"
+            "          size: 32\n"
+            f"          value: {server_qp}\n"
+            "        segs:\n"
+            "          - seg_id: 0\n"
+            "            mem_key:\n"
+            f"              size: {len(server_key) // 2}\n"
+            f"              value: {server_key}\n"
+            f"            remote_addr: {server_addr}\n"
+            f"            remote_size: {server_size}\n"
+            + (f"    peer_tp_handle: {peer_tp_handle}\n" if peer_tp_handle else ""))
+        print(f"endpoint bootstrap: DESC over control plane -> {generated}", flush=True)
         ok = ub_kv_ops.ub_init(
             local_ip=args.local_ip, remote_ips=[args.server_ip], port=args.port,
             qp_num=args.qp_num, phy_id=args.device, stripe_count=256,
             oob_mode="static_config", profile="ubc", conn_mode="rm",
-            static_endpoints_yaml=str(Path(args.endpoints).resolve()),
+            static_endpoints_yaml=str(generated.resolve()),
             cache_addrs=[payload.data_ptr()], cache_lens=[payload.numel()],
             rdma_read_block_size=4096, rdma_write_block_size=4096)
+        generated.unlink(missing_ok=True)  # the bridge parsed it; drop the copy
         initialized = bool(ok)
         assert initialized and ub_kv_ops.ub_is_ready(), "ub_init did not become ready"
         snapshot = ub_kv_ops.ub_get_resource_snapshot()
@@ -520,6 +562,10 @@ def main():
         result["peak_allocated_MiB"] = torch.npu.max_memory_allocated(args.device) / 1024**2
         result["peak_reserved_MiB"] = torch.npu.max_memory_reserved(args.device) / 1024**2
         Path(args.result).write_text(json.dumps(result, indent=2) + "\n")
+        try:
+            generated.unlink(missing_ok=True)
+        except (NameError, OSError):
+            pass  # never created, or already removed after ub_init
         if control:
             try:
                 control.command("QUIT")

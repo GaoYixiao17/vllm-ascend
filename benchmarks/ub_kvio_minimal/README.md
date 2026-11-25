@@ -182,7 +182,7 @@ UMC_JETTY_TP=rtp \
 ```
 
 Wait for `READY`. Registrations and jetty IDs are valid only for that
-live process; regenerate and copy the file on every run.
+live process.
 
 Inside the NPU container (addresses are EID text; `--device` doubles as the
 RaSocket phy_id):
@@ -192,19 +192,27 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /vllm-workspace/vllm-ascend/nids_container_e2e/env.sh
 export ASCEND_CUSTOM_OPP_PATH=/vllm-workspace/vllm-ascend/nids_container_e2e/vendors/vllm-ascend_transformer
 export UMC_URMA_DEVICE_NAME=udmac0d1e2
-export UMC_JETTY_TP=ctp
 timeout 100 python3 -u npu_client.py \
     --local-ip 0000:0000:0048:0a80:0010:0000:0a14:0802 \
     --server-ip 0000:0000:0048:0a80:0010:0000:0a64:0a0a \
-    --endpoints endpoint.yaml --counts 1 --rounds 3 \
+    --counts 1 --rounds 3 \
     --result npu-result.json > client.log 2>&1
 ```
+
+No endpoint file is passed anymore: the client pulls every bootstrap fact
+(EID, jetty id, qp key, mem key, remote address, peer TP handle) from the
+live server over the control plane (`DESC` right after connecting), then
+feeds the runtime's YAML interface from memory (`/dev/shm`, deleted after
+`ub_init`). An optional `--endpoints <snapshot>` only pre-selects the
+transport type before the server is asked; the server's own
+`endpoint.yaml` remains a human-readable snapshot of the same values.
 
 The client defaults to the RaSocket control plane too
 (`--oob-mode ra_socket`, also selectable via `UMC_OOB_MODE`); `--oob-mode tcp`
 connects the server's embedded IPv4 instead. This control-plane choice is
-independent of the UMC data-path bootstrap, which stays `static_config`
-through the endpoint file.
+independent of the UMC data-path bootstrap, which now also travels the
+control plane (DESC) and only takes the runtime's YAML input shape
+in-memory.
 
 UB-G clients switch the transport-point type with `export
 UMC_JETTY_TP=rtp` or `--jetty-tp rtp`, or simply leave `--jetty-tp` unset:

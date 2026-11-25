@@ -1424,6 +1424,37 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); break; }
+        if (!strncmp(line, "DESC", 4) && (line[4] == '\0' || line[4] == '\n' ||
+                                          (line[4] == ' ' && line[5] == '\0'))) {
+            /* Everything the client's data plane needs, straight from this
+             * server's memory over the live control connection: EID, jetty
+             * id, qp key, mem key, remote addr/size, and (RTP) the peer
+             * transport-point handle. The endpoint file is only a snapshot
+             * for humans; the wire answer is the source of truth. */
+            char key_hex[2 * 128 + 1] = {0}, qp_hex[2 * 64 + 1] = {0},
+                 eid_hex[2 * 16 + 1] = {0};
+            static const char digits[] = "0123456789abcdef";
+            for (uint32_t i = 0; i < exported_size; ++i) {
+                key_hex[2 * i] = digits[exported[i] >> 4];
+                key_hex[2 * i + 1] = digits[exported[i] & 15];
+            }
+            for (int i = 0; i < 64; ++i) {
+                qp_hex[2 * i] = digits[qp[i] >> 4];
+                qp_hex[2 * i + 1] = digits[qp[i] & 15];
+            }
+            for (int i = 0; i < 16; ++i) {
+                eid_hex[2 * i] = digits[jetty->jetty_id.eid.raw[i] >> 4];
+                eid_hex[2 * i + 1] = digits[jetty->jetty_id.eid.raw[i] & 15];
+            }
+            unsigned long long tp_handle = 0;
+            if (rtp && peer_eid_known) {
+                tp_handle = lookup_tp(ctx, jetty, &g_peer_eid);
+            }
+            ctrl_sendf("DESC %s %u %s %s %" PRIu64 " %zu %llu\n",
+                       eid_hex, jetty->jetty_id.id, qp_hex, key_hex,
+                       (uint64_t)(uintptr_t)buf, cap, tp_handle);
+            continue;
+        }
         if (!strncmp(line, "EID ", 4)) {
             /* Client self-announcement: the server learns its peer lazily,
              * exactly like the reference server's onPeerConnect callback.
