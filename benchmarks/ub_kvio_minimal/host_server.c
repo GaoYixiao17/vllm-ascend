@@ -108,6 +108,16 @@ static int ctrl_sendf(const char *fmt, ...) {
     const int len = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     if (len < 0 || (size_t)len >= sizeof buf) return -1;
+    if (g_cur && g_cur->fd >= 0) {
+        size_t sent = 0;
+        while (sent < (size_t)len) {
+            const ssize_t n = write(g_cur->fd, buf + sent, (size_t)len - sent);
+            if (n > 0) { sent += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        return 0;
+    }
     if (g_tcp) return fputs(buf, g_tcp) == EOF ? -1 : 0;
     size_t sent = 0;
     time_t start = time(NULL);
@@ -126,6 +136,7 @@ static int ctrl_sendf(const char *fmt, ...) {
 }
 static int ctrl_recv_line(char *buf, size_t size) {
     if (g_tcp) return fgets(buf, (int)size, g_tcp) ? 0 : -1;
+    /* ra_socket mode: single connection, RaSocket recv. */
     size_t used = 0;
     time_t start = time(NULL);
     for (;;) {
@@ -173,6 +184,79 @@ static void ctrl_close(void) {
     }
     if (g_ras && g_ras_deinit) { g_ras_deinit(g_ras); g_ras = NULL; }
 }
+/* ---- Per-connection state (UB-G multi-client control plane) ---------------
+ * One A5 host carries up to 16 NPUs; each NPU runs one worker with its own
+ * EID (worker:NPU:EID = 1:1:1), so the server tracks clients by EID, not by
+ * host address. TCP and ras_tcp modes keep up to CTRL_MAX_CONNS control
+ * connections; each connection announces its own peer EID and receives its
+ * own DESC answer with a per-peer TP lookup. ra_socket mode stays the
+ * legacy single-connection path and occupies slot 0 with fd -1 (its I/O
+ * rides the RaSocket functions). UB-C deployments (CTP, single client,
+ * file-copy endpoint) are untouched: they simply never announce more than
+ * one EID and never issue TRANSPORT/NDESC.
+ * P->D instance swaps re-announce the same EID on a new connection: the
+ * old instance's kernel TP still exists but its PSN has advanced, so each
+ * EID announce re-queries the TP list and selects the newest entry (the
+ * same last-entry selection the NIDS reference server and perftest use),
+ * which naturally follows the fresh TP of the new instance. */
+#define CTRL_MAX_CONNS 32
+typedef struct ctrl_conn {
+    int fd;                     /* -1 = free slot (or the ra_socket pseudo-conn) */
+    char in[512];
+    size_t len;                 /* buffered partial line bytes */
+    int eid_known;              /* this connection announced a peer EID */
+    urma_eid_t peer_eid;
+    uint64_t tp_handle;         /* TP toward peer_eid, queried on announce */
+    urma_target_jetty_t *peer;  /* experimental IMPORT target (per connection) */
+} ctrl_conn;
+static ctrl_conn g_conns[CTRL_MAX_CONNS];
+static ctrl_conn *g_cur;        /* connection whose command is being answered */
+/* True while the TCP/ras_tcp listener is up: connections arrive on sockets.
+ * ra_socket mode never has a listener; its single connection uses slot 0. */
+static int g_tcp_listener_up;
+/* EID registry: which EIDs have been announced by live connections. Used to
+ * drop the old instance's cached TP answer when a P->D swap re-announces the
+ * same EID, and to warn when one connection claims an EID another connection
+ * already owns (two different EIDs are two workers; the same EID on a new
+ * connection is an instance swap or split-brain). */
+static struct { urma_eid_t eid; ctrl_conn *owner; int valid; }
+    g_eid_registry[CTRL_MAX_CONNS];
+static void conn_drop(ctrl_conn *c);
+static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
+                      urma_jetty_t *jetty, int rtp, const char *endpoint_path,
+                      unsigned char *buf, size_t cap);
+static ctrl_conn *conn_slot_new(int fd)
+{
+    for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
+        if (g_conns[i].fd != -1) continue;
+        if (i == 0 && !g_tcp_listener_up) continue;  /* slot 0 reserved for ra_socket */
+        g_conns[i].fd = fd;
+        g_conns[i].len = 0;
+        g_conns[i].eid_known = 0;
+        g_conns[i].tp_handle = 0;
+        g_conns[i].peer = NULL;
+        return &g_conns[i];
+    }
+    return NULL;
+}
+static void conn_drop(ctrl_conn *c)
+{
+    if (c->fd < 0 && !c->eid_known) return;    /* free slot */
+    if (c->peer) {
+        if (urma_unimport_jetty(c->peer) != 0)
+            fprintf(stderr, "WARNING: peer unimport failed (stale TP)\n");
+        c->peer = NULL;
+    }
+    for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i)
+        if (g_eid_registry[i].valid && g_eid_registry[i].owner == c)
+            g_eid_registry[i].valid = 0;
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    c->len = 0;
+    c->eid_known = 0;
+    c->tp_handle = 0;
+}
+
 /* ---- RaSocket provider discovery -----------------------------------------
  * The RaSocket API is exported by two same-ABI libraries: libra.so (the
  * RA library shipped with the Ascend driver / CANN — what production
@@ -1115,13 +1199,14 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
  * (connect proxied from the Ascend device namespace) talk to a pure-CPU UB
  * server host with no Ascend device of its own: the fabric's L3 routes the
  * device-side kernel TCP straight to this host's kernel TCP. */
-static int ras_tcp_consume_frame(FILE *conn) {
+static int ras_tcp_consume_frame(int fd) {
     unsigned char frame[RAS_TAG_FRAME_SIZE];
     size_t got = 0;
     while (got < sizeof frame) {
-        const size_t n = fread(frame + got, 1, sizeof frame - got, conn);
+        const ssize_t n = read(fd, frame + got, sizeof frame - got);
         if (n == 0) return 0; /* peer closed or error before the frame completed */
-        got += n;
+        if (n < 0) { if (errno == EINTR) continue; return 0; }
+        got += (size_t)n;
     }
     if (memcmp(frame, RAS_TAG, strlen(RAS_TAG)) != 0 || frame[strlen(RAS_TAG)] != '\0') {
         fprintf(stderr, "RaSocket-wire frame tag mismatch (expected '%s'); closing\n", RAS_TAG);
@@ -1131,27 +1216,16 @@ static int ras_tcp_consume_frame(FILE *conn) {
             RAS_TAG, (int)RAS_DEV_ID_SIZE, frame + RAS_TAG_SIZE);
     return 1;
 }
-/* Block until the control connection arrives: TCP accept, or RaSocket poll
- * (role=server matches by rdev local_ip and tag). */
+/* Block until the control plane is up. ra_socket mode blocks until the one
+ * client connects (legacy single-connection path). TCP/ras_tcp modes just
+ * verify the listener: the multi-connection serve loop below accepts clients
+ * as they arrive, so the server is READY before any client exists — which is
+ * also what makes per-client TP discovery correct: the TP toward a client
+ * EID exists only after that client has created its local jetty, so the
+ * query must happen at announce time, not at startup. */
 static int ctrl_ready(void) {
     if (g_tcp_listen >= 0) {
-        const int conn = accept(g_tcp_listen, NULL, NULL);
-        close(g_tcp_listen);
-        g_tcp_listen = -1;
-        if (conn < 0) return 0;
-        struct timeval tv = {.tv_sec = (time_t)CTRL_IO_TIMEOUT};
-        setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        const int one = 1;
-        setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        g_tcp = fdopen(conn, "r+");
-        if (!g_tcp) return 0;
-        setbuf(g_tcp, NULL);
-        if (g_ras_wire && !ras_tcp_consume_frame(g_tcp)) {
-            fclose(g_tcp);
-            g_tcp = NULL;
-            return 0;
-        }
+        g_tcp_listener_up = 1;
         return 1;
     }
     fprintf(stderr, "RaSocket control plane: waiting for client connection (tag=%s)\n", RAS_TAG);
@@ -1242,6 +1316,9 @@ static int peer_tp_handle_pending;
 /* The exported seg context is freed right after the YAML snapshot; DESC
  * answers from this copy instead of the dangling pointer. */
 static unsigned char g_mem_key[128];
+/* The exporter's QpKey (jetty_id + trans_mode) captured at setup; DESC
+ * answers it to every connection from this snapshot, never a live pointer. */
+static unsigned char g_qp_key[64];
 static uint32_t g_mem_key_size;
 static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
                            urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
@@ -1323,6 +1400,7 @@ int main(int argc, char **argv) {
     CHECK(exported_size > 0 && exported_size <= 128);
     unsigned char qp[64] = {0}; uint32_t mode = URMA_TM_RM;
     memcpy(qp, &jetty->jetty_id, 24); memcpy(qp + 24, &mode, 4);
+    memcpy(g_qp_key, qp, sizeof g_qp_key);
     FILE *f = fopen(argv[4], "w"); CHECK(f);
     fprintf(f, "version: 1\ncluster:\n  protocol: UB_PROTO\n  transport: %s\n  token_policy: NONE\npeers:\n  - name: host-memory\n    eid: ",
             rtp ? "UB_RTP" : "UB_CTP");
@@ -1413,148 +1491,332 @@ int main(int argc, char **argv) {
     printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s oob=%s\n",
            cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP", oob_mode);
     if (!ctrl_ready()) return 2;
-    urma_target_jetty_t *peer = NULL;
-    char line[128];
-    while (ctrl_recv_line(line, sizeof line) == 0) {
-        unsigned n, seed; char op[16];
-        if (!strncmp(line, "CRC", 3)) {
-            /* Verification only; never used to move KV payload. */
-            uint32_t table[256];
-            for (unsigned i = 0; i < 256; ++i) {
-                uint32_t c = i;
-                for (unsigned bit = 0; bit < 8; ++bit) c = (c >> 1) ^ ((c & 1) ? 0xedb88320U : 0);
-                table[i] = c;
+    /* UB-G multi-connection control plane (TCP/ras_tcp): accept clients as
+     * they arrive; every connection gets its own EID/TP state. ra_socket
+     * keeps the legacy single-connection loop below. The command ladder is
+     * shared: serve_line() targets whichever connection is g_cur. */
+    if (g_tcp_listen >= 0) {
+        for (;;) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(g_tcp_listen, &rfds);
+            int max = g_tcp_listen;
+            for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
+                if (g_conns[i].fd < 0) continue;
+                FD_SET(g_conns[i].fd, &rfds);
+                if (g_conns[i].fd > max) max = g_conns[i].fd;
             }
-            atomic_thread_fence(memory_order_seq_cst);
-            uint32_t crc = 0xffffffffU;
-            for (size_t i = 0; i < cap; ++i) crc = table[(crc ^ buf[i]) & 255] ^ (crc >> 8);
-            ctrl_sendf("CRC %08x\n", crc ^ 0xffffffffU);
-            continue;
+            struct timeval tv = {.tv_sec = 1};
+            const int ready = select(max + 1, &rfds, NULL, NULL, &tv);
+            if (ready < 0) { if (errno == EINTR) continue; perror("select"); return 2; }
+            if (FD_ISSET(g_tcp_listen, &rfds)) {
+                const int conn = accept(g_tcp_listen, NULL, NULL);
+                if (conn < 0) { perror("accept"); continue; }
+                struct timeval io = {.tv_sec = (time_t)CTRL_IO_TIMEOUT};
+                setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof io);
+                setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof io);
+                const int one = 1;
+                setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                if (g_ras_wire && !ras_tcp_consume_frame(conn)) { close(conn); continue; }
+                ctrl_conn *c = conn_slot_new(conn);
+                if (!c) {
+                    /* CTRL_MAX_CONNS is far above the 16 NPUs one A5 host
+                     * brings, so this is a misconfigured peer, not scale. */
+                    fprintf(stderr, "WARNING: control connection refused (max %d)\n", CTRL_MAX_CONNS);
+                    const char *busy = "ERROR server busy\n";
+                    if (write(conn, busy, strlen(busy)) < 0) { /* best effort */ }
+                    close(conn);
+                    continue;
+                }
+                fprintf(stderr, "control connection %d open\n", conn);
+            }
+            for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
+                ctrl_conn *c = &g_conns[i];
+                if (c->fd < 0 || !FD_ISSET(c->fd, &rfds)) continue;
+                ssize_t got;
+                while ((got = read(c->fd, c->in + c->len, sizeof c->in - c->len - 1)) > 0) {
+                    c->len += (size_t)got;
+                    c->in[c->len] = '\0';
+                    size_t start = 0;
+                    for (size_t j = 0; j <= c->len; ++j) {
+                        if (c->in[j] != '\n') continue;
+                        c->in[j] = '\0';
+                        g_cur = c;
+                        if (!serve_line(c, c->in + start, ctx, jetty, rtp, argv[4], buf, cap)) {
+                            /* QUIT: this connection is finished. */
+                            conn_drop(c);
+                            goto next_round;
+                        }
+                        start = j + 1;
+                    }
+                    if (start) { memmove(c->in, c->in + start, c->len - start + 1); c->len -= start; }
+                    if (c->len + 1 >= sizeof c->in) {
+                        fprintf(stderr, "control connection %d: overlong line, dropping\n", c->fd);
+                        conn_drop(c);
+                        goto next_round;
+                    }
+                    break;  /* drained: wait for the next select round */
+                }
+                if (got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR)) {
+                    fprintf(stderr, "control connection %d closed\n", c->fd);
+                    conn_drop(c);
+                }
+next_round: ;
+            }
         }
-        if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); break; }
-        if (!strncmp(line, "DESC", 4) && (line[4] == '\0' || line[4] == '\n' ||
-                                          (line[4] == ' ' && line[5] == '\0'))) {
-            /* Everything the client's data plane needs, straight from this
-             * server's memory over the live control connection: EID, jetty
-             * id, qp key, mem key, remote addr/size, and (RTP) the peer
-             * transport-point handle. The endpoint file is only a snapshot
-             * for humans; the wire answer is the source of truth. */
-            char key_hex[2 * 128 + 1] = {0}, qp_hex[2 * 64 + 1] = {0},
-                 eid_hex[2 * 16 + 1] = {0};
-            static const char digits[] = "0123456789abcdef";
-            for (uint32_t i = 0; i < g_mem_key_size; ++i) {
-                key_hex[2 * i] = digits[g_mem_key[i] >> 4];
-                key_hex[2 * i + 1] = digits[g_mem_key[i] & 15];
-            }
-            for (int i = 0; i < 64; ++i) {
-                qp_hex[2 * i] = digits[qp[i] >> 4];
-                qp_hex[2 * i + 1] = digits[qp[i] & 15];
-            }
-            for (int i = 0; i < 16; ++i) {
-                eid_hex[2 * i] = digits[jetty->jetty_id.eid.raw[i] >> 4];
-                eid_hex[2 * i + 1] = digits[jetty->jetty_id.eid.raw[i] & 15];
-            }
-            unsigned long long tp_handle = 0;
-            if (rtp && peer_eid_known) {
-                tp_handle = lookup_tp(ctx, jetty, &g_peer_eid);
-            }
-            ctrl_sendf("DESC %s %u %s %s %" PRIu64 " %zu %llu\n",
-                       eid_hex, jetty->jetty_id.id, qp_hex, key_hex,
-                       (uint64_t)(uintptr_t)buf, cap, tp_handle);
-            continue;
-        }
-        if (!strncmp(line, "EID ", 4)) {
-            /* Client self-announcement: the server learns its peer lazily,
-             * exactly like the reference server's onPeerConnect callback.
-             * Completing a pending RTP export needs no pre-configuration. */
-            char eid[64];
-            urma_eid_t announced;
-            if (sscanf(line + 4, "%63s", eid) != 1 || urma_str_to_eid(eid, &announced) != 0) {
-                ctrl_sendf("ERROR invalid EID\n"); continue;
-            }
-            if (!peer_eid_known) {
-                g_peer_eid = announced;
-                peer_eid_known = 1;
-                fprintf(stderr, "peer EID announced by client: %s\n", eid);
-            } else if (memcmp(&g_peer_eid, &announced, sizeof g_peer_eid) != 0) {
-                fprintf(stderr, "WARNING: client EID %s differs from the configured peer\n", eid);
-            }
-            if (peer_tp_handle_pending && peer_eid_known) {
-                append_peer_tp(argv[4], ctx, jetty, &g_peer_eid);
-                peer_tp_handle_pending = 0;
-            }
-            ctrl_sendf("OK\n");
-            continue;
-        }
-        if (!strncmp(line, "TP ", 3)) {
-            /* OOB phase 2: publish this server's RTP transport-point handle
-             * towards the client EID. The client passes it as peer_tp_handle
-             * for its extended import. CTP deployments never issue this. */
-            char eid[64];
-            urma_eid_t peer_eid;
-            if (sscanf(line + 3, "%63s", eid) != 1 || urma_str_to_eid(eid, &peer_eid) != 0) {
-                ctrl_sendf("ERROR invalid TP\n"); continue;
-            }
-            if (!rtp) { ctrl_sendf("ERROR TP requires UMC_JETTY_TP=rtp\n"); continue; }
-            const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
-            ctrl_sendf("TP_OK %llu\n", (unsigned long long)handle);
-            continue;
-        }
-        if (!strncmp(line, "IMPORT ", 7)) {
-            char eid[64]; unsigned uasid, id, token; unsigned long long client_tp = 0;
-            urma_rjetty_t remote = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
-                                    .tp_type = rtp ? URMA_RTP : URMA_CTP};
-            /* OOB phase 1: the client supplies its transport-point handle for
-             * the extended RTP import. Both ends use a fixed zero PSN so the
-             * published and imported values cannot diverge. */
-            const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
-            if (peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
-                urma_str_to_eid(eid, &remote.jetty_id.eid) != 0) {
-                ctrl_sendf("ERROR invalid IMPORT\n"); continue;
-            }
-            remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
-            urma_token_t tok = {.token = token};
-            if (rtp) {
-                urma_import_jetty_ex_cfg_t ex = {0};
-                ex.tp_handle = lookup_tp(ctx, jetty, &remote.jetty_id.eid);
-                ex.peer_tp_handle = client_tp;
-                ex.tag = 0;
-                ex.tp_attr.tx_psn = 0;
-                ex.tp_attr.rx_psn = 0;
-                peer = urma_import_jetty_ex(ctx, &remote, &tok, &ex);
-            } else {
-                peer = urma_import_jetty(ctx, &remote, &tok);
-            }
-            ctrl_sendf(peer ? "OK\n" : "ERROR peer import failed\n");
-            continue;
-        }
-        if (sscanf(line, "%15s %u %u", op, &n, &seed) != 3 || n < 1 || n > MAX_IO) {
-            ctrl_sendf("ERROR invalid command\n"); continue;
-        }
-        if (!strcmp(op, "FILL") || !strcmp(op, "CLEAR")) {
-            memset(buf, 0xa5, cap);
-            if (!strcmp(op, "FILL")) for (unsigned j = 0; j < n; ++j)
-                for (unsigned k = 0; k < WIDTH; ++k)
-                    buf[(j + 1) * STRIDE + k] = pattern(j * WIDTH + k, seed);
-            atomic_thread_fence(memory_order_seq_cst);
-            ctrl_sendf("OK\n");
-        } else if (!strcmp(op, "VERIFY")) {
-            atomic_thread_fence(memory_order_seq_cst);
-            size_t bad = cap;
-            for (size_t i = 0; i < cap; ++i) {
-                size_t b = i / STRIDE, k = i % STRIDE;
-                unsigned char want = b >= 1 && b <= n && k < WIDTH
-                    ? pattern((b - 1) * WIDTH + k, seed) : 0xa5;
-                if (buf[i] != want) { bad = i; break; }
-            }
-            if (bad == cap) ctrl_sendf("OK\n");
-            else ctrl_sendf("ERROR mismatch offset=%zu got=%u\n", bad, buf[bad]);
-        } else ctrl_sendf("ERROR unknown command\n");
+        /* unreachable: the loop above only exits through return 2 (select
+         * hard error) or main teardown after a fatal error elsewhere. */
     }
+    /* ---- ra_socket: the legacy single-connection loop ---- */
+    g_cur = &g_conns[0];
+    for (;;) {
+        char line[512];
+        if (ctrl_recv_line(line, sizeof line) != 0) break;
+        if (!serve_line(&g_conns[0], line, ctx, jetty, rtp, argv[4], buf, cap)) break;
+    }
+    conn_drop(&g_conns[0]);
+finish:
+    for (int i = 0; i < CTRL_MAX_CONNS; ++i)
+        if (g_conns[i].fd >= 0 || g_conns[i].peer || g_conns[i].eid_known)
+            conn_drop(&g_conns[i]);
     ctrl_close();
-    if (peer) CHECK(urma_unimport_jetty(peer) == 0);
     CHECK(urma_unregister_seg(mr) == 0); free(buf);
     CHECK(urma_delete_jetty(jetty) == 0); CHECK(urma_delete_jfr(rq) == 0);
     CHECK(urma_delete_jfc(cq) == 0); CHECK(urma_delete_context(ctx) == 0);
     CHECK(urma_uninit() == 0); return 0;
+}
+
+/* The full data-plane descriptor answer, built from the exporter's setup
+ * snapshots (g_qp_key / g_mem_key are captured at registration, before the
+ * seg context is released). tp_handle is per-connection: 0 for CTP and for
+ * connections that never announced an EID. */
+static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
+                      unsigned char *buf, size_t cap) {
+    char key_hex[2 * 128 + 1] = {0}, qp_hex[2 * 64 + 1] = {0},
+         eid_hex[2 * 16 + 1] = {0};
+    static const char digits[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < g_mem_key_size; ++i) {
+        key_hex[2 * i] = digits[g_mem_key[i] >> 4];
+        key_hex[2 * i + 1] = digits[g_mem_key[i] & 15];
+    }
+    for (int i = 0; i < 64; ++i) {
+        qp_hex[2 * i] = digits[g_qp_key[i] >> 4];
+        qp_hex[2 * i + 1] = digits[g_qp_key[i] & 15];
+    }
+    for (int i = 0; i < 16; ++i) {
+        eid_hex[2 * i] = digits[jetty->jetty_id.eid.raw[i] >> 4];
+        eid_hex[2 * i + 1] = digits[jetty->jetty_id.eid.raw[i] & 15];
+    }
+    ctrl_sendf("DESC %s %u %s %s %" PRIu64 " %zu %llu\n",
+               eid_hex, jetty->jetty_id.id, qp_hex, key_hex,
+               (uint64_t)(uintptr_t)buf, cap, tp_handle);
+}
+
+/* Per-connection command ladder. Returns 0 when this connection is finished
+ * (QUIT); 1 to keep serving it. Replies go to g_cur (the caller sets it
+ * before each line), which is how the multi-connection TCP loop and the
+ * legacy ra_socket loop share this code. Per-connection state (announced
+ * EID, TP handle, experimental IMPORT target) lives in c; the endpoint file
+ * append keeps using the first announced EID for UB-C file-copy
+ * deployments. */
+static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
+                      urma_jetty_t *jetty, int rtp, const char *endpoint_path,
+                      unsigned char *buf, size_t cap) {
+    unsigned n, seed; char op[16];
+    if (!strncmp(line, "CRC", 3)) {
+        /* Verification only; never used to move KV payload. */
+        uint32_t table[256];
+        for (unsigned i = 0; i < 256; ++i) {
+            uint32_t cc = i;
+            for (unsigned bit = 0; bit < 8; ++bit) cc = (cc >> 1) ^ ((cc & 1) ? 0xedb88320U : 0);
+            table[i] = cc;
+        }
+        atomic_thread_fence(memory_order_seq_cst);
+        uint32_t crc = 0xffffffffU;
+        for (size_t i = 0; i < cap; ++i) crc = table[(crc ^ buf[i]) & 255] ^ (crc >> 8);
+        ctrl_sendf("CRC %08x\n", crc ^ 0xffffffffU);
+        return 1;
+    }
+    if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); return 0; }
+    if (!strncmp(line, "TRANSPORT", 9) && (line[9] == '\0' || line[9] == '\n')) {
+        /* Wire-side transport query (ras_tcp native clients): the endpoint
+         * file is only written on the server host, so a client that boots
+         * from a static config asks the live server which transport-point
+         * type this exporter runs. The answer drives UMC_JETTY_TP-equivalent
+         * selection client-side; a client that instead read the endpoint
+         * file gets it from the transport: field, same string. */
+        ctrl_sendf("TRANSPORT %s\n", rtp ? "rtp" : "ctp");
+        return 1;
+    }
+    if (!strncmp(line, "NDESC", 5) && line[5] == ' ') {
+        /* Native two-phase bootstrap: the client has already created its
+         * local jetty (so the TP toward it exists in the kernel), announces
+         * its EID inline, and asks for the full descriptor. P->D semantics:
+         * a re-announce of the same EID re-queries the TP list and selects
+         * the newest entry, following the fresh TP the new instance created;
+         * the old instance's stale handle is never reused. */
+        char eid[64];
+        urma_eid_t announced;
+        if (sscanf(line + 6, "%63s", eid) != 1 || urma_str_to_eid(eid, &announced) != 0) {
+            ctrl_sendf("ERROR invalid NDESC\n");
+            return 1;
+        }
+        c->peer_eid = announced;
+        c->eid_known = 1;
+        if (rtp) {
+            c->tp_handle = lookup_tp(ctx, jetty, &announced);
+            fprintf(stderr, "peer EID %s announced (conn %d): tp=%llu\n",
+                    eid, c->fd, (unsigned long long)c->tp_handle);
+        } else {
+            fprintf(stderr, "peer EID %s announced (conn %d): CTP export\n", eid, c->fd);
+        }
+        /* Register/refresh: same EID from a new connection is a P->D
+         * instance swap — the previous owner's registry entry is dropped
+         * so a later announce re-queries rather than answering stale. */
+        for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i) {
+            if (!g_eid_registry[i].valid) continue;
+            if (memcmp(&g_eid_registry[i].eid, &announced, sizeof announced) == 0 &&
+                g_eid_registry[i].owner != c) {
+                fprintf(stderr, "EID %s re-announced on a new connection: "
+                        "P->D instance swap, refreshing TP state\n", eid);
+                g_eid_registry[i].valid = 0;
+            }
+        }
+        for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i) {
+            if (!g_eid_registry[i].valid) {
+                g_eid_registry[i].eid = announced;
+                g_eid_registry[i].owner = c;
+                g_eid_registry[i].valid = 1;
+                break;
+            }
+        }
+        /* Legacy file-copy compatibility: the first announced EID still
+         * completes the endpoint file for UB-C deployments. */
+        if (!peer_eid_known) {
+            g_peer_eid = announced;
+            peer_eid_known = 1;
+            if (peer_tp_handle_pending) {
+                append_peer_tp(endpoint_path, ctx, jetty, &g_peer_eid);
+                peer_tp_handle_pending = 0;
+            }
+        }
+        send_desc(rtp && c->eid_known ? c->tp_handle : 0, jetty, buf, cap);
+        return 1;
+    }
+    if (!strncmp(line, "DESC", 4) && (line[4] == '\0' || line[4] == '\n' ||
+                                      (line[4] == ' ' && line[5] == '\0'))) {
+        /* Everything the client's data plane needs, straight from this
+         * server's memory over the live control connection: EID, jetty
+         * id, qp key, mem key, remote addr/size, and (RTP) the peer
+         * transport-point handle. The endpoint file is only a snapshot
+         * for humans; the wire answer is the source of truth. */
+        if (rtp && !c->eid_known && peer_eid_known) {
+            /* Legacy one-phase DESC: fall back to the global peer for the
+             * single-client file-copy deployments this command served. */
+            c->peer_eid = g_peer_eid;
+            c->eid_known = 1;
+            c->tp_handle = lookup_tp(ctx, jetty, &g_peer_eid);
+        }
+        send_desc(rtp && c->eid_known ? c->tp_handle : 0, jetty, buf, cap);
+        return 1;
+    }
+    if (!strncmp(line, "EID ", 4)) {
+        /* Client self-announcement: the server learns its peer lazily,
+         * exactly like the reference server's onPeerConnect callback.
+         * Completing a pending RTP export needs no pre-configuration.
+         * The announcement is per-connection: a second client on another
+         * EID gets its own TP answer, never the first client's. */
+        char eid[64];
+        urma_eid_t announced;
+        if (sscanf(line + 4, "%63s", eid) != 1 || urma_str_to_eid(eid, &announced) != 0) {
+            ctrl_sendf("ERROR invalid EID\n");
+            return 1;
+        }
+        c->peer_eid = announced;
+        c->eid_known = 1;
+        if (rtp) c->tp_handle = lookup_tp(ctx, jetty, &announced);
+        fprintf(stderr, "peer EID announced by client (conn %d): %s tp=%llu\n",
+                c->fd, eid, (unsigned long long)c->tp_handle);
+        if (!peer_eid_known) {
+            g_peer_eid = announced;
+            peer_eid_known = 1;
+        } else if (memcmp(&g_peer_eid, &announced, sizeof g_peer_eid) != 0) {
+            fprintf(stderr, "NOTE: concurrent client EID %s (first was the "
+                    "file/export peer); per-connection TP is used for it\n", eid);
+        }
+        if (peer_tp_handle_pending && peer_eid_known) {
+            append_peer_tp(endpoint_path, ctx, jetty, &g_peer_eid);
+            peer_tp_handle_pending = 0;
+        }
+        ctrl_sendf("OK\n");
+        return 1;
+    }
+    if (!strncmp(line, "TP ", 3)) {
+        /* OOB phase 2: publish this server's RTP transport-point handle
+         * towards the client EID. The client passes it as peer_tp_handle
+         * for its extended import. CTP deployments never issue this. */
+        char eid[64];
+        urma_eid_t peer_eid;
+        if (sscanf(line + 3, "%63s", eid) != 1 || urma_str_to_eid(eid, &peer_eid) != 0) {
+            ctrl_sendf("ERROR invalid TP\n");
+            return 1;
+        }
+        if (!rtp) { ctrl_sendf("ERROR TP requires UMC_JETTY_TP=rtp\n"); return 1; }
+        const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
+        ctrl_sendf("TP_OK %llu\n", (unsigned long long)handle);
+        return 1;
+    }
+    if (!strncmp(line, "IMPORT ", 7)) {
+        char eid[64]; unsigned uasid, id, token; unsigned long long client_tp = 0;
+        urma_rjetty_t remote = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
+                                .tp_type = rtp ? URMA_RTP : URMA_CTP};
+        /* OOB phase 1: the client supplies its transport-point handle for
+         * the extended RTP import. Both ends use a fixed zero PSN so the
+         * published and imported values cannot diverge. */
+        const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
+        if (c->peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
+            urma_str_to_eid(eid, &remote.jetty_id.eid) != 0) {
+            ctrl_sendf("ERROR invalid IMPORT\n");
+            return 1;
+        }
+        remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
+        urma_token_t tok = {.token = token};
+        if (rtp) {
+            urma_import_jetty_ex_cfg_t ex = {0};
+            ex.tp_handle = lookup_tp(ctx, jetty, &remote.jetty_id.eid);
+            ex.peer_tp_handle = client_tp;
+            ex.tag = 0;
+            ex.tp_attr.tx_psn = 0;
+            ex.tp_attr.rx_psn = 0;
+            c->peer = urma_import_jetty_ex(ctx, &remote, &tok, &ex);
+        } else {
+            c->peer = urma_import_jetty(ctx, &remote, &tok);
+        }
+        ctrl_sendf(c->peer ? "OK\n" : "ERROR peer import failed\n");
+        return 1;
+    }
+    if (sscanf(line, "%15s %u %u", op, &n, &seed) != 3 || n < 1 || n > MAX_IO) {
+        ctrl_sendf("ERROR invalid command\n");
+        return 1;
+    }
+    if (!strcmp(op, "FILL") || !strcmp(op, "CLEAR")) {
+        memset(buf, 0xa5, cap);
+        if (!strcmp(op, "FILL")) for (unsigned j = 0; j < n; ++j)
+            for (unsigned k = 0; k < WIDTH; ++k)
+                buf[(j + 1) * STRIDE + k] = pattern(j * WIDTH + k, seed);
+        atomic_thread_fence(memory_order_seq_cst);
+        ctrl_sendf("OK\n");
+    } else if (!strcmp(op, "VERIFY")) {
+        atomic_thread_fence(memory_order_seq_cst);
+        size_t bad = cap;
+        for (size_t i = 0; i < cap; ++i) {
+            size_t b = i / STRIDE, k = i % STRIDE;
+            unsigned char want = b >= 1 && b <= n && k < WIDTH
+                ? pattern((b - 1) * WIDTH + k, seed) : 0xa5;
+            if (buf[i] != want) { bad = i; break; }
+        }
+        if (bad == cap) ctrl_sendf("OK\n");
+        else ctrl_sendf("ERROR mismatch offset=%zu got=%u\n", bad, buf[bad]);
+    } else ctrl_sendf("ERROR unknown command\n");
+    return 1;
 }

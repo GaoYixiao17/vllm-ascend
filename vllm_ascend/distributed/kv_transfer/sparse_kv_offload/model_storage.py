@@ -199,7 +199,12 @@ class UrmaModelStorage:
             endpoint_sha256=hashlib.sha256(
                 Path(native_config.kvio_urma_endpoint).read_bytes()
                 if getattr(native_config, "kvio_runtime", "ubc") == "ubc"
-                else repr(getattr(native_config, "kvio_runtime_config", {})).encode()
+                and getattr(native_config, "kvio_urma_endpoint", None)
+                and not getattr(native_config, "kvio_urma_bootstrap", None)
+                else repr(
+                    getattr(native_config, "kvio_bootstrap_identity", None)
+                    or getattr(native_config, "kvio_runtime_config", {})
+                ).encode()
             ).hexdigest(),
         )
         self._staging = []

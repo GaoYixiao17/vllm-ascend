@@ -38,9 +38,19 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         self._context = None
         self._failure = None
         self._closing = False
-        for field in ("kvio_urma_library", "kvio_urma_kernel", "kvio_urma_endpoint"):
+        # UB-G wire bootstrap: config.kvio_urma_bootstrap is a callable
+        # (local_eid_text) -> DESC answer line. Static facts (server, port)
+        # live in the caller; every dynamic fact (jetty, QP key, mem key,
+        # remote address, peer TP handle) comes back over the control
+        # connection between the two phases, so no endpoint file exists.
+        bootstrap = getattr(config, "kvio_urma_bootstrap", None)
+        if bootstrap is not None and not callable(bootstrap):
+            raise ValueError("kvio_urma_bootstrap must be callable(local_eid) -> DESC line")
+        for field in ("kvio_urma_library", "kvio_urma_kernel"):
             if not Path(getattr(config, field)).is_file():
                 raise ValueError(f"Native URMA requires an existing {field}")
+        if bootstrap is None and not Path(config.kvio_urma_endpoint).is_file():
+            raise ValueError("Native URMA requires an existing kvio_urma_endpoint")
         super().__init__(local_regions, max_io=max_io, direct=True)
         # The companion library registers torch.ops.kvio_ubc. No ctypes or
         # silent fallback: kernels enter torch_npu's stream/task-queue ordering.
@@ -61,16 +71,37 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             self.error_latch,
         ]
         try:
-            ubc_kv_ops.aiv_init(
-                self._context,
-                self.local_regions,
-                self._workspace_tensors,
-                config,
-                max_io=max_io,
-                remote_bytes=remote_bytes,
-                fused_gather=self.logical_gather_enabled,
-                urma_device=resolve_urma_device(config, torch.npu.current_device()),
-            )
+            if bootstrap is None:
+                ubc_kv_ops.aiv_init(
+                    self._context,
+                    self.local_regions,
+                    self._workspace_tensors,
+                    config,
+                    max_io=max_io,
+                    remote_bytes=remote_bytes,
+                    fused_gather=self.logical_gather_enabled,
+                    urma_device=resolve_urma_device(config, torch.npu.current_device()),
+                )
+            else:
+                # Phase 1: create the local jetty/QPs first — the kernel TP
+                # toward this client materializes here, so the server's TP
+                # lookup (inside NDESC) succeeds only after this call.
+                ubc_kv_ops.aiv_init_wire(
+                    self._context,
+                    self.local_regions,
+                    self._workspace_tensors,
+                    config,
+                    max_io=max_io,
+                    remote_bytes=remote_bytes,
+                    fused_gather=self.logical_gather_enabled,
+                    urma_device=resolve_urma_device(config, torch.npu.current_device()),
+                )
+                # OOB exchange: announce this jetty's EID (read back from the
+                # created QpKey — the same EID the server's TP lookup keys
+                # on) and collect the live DESC answer.
+                desc_line = bootstrap(ubc_kv_ops.local_eid(self._context))
+                # Phase 2: import + metadata + kernel from the live answer.
+                ubc_kv_ops.aiv_attach(self._context, desc_line, config.kvio_urma_kernel)
             self.remote_bytes = self._context.remote_bytes()
             # This fence is recorded outside capture and drained by the host.
             # ExternalEvent is a graph event; host synchronize crashes on CANN 9.1.

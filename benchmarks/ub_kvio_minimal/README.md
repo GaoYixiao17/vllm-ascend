@@ -255,27 +255,44 @@ On A5 (aarch64, CANN 9.1, bisheng, URMA UMDK devel):
 bash csrc/kvio_urma/build_env.sh --tier native --with-wheel --with-server
 ```
 
-On the ASU host, start the RTP exporter with the client's EID so the
-endpoint file is complete from startup — the native client reads the file
-once, before any control connection, so the startup-complete form is the
-one it needs:
+On the ASU host, start the RTP exporter with no client identity at all.
+The client's transport point toward the server only exists after the
+client creates its local jetty/QP — the driver builds it then — so a
+UB-G endpoint file cannot be pre-completed at startup. The server
+resolves the peer TP lazily, when the client announces itself:
 
 ```bash
-UMC_JETTY_TP=rtp UMC_PEER_EID=<a5-eid> \
-    ./run_server.sh udma1 :: 29761 endpoint.yaml
+UMC_JETTY_TP=rtp ./run_server.sh udma1 :: 29761 endpoint.yaml
 ```
 
-Copy `endpoint.yaml` to A5 after `READY`, then run the transport
-integration test (TCP only clears/checks the pool; payload is one-sided
-URMA):
+`UMC_PEER_EID` is not needed on this path; `endpoint.yaml` is written
+for humans only and is never copied to the client. Run the transport
+integration test with the wire bootstrap — no endpoint file on A5, the
+TCP control plane carries it (payload is one-sided URMA):
 
 ```bash
 python benchmarks/npu_urma_minimal/native_backend_e2e.py \
-    --endpoint endpoint.yaml \
+    --bootstrap \
     --library ~/kvio-build/libkvio_urma.so \
     --kernel  ~/kvio-build/kernel.o \
     --server <ASU-ipv4> --port 29761
 ```
+
+The bootstrap is two-phase because of the TP timing above:
+
+1. the client queries `TRANSPORT` and follows the server's answer
+   (`--transport rtp` additionally asserts it);
+2. phase 1 creates the local jetty/QPs and registers regions — no
+   import yet — then reads the local jetty's EID back from the QpKey;
+3. `NDESC <local-eid>` announces the EID and requests the descriptor in
+   one round-trip: the server looks the TP up toward that EID (newest
+   list entry) and answers `DESC <eid> <jetty> <qp-key> <mem-key>
+   <addr> <size> <tp>`;
+4. phase 2 imports from that live answer and loads the kernel.
+
+The endpoint-file flow (`--endpoint endpoint.yaml`, no `--bootstrap`)
+still works for UB-C file-copy deployments: the first announced EID
+completes the file's `peer_tp_handle` line server-side.
 
 `benchmarks/ubc_fuse/` exercises the same transport through the fused
 `UrmaGatherPool` once `torch.ops._C_ascend.dsa_kv_gather.urma` is
@@ -284,15 +301,25 @@ surfaces as `tpn=0` or EINVAL in the client log — the full contract,
 including the fixed zero PSN and the newest-TP-entry selection, is in
 `csrc/kvio_urma/README.md` under "RTP (UB-G) import contract".
 
-The server terminates after the client sends `QUIT`. It accepts one client.
-Use `--operations PUT --rounds 1` to diagnose writes independently. The optional
-`--reciprocal-import-log client.log` asks the server to import the first actual
-NPU jetty logged by this same process. This is an experimental diagnostic for
-RM reciprocity, uses this bundle's token value 4242, and depends on its log
-format. The default test does not require log parsing.
+In TCP control mode the server serves multiple clients concurrently
+(up to 32 control connections; one A5 host brings at most 16 NPU/EID
+peers). Clients are tracked by EID per connection: `QUIT` closes only
+that client's connection, and a re-announce of the same EID from a new
+connection is the P→D instance swap — the TP list is re-queried and the
+newest entry selected, the stale old-TP handle is never reused. In the
+default `ra_socket` mode the legacy single-client behavior is
+unchanged: `QUIT` terminates the server. Use `--operations PUT
+--rounds 1` with `npu_client.py` to diagnose writes independently. The
+optional `--reciprocal-import-log client.log` asks the server to import
+the first actual NPU jetty logged by this same process. This is an
+experimental diagnostic for RM reciprocity, uses this bundle's token
+value 4242, and depends on its log format. The default test does not
+require log parsing.
 
-After a passing 576-byte test, restart the Host server, copy fresh metadata,
-then run `--counts 1 16 4096 --rounds 3`.
+After a passing 576-byte test, restart the Host server for the
+file-copy flow (fresh metadata), or simply rerun the bootstrap flow
+(nothing is cached client-side), then run `--counts 1 16 4096
+--rounds 3`.
 
 ## Oracles and memory use
 

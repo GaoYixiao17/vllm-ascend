@@ -5,6 +5,7 @@
 #include <istream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -88,6 +89,39 @@ inline EndpointValues read_endpoint(std::istream& file) {
   }
   return values;
 }
+
+// Parse the smoke server's DESC answer line into the same endpoint map the
+// file path produces, so the wire bootstrap and the file bootstrap feed the
+// identical import path. Format (host_server.c serve_line):
+//   DESC <eid_hex32> <jetty_id> <qp_hex128> <key_hex256> <addr> <size> <tp>
+// The hex widths are fixed by the exporter; the trailing peer_tp_handle is
+// present for RTP answers (CTP answers close with 0).
+inline EndpointValues parse_desc_line(const std::string& line) {
+  const std::string prefix = "DESC ";
+  if (line.compare(0, prefix.size(), prefix) != 0)
+    throw std::runtime_error("native URMA DESC answer does not start with DESC");
+  std::istringstream fields(line.substr(prefix.size()));
+  std::string eid, jetty, qp_hex, key_hex, addr, size, tp;
+  if (!(fields >> eid >> jetty >> qp_hex >> key_hex >> addr >> size >> tp))
+    throw std::runtime_error("native URMA DESC answer is missing fields");
+  EndpointValues values;
+  /* The trailing peer_tp_handle is the live transport answer: RTP answers
+   * carry the server's non-zero TP handle, CTP answers close with 0. The
+   * parsed map stays a normal endpoint: transport is derived from the same
+   * fact the file path would read, never hardcoded per caller. */
+  values.emplace("transport", tp == "0" ? "UB_CTP" : "UB_RTP");
+  values.emplace("eid", eid);
+  values.emplace("jetty_id", jetty);
+  values.emplace("qp_key.size", "32");
+  values.emplace("qp_key.value", qp_hex);
+  values.emplace("mem_key.size", std::to_string(key_hex.size() / 2));
+  values.emplace("mem_key.value", key_hex);
+  values.emplace("remote_addr", addr);
+  values.emplace("remote_size", size);
+  values.emplace("peer_tp_handle", tp);
+  return values;
+}
+
 
 // UB-G is not a separate profile: it keeps the Ubc profile and flips only the
 // transport-point type to RTP. Nothing normalizes CTP into RTP implicitly, so

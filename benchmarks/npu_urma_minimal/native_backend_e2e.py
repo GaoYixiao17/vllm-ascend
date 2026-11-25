@@ -111,19 +111,51 @@ def exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_
 
 def run(args):
     torch.npu.set_device(0)
-    config = SimpleNamespace(
-        kvio_urma_endpoint=args.endpoint,
-        kvio_urma_library=args.library,
-        kvio_urma_kernel=args.kernel,
-        kvio_urma_device="udmac0d1e2",
-        kvio_urma_aivs=args.aivs,
-    )
     connection = socket.create_connection((args.server, args.port), timeout=30)
     control = connection.makefile("rwb", buffering=0)
 
     def command(text):
         control.write((text + "\n").encode())
         return control.readline().decode().strip()
+
+    if args.bootstrap:
+        # UB-G two-phase wire bootstrap. No endpoint file is copied: the
+        # transport comes from the live server (TRANSPORT), the local jetty
+        # is created first (its EID is read back from the QpKey), and every
+        # dynamic fact arrives in the NDESC answer between the phases.
+        answer = command("TRANSPORT")
+        if not answer.startswith("TRANSPORT "):
+            raise RuntimeError(f"server transport query failed: {answer}")
+        transport = answer.split()[1]
+        if args.transport and args.transport != transport:
+            raise RuntimeError(
+                f"requested transport {args.transport} contradicts the server's {transport}"
+            )
+        print(f"jetty-tp: following the server's answer ({transport})", flush=True)
+
+        def bootstrap(local_eid):
+            reply = command(f"NDESC {local_eid}")
+            if not reply.startswith("DESC "):
+                raise RuntimeError(f"wire bootstrap NDESC failed: {reply}")
+            return reply
+
+        config = SimpleNamespace(
+            kvio_urma_library=args.library,
+            kvio_urma_kernel=args.kernel,
+            kvio_urma_device=args.urma_device,
+            kvio_urma_aivs=args.aivs,
+            kvio_urma_bootstrap=bootstrap,
+            kvio_urma_transport=0 if transport == "rtp" else 1,
+            kvio_bootstrap_identity=f"{args.server}:{args.port}/{transport}",
+        )
+    else:
+        config = SimpleNamespace(
+            kvio_urma_endpoint=args.endpoint,
+            kvio_urma_library=args.library,
+            kvio_urma_kernel=args.kernel,
+            kvio_urma_device=args.urma_device,
+            kvio_urma_aivs=args.aivs,
+        )
 
     expected_remote = bytearray([0xA5]) * (32 << 20)
 
@@ -323,9 +355,21 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--aivs", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=8)
-    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--endpoint", default=None, help="endpoint file (file-copy mode; omit with --bootstrap)")
     parser.add_argument("--library", required=True)
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--server", default="192.168.0.214")
     parser.add_argument("--port", type=int, default=29763)
-    run(parser.parse_args())
+    parser.add_argument("--urma-device", default="udmac0d1e2")
+    parser.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="UB-G wire bootstrap: no endpoint file; query TRANSPORT, create the local jetty, "
+        "announce its EID (NDESC) and attach the live DESC answer",
+    )
+    parser.add_argument("--transport", default="", choices=("", "rtp", "ctp"),
+                        help="expected transport; must agree with the server's answer")
+    args = parser.parse_args()
+    if not args.bootstrap and not args.endpoint:
+        parser.error("--endpoint is required unless --bootstrap is set")
+    run(args)

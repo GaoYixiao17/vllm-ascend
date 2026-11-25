@@ -137,5 +137,46 @@ int main() {
   } catch (const std::exception&) {
   }
 
+  // Wire bootstrap (DESC answer) parsing: the same map shape the file path
+  // produces, so import_peer consumes either source identically.
+  {
+    const std::string qp(128, '0'), key(256, '0');
+    const std::string full = "DESC " + std::string(32, '1') + " 3 " + qp + " " + key +
+                             " 140000000000 1073741824 4711";
+    const EndpointValues wire = parse_desc_line(full);
+    assert(wire.at("transport") == "UB_RTP");
+    assert(wire.at("peer_tp_handle") == "4711");
+    assert(wire.at("qp_key.size") == "32");
+    assert(wire.at("qp_key.value").size() == 128);
+    assert(wire.at("mem_key.value").size() == 256);
+    assert(wire.at("mem_key.size") == "128");
+    assert(wire.at("remote_addr") == "140000000000");
+    assert(wire.at("remote_size") == "1073741824");
+    bool declared = false;
+    assert(resolve_transport(wire, declared) == TransportKind::kRtp && declared);
+    assert(peer_tp_handle(wire) == 4711);
+  }
+  {  // CTP answer: trailing zero handle, transport derives to CTP.
+    const std::string qp(128, '0'), key(256, '0');
+    const std::string full = "DESC " + std::string(32, '1') + " 3 " + qp + " " + key +
+                             " 140000000000 1073741824 0";
+    const auto wire = parse_desc_line(full);
+    assert(wire.at("transport") == "UB_CTP");
+    bool declared = false;
+    assert(resolve_transport(wire, declared) == TransportKind::kCtp && declared);
+    assert(peer_tp_handle(wire) == 0);
+  }
+  for (const std::string& bad : {
+           std::string("DESC only-one-field"),
+           std::string("TP_OK 4711"),
+           std::string("DESC ") + std::string(32, '1'),
+       }) {
+    try {
+      parse_desc_line(bad);
+      assert(false);
+    } catch (const std::runtime_error&) {
+    }
+  }
+
   std::cout << "ENDPOINT_CPU_CONTRACT_PASS\n";
 }

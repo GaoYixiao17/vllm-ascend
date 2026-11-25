@@ -29,6 +29,9 @@ struct State {
   Tensors regions, workspace;
   int64_t device = -1;
   bool ready = false, failed = false, closing = false, fused = false;
+  /* Two-phase wire bootstrap: created but not yet attached (no import). */
+  bool wire = false, attached = false;
+  int64_t required_bytes = 0;
   unsigned abi = 0;
   std::mutex mutex;
   ~State() { if (library) dlclose(library); }
@@ -48,6 +51,9 @@ struct State {
 
 using Create = int (*)(unsigned, const char*, const char*, const char*, unsigned, unsigned,
                        const Region*, unsigned, void**, char*, size_t);
+using CreateWire = int (*)(unsigned, const char*, int, unsigned, unsigned,
+                           const Region*, unsigned, void**, char*, size_t);
+using AttachWire = int (*)(void*, const char*, const char*, char*, size_t);
 using Bind = int (*)(void*, const uint64_t*, unsigned, char*, size_t);
 using Submit = int (*)(void*, void*, unsigned, char*, size_t);
 using Gather = int (*)(void*, void*, const GatherCall*, char*, size_t);
@@ -107,10 +113,76 @@ class Context : public torch::CustomClassHolder {
     } catch (...) { s.failed = true; throw; }
   }
 
+  /* UB-G wire bootstrap, phase 1: local device/RA context, jetty + QPs and
+   * region registration only. The server's TP lookup toward this client
+   * succeeds only after this returns, so the OOB descriptor exchange must
+   * run between this and attach_wire. requested_transport: 0 RTP, 1 CTP,
+   * anything else defers to UMC_JETTY_TP inside the native library. */
+  void initialize_wire(Tensors regions, Tensors workspace, const std::string& endpoint_device,
+                       int64_t lanes, int64_t window, int64_t capacity, int64_t required_bytes,
+                       bool fused, int64_t requested_transport) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TORCH_CHECK(!s.handle && !s.failed && !s.closing, "UBC context initialization is immutable");
+    TORCH_CHECK(!regions.empty() && workspace.size() == 8, "UBC requires regions and eight workspace tensors");
+    TORCH_CHECK(capacity > 0 && capacity <= 131072 && !(capacity & (capacity - 1)), "Invalid UBC capacity");
+    TORCH_CHECK(lanes > 0 && lanes <= 64 && window > 0 && window <= 64 && required_bytes > 0,
+                "Invalid UBC transport geometry");
+    s.device = regions[0].device().index();
+    for (const auto& t : regions) check_tensor(t, at::kByte, 1);
+    const at::ScalarType types[] = {at::kLong, at::kLong, at::kLong, at::kLong,
+                                    at::kLong, at::kInt, at::kLong, at::kInt};
+    const int64_t sizes[] = {2, capacity, capacity, capacity, capacity, 1, 1, 1};
+    for (size_t i = 0; i < workspace.size(); ++i) check_tensor(workspace[i], types[i], sizes[i]);
+    int32_t current = -1;
+    TORCH_CHECK(aclrtGetDevice(&current) == ACL_SUCCESS && current == s.device, "UBC current device mismatch");
+    s.regions = std::move(regions);
+    s.workspace = std::move(workspace);
+    std::vector<Region> native_regions;
+    std::vector<uint64_t> pointers;
+    for (const auto& t : s.regions) native_regions.push_back({uint64_t(t.data_ptr()), uint64_t(t.nbytes())});
+    for (const auto& t : s.workspace) pointers.push_back(uint64_t(t.data_ptr()));
+    try {
+      s.call<CreateWire>("kvio_urma_create_wire", unsigned(s.device), endpoint_device.c_str(),
+                         int(requested_transport), unsigned(lanes), unsigned(window),
+                         native_regions.data(), unsigned(native_regions.size()), &s.handle);
+      s.call<Bind>("kvio_urma_bind", s.handle, pointers.data(), unsigned(capacity));
+      s.wire = true;
+      s.fused = fused;
+      s.required_bytes = required_bytes;
+    } catch (...) { s.failed = true; throw; }
+  }
+
+  /* UB-G wire bootstrap, phase 2: the server's DESC answer line plus the
+   * kernel path complete the context (import, metadata, kernel, and the
+   * deferred remote-size check and fused enable). */
+  void attach_wire(const std::string& desc_line, const std::string& kernel) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.handle && s.wire && !s.attached && !s.failed && !s.closing,
+                "UBC wire attach requires an unattached wire context");
+    try {
+      s.call<AttachWire>("kvio_urma_attach_wire", s.handle, desc_line.c_str(), kernel.c_str());
+      s.attached = true;
+      TORCH_CHECK(remote_bytes() >= s.required_bytes, "UBC remote segment smaller than configured layout");
+      if (s.fused) { s.call<Control>("kvio_urma_enable_gather", s.handle);
+        s.call<Control>("kvio_urma_enable_fused", s.handle); }
+      s.ready = true;
+    } catch (...) { s.failed = true; throw; }
+  }
+
   bool is_ready() const { return state_->ready && !state_->closing && !state_->failed; }
   int64_t remote_bytes() const {
     TORCH_CHECK(state_->handle, "UBC context not initialized");
     return state_->symbol<uint64_t (*)(void*)>("kvio_urma_remote_bytes")(state_->handle);
+  }
+  std::string local_eid() const {
+    TORCH_CHECK(state_->handle, "UBC context not initialized");
+    char text[40] = {};
+    TORCH_CHECK(state_->symbol<int (*)(void*, char*, size_t)>("kvio_urma_local_eid")
+                    (state_->handle, text, sizeof(text)) == 0,
+                "UBC local EID unavailable (queues not created)");
+    return std::string(text);
   }
   std::vector<int64_t> stats() const {
     TORCH_CHECK(is_ready(), "UBC context unavailable");
@@ -300,6 +372,9 @@ static void register_transport(torch::Library& m) {
   m.class_<Context>("Context")
     .def(torch::init<std::string>())
     .def("initialize", &Context::initialize)
+    .def("initialize_wire", &Context::initialize_wire)
+    .def("attach_wire", &Context::attach_wire)
+    .def("local_eid", &Context::local_eid)
     .def("is_ready", &Context::is_ready)
     .def("remote_bytes", &Context::remote_bytes)
     .def("stats", &Context::stats)

@@ -451,6 +451,63 @@ struct NativeContext {
     upload_metadata(states, regions, region_count);
     load_kernel(kernel);
   }
+  /* ---- Two-phase wire bootstrap (UB-G native smoke) --------------------
+   * UB-C file deployments keep open() untouched. The wire path splits the
+   * same sequence at the import boundary: the TP toward this client exists
+   * only after the local jetty/QPs are created, so the OOB descriptor must
+   * be requested BETWEEN local setup and import. resolve_transport runs in
+   * phase one from the OOB transport answer (or UMC_JETTY_TP), so queue
+   * creation still picks the priority slot matching the import transport —
+   * the JFS priority/tp_type consistency contract. */
+  void open_local(unsigned requested_device, const char* name,
+                  TransportKind requested, unsigned requested_lanes,
+                  unsigned window, const Region* regions, unsigned region_count) {
+    device = requested_device;
+    lanes = requested_lanes;
+    require(window && window <= kMaxWindow, "invalid URMA in-flight window");
+    base.window = window;
+    while (base.completion_interval > window) base.completion_interval >>= 1;
+    int32_t active = -1;
+    URMA_CALL(aclrtGetDevice(&active));
+    require(active == int(device), "native URMA must use caller's active device");
+    int32_t physical = -1;
+    URMA_CALL(aclrtGetPhyDevIdByLogicDevId(active, &physical));
+    require(physical >= 0, "invalid native URMA physical device mapping");
+    physical_device = unsigned(physical);
+    int64_t cores = 0;
+    URMA_CALL(aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores));
+    require(lanes && lanes <= kMaxAivs && lanes <= uint64_t(cores) &&
+                !(lanes & (lanes - 1)),
+            "invalid AIV count");
+    require(regions && region_count && region_count <= 4096,
+            "invalid registration count");
+    base.lanes = lanes;
+    base.region_count = region_count;
+    kind = requested;
+    std::fprintf(stderr, "Native URMA transport=%s wire_bootstrap=local\n",
+                 kind == TransportKind::kRtp ? "UB_RTP" : "UB_CTP");
+    initialize_context(name);
+    local_states = create_queues();
+    local_regions.assign(regions, regions + region_count);
+    register_regions(regions, region_count);
+  }
+  void open_wire(const EndpointValues& peer, const char* kernel) {
+    /* The phase-1 transport chose the JFS priority slots; the DESC answer
+     * carries the server's transport fact. A disagreement (server restarted
+     * between TRANSPORT and NDESC) would leave slots mismatched with the
+     * import transport — empty CQs, the 0x3002 signature — so refuse it. */
+    bool declared = false;
+    const TransportKind answer = resolve_transport(peer, declared);
+    require(answer == kind, "server transport answer disagrees with the wire bootstrap transport");
+    import_peer(peer);
+    upload_metadata(local_states, local_regions.data(),
+                    unsigned(local_regions.size()));
+    load_kernel(kernel);
+  }
+  /* Regions captured at open_local; open_wire re-uploads them after import
+   * (the device-side region table must match the registered set). */
+  std::vector<Region> local_regions;
+  std::vector<Queue> local_states;
 };
 static void message(char* dst, size_t capacity, const char* text) {
   if (dst && capacity) std::snprintf(dst, capacity, "%s", text);
@@ -468,6 +525,80 @@ extern "C" int kvio_urma_create(unsigned device, const char* name,
     return 0;
   } catch (const std::exception& e) {
     message(error, capacity, e.what());
+    return -1;
+  }
+}
+/* ---- Two-phase wire bootstrap (UB-G native smoke) --------------------
+ * Phase 1 (kvio_urma_create_wire): device/RA context, local jetty + QPs,
+ * local region registration. The TP toward this client materializes when
+ * the QPs are created, so the server's TP lookup succeeds only after this
+ * returns — that is the whole reason the split exists. requested_transport
+ * is 0 (RTP) or 1 (CTP); -1 defers to UMC_JETTY_TP.
+ * Phase 2 (kvio_urma_attach_wire): the caller parsed the server's DESC
+ * answer (parse_desc_line) and passes the resulting endpoint values; the
+ * import, metadata upload and kernel load run here. */
+extern "C" int kvio_urma_create_wire(unsigned device, const char* name,
+                                     int requested_transport,
+                                     unsigned lanes, unsigned window,
+                                     const Region* regions, unsigned count,
+                                     void** out, char* error, size_t capacity) {
+  if (!out) return -1;
+  auto c = new NativeContext;
+  *out = c;
+  try {
+    TransportKind requested = TransportKind::kCtp;
+    if (requested_transport == 0) requested = TransportKind::kRtp;
+    else if (requested_transport == 1) requested = TransportKind::kCtp;
+    else {
+      const char* env = std::getenv("UMC_JETTY_TP");
+      std::string value = env && *env ? env : "";
+      for (char& ch : value)
+        ch = ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch;
+      if (value == "rtp") requested = TransportKind::kRtp;
+      else if (value == "ctp") requested = TransportKind::kCtp;
+      else if (!value.empty())
+        throw std::runtime_error(std::string("UMC_JETTY_TP must be ctp or rtp, got ") + env);
+    }
+    c->open_local(device, name, requested, lanes, window, regions, count);
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, capacity, e.what());
+    return -1;
+  }
+}
+extern "C" int kvio_urma_attach_wire(void* opaque, const char* desc_line,
+                                     const char* kernel,
+                                     char* error, size_t capacity) {
+  if (!opaque || !desc_line || !kernel) return -1;
+  try {
+    auto* c = static_cast<NativeContext*>(opaque);
+    const auto values = parse_desc_line(desc_line);
+    c->open_wire(values, kernel);
+    return 0;
+  } catch (const std::exception& e) {
+    message(error, capacity, e.what());
+    return -1;
+  }
+}
+/* The wire bootstrap announces this client's jetty EID to the server (NDESC).
+ * The EID is captured from the created QpKey — the same fact the server's
+ * TP lookup and this endpoint's own RTP query key on — so announcing it
+ * needs no user-side configuration. Colon text matches urma_str_to_eid. */
+extern "C" int kvio_urma_local_eid(void* opaque, char* text, size_t capacity) {
+  if (!opaque || !text || capacity < 40) return -1;
+  try {
+    auto* c = static_cast<NativeContext*>(opaque);
+    require(c->jetty_eid_captured, "local EID requires created queues");
+    static const char digits[] = "0123456789abcdef";
+    size_t at = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+      if (i && !(i % 2)) text[at++] = ':';
+      text[at++] = digits[c->jetty_eid.raw[i] >> 4];
+      text[at++] = digits[c->jetty_eid.raw[i] & 15];
+    }
+    text[at] = '\0';
+    return 0;
+  } catch (const std::exception&) {
     return -1;
   }
 }

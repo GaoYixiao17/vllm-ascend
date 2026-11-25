@@ -72,14 +72,40 @@ imports with an all-zero TP config and the kernel rejects them. The local TP
 handle comes from `RaCtxGetTpInfoList` queried with the RTP flag from the
 context EID (driver-assigned at `RaCtxInit`) towards the peer EID; the newest
 list entry is selected to skip TPs stranded by abnormally exited processes,
-and `UMC_TP_INDEX` overrides the selection for triage. The endpoint file must
-carry a non-zero `peer_tp_handle` published out of band by the exporter
-(the server writes it from `UMC_PEER_EID` at startup); a missing handle fails
+and `UMC_TP_INDEX` overrides the selection for triage. The peer TP handle
+arrives out of band, never guessed: the file-copy flow reads it from the
+endpoint file the exporter completed (`UMC_PEER_EID`), and the wire flow
+reads it from the live `DESC` answer (below) — a zero handle fails
 import with EINVAL. Both ends use a fixed zero PSN so published and imported
 values cannot diverge. TP retransmission attributes are never set from user
 space — the firmware rejects those calls (128100/EINVAL) and kernel defaults
 apply. After import, a zero `tpn` is rejected immediately: it means the TP
 never activated and every WQE would be dropped with empty CQs (0x3002).
+
+### Wire bootstrap (UB-G, two-phase)
+
+The TP toward a client exists only after that client creates its local
+jetty/QP — the driver builds it then — so no UB-G endpoint can be complete
+before the client boots. The native library therefore splits `open()` at the
+import boundary for deployments without a copyable endpoint file:
+
+* `kvio_urma_create_wire(device, name, transport, lanes, window, regions,
+  count, &out, err, cap)` — phase 1: device checks, RA context, local
+  jetty/QPs (priority slots chosen from the transport argument: 0 RTP,
+  1 CTP, -1 defers to `UMC_JETTY_TP`) and region registration. No import.
+* `kvio_urma_local_eid(out, text, 40)` — the created jetty's EID in colon
+  text, captured from the QpKey: exactly the fact the server's TP lookup
+  keys on, so the announce needs no user-side configuration.
+* `kvio_urma_attach_wire(out, desc_line, kernel, err, cap)` — phase 2:
+  `parse_desc_line` parses the server's `DESC <eid> <jetty> <qp-key>
+  <mem-key> <addr> <size> <tp>` answer, the transport answer must agree
+  with phase 1 (a mismatch means stale priority slots — the 0x3002
+  signature), then import, metadata upload and kernel load complete the
+  context exactly as `open()` would.
+
+The OOB control round-trip (`NDESC <local-eid>` → `DESC ...`) runs between
+the two phases; the smoke driver is
+`benchmarks/npu_urma_minimal/native_backend_e2e.py --bootstrap`.
 
 ## Memory and stream ownership
 

@@ -18,7 +18,9 @@ python -m pip install --no-deps /path/to/wheels/kvio_ubc-*.whl
 
 The wheel contains the Python module and compiled torch extension. Configure
 `kvio_urma_library`, `kvio_urma_kernel` and a fresh `kvio_urma_endpoint` for the
-native ABI4 artifacts separately. Build the wheel against the installed
+native ABI4 artifacts separately — except in wire-bootstrap mode, where the
+live DESC answer replaces the endpoint file and `kvio_urma_bootstrap` is the
+callable that fetches it. Build the wheel against the installed
 torch/torch_npu/CANN versions; it is not a stable-ABI wheel. There is no runtime
 JIT build and no fallback to Python ctypes if the extension is missing.
 
@@ -26,6 +28,12 @@ JIT build and no fallback to Python ctypes if the extension is missing.
 
 - `ubc_kv_ops.create_context(library)` creates an explicit owned context.
 - `ubc_kv_ops.aiv_init(...)` registers local regions and stable workspace tensors.
+- `ubc_kv_ops.aiv_init_wire(...)` — UB-G wire bootstrap phase 1: local
+  jetty/QPs and registration without import (`kvio_urma_bootstrap` config;
+  `kvio_urma_transport` 0 RTP / 1 CTP / -1 defer to `UMC_JETTY_TP`).
+  `ubc_kv_ops.local_eid(context)` then returns the created jetty's EID text
+  for the OOB announce, and `ubc_kv_ops.aiv_attach(context, desc_line,
+  kernel)` — phase 2 — imports from the server's live DESC answer.
 - `torch.ops.kvio_ubc.npu_get_put_batch(...)` submits native READ/WRITE.
 - `torch.ops.kvio_ubc.npu_send_wait(...)` validates completion on the device.
 - `torch.ops.kvio_ubc.npu_gather(...)` preserves fused logical Gather support.
