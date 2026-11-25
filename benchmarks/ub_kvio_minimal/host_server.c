@@ -1018,8 +1018,16 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
     if (ctrl_family == AF_INET) {
         addr.sin_addr = bind_ip->v4;
     } else {
-        /* EID text: the low 32 bits embed the control NIC's IPv4. */
+        /* EID text: the low 32 bits embed the control NIC's IPv4. Some hosts
+         * (pure-CPU UB servers) carry a fabric logical node id there instead
+         * (255.x.x.x style): not bindable; pass the NIC's real IPv4. */
         memcpy(&addr.sin_addr, bind_ip->raw + 12, 4);
+        if ((addr.sin_addr.s_addr & htonl(0xff000000u)) == htonl(0xff000000u)) {
+            fprintf(stderr, "WARNING: EID's low 32 bits (%s) look like a fabric "
+                    "node id, not a NIC IPv4; bind will likely fail. Pass the "
+                    "fabric-facing NIC's real IPv4 as BIND_IP for ras/tcp "
+                    "modes.\n", inet_ntoa(addr.sin_addr));
+        }
         fprintf(stderr, "BIND_IP is EID text; control plane binds the embedded IPv4 %s\n",
                 inet_ntoa(addr.sin_addr));
     }
@@ -1029,6 +1037,15 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
     if (setsockopt(g_tcp_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) return 0;
     if (bind(g_tcp_listen, (struct sockaddr *)&addr, sizeof addr) != 0) {
         perror("bind");
+        /* EID text whose low 32 bits are a fabric logical node id (255.x.x.x
+         * style) rather than a NIC IPv4 cannot be bound: pass the UB-attached
+         * NIC's real IPv4 as BIND_IP in that case. */
+        if (ctrl_family == AF_INET6) {
+            fprintf(stderr, "BIND_IP was EID text and the embedded IPv4 is not "
+                    "assigned to any local interface. Pass the fabric-facing "
+                    "NIC's real IPv4 (ip -4 addr) as BIND_IP instead; the data "
+                    "plane still resolves its EID from the device name.\n");
+        }
         return 0;
     }
     if (listen(g_tcp_listen, 1) != 0) {

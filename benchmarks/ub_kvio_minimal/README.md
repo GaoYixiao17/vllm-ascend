@@ -48,6 +48,14 @@ fabric carries no host-level IPv4 routing, `UMC_OOB_MODE=tcp` (client
 `--oob-mode tcp`, both ends host TCP) remains the IP-reachable-lab fallback;
 the launcher skips the RaSocket provider search in both TCP modes.
 
+**BIND_IP on pure-CPU UB hosts**: pass the fabric-facing NIC's real IPv4
+(`ip -4 addr`), not the EID text. Their EIDs often carry a fabric logical
+node id (255.x.x.x style) in the low 32 bits, which is not assigned to any
+interface and fails to bind; the data plane resolves its EID from the URMA
+device name regardless. The NPU client's `--server-ip` must pass the same
+real IPv4 in these modes. EID text as BIND_IP remains the form for A5-class
+hosts whose EIDs embed a routable IPv4.
+
 The RaSocket API lives in two same-ABI provider libraries: **`libra.so`** —
 the RA library shipped with CANN (the NPU side has it; production stacks
 such as HCCL and shmem dlopen it) — and `libhccp.so`, the hcomm build of
