@@ -5,9 +5,15 @@
 import argparse
 import json
 import socket
+import sys
 import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+# Running this file as a script does not put the repository root on
+# sys.path, but the vllm_ascend package below lives there.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
 import torch_npu  # noqa: F401
@@ -352,12 +358,36 @@ def run(args):
         connection.close()
 
 
+def discover_build(defaults):
+    """Find build artifacts where build_env.sh puts them: $HOME/kvio-build.
+
+    The build has one canonical output directory; the driver reads from it
+    so the smoke command stays ``python native_backend_e2e.py --bootstrap
+    --server <ip>`` after a plain ``build_env.sh --tier native``.
+    """
+    root = Path.home() / "kvio-build"
+    found, missing = {}, []
+    for name, filename in defaults:
+        path = root / filename
+        if path.is_file():
+            found[name] = str(path)
+        else:
+            missing.append(name)
+    if missing:
+        raise SystemExit(
+            f"missing {' and '.join(missing)} under {root}: run "
+            f"'bash csrc/kvio_urma/build_env.sh --tier native' first "
+            f"(or pass --library/--kernel explicitly)"
+        )
+    return found
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--aivs", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=8)
     parser.add_argument("--endpoint", default=None, help="endpoint file (file-copy mode; omit with --bootstrap)")
-    parser.add_argument("--library", required=True)
-    parser.add_argument("--kernel", required=True)
+    parser.add_argument("--library", default=None, help="libkvio_urma.so path; default: ~/kvio-build")
+    parser.add_argument("--kernel", default=None, help="kernel.o path; default: ~/kvio-build")
     parser.add_argument("--server", default="192.168.0.214")
     parser.add_argument("--port", type=int, default=29763)
     parser.add_argument("--urma-device", default="udmac0d1e2")
@@ -372,4 +402,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.bootstrap and not args.endpoint:
         parser.error("--endpoint is required unless --bootstrap is set")
+    if not args.library or not args.kernel:
+        artifacts = [("library", "libkvio_urma.so"), ("kernel", "kernel.o")]
+        discovered = discover_build([pair for pair in artifacts if not getattr(args, pair[0])])
+        args.library = args.library or discovered.get("library")
+        args.kernel = args.kernel or discovered.get("kernel")
     run(args)

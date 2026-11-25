@@ -270,20 +270,28 @@ fi
 note "artifacts in $out:"
 ls -l "$out" | tail -n +2
 if [ "$tier" = "native" ]; then
-    cat <<EOF
+    if [ "$with_wheel" = 1 ]; then
+        cat <<EOF
 
-Next steps (UB-C smoke, see benchmarks/ub_kvio_minimal/README.md):
-  client: npu_client.py with kvio_urma_library=$out/libkvio_urma.so \\
-          kvio_urma_kernel=$out/kernel.o
+Next (UB-G wire-bootstrap smoke, no endpoint file copy):
+  pip install $out/kvio_ubc-*.whl
+  python benchmarks/npu_urma_minimal/native_backend_e2e.py \\
+      --bootstrap --server <ASU-ipv4> --port 29763
+  (the driver finds libkvio_urma.so and kernel.o in this output directory)
 EOF
+    else
+        cat <<'EOF'
+
+Next (UB-C file-copy smoke, see benchmarks/ub_kvio_minimal/README.md):
+  pass kvio_urma_library/kvio_urma_kernel from this output directory,
+  or rebuild with --with-wheel and use the --bootstrap flow above.
+EOF
+    fi
     if [ "$with_server" = 1 ]; then
         cat <<EOF
   server: $out/host_server <urma-device> <bind-ip> <port> endpoint.yaml
+          (UB-G: UMC_JETTY_TP=rtp and no UMC_PEER_EID; the peer TP is
+           resolved when the client announces itself via NDESC)
 EOF
     fi
-    cat <<'EOF'
-
-UB-G variant: set UMC_JETTY_TP=rtp on both sides, and UMC_PEER_EID=<client
-ipv6 eid> on the server so the endpoint file carries peer_tp_handle.
-EOF
 fi

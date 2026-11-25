@@ -249,33 +249,34 @@ No `nids_container_e2e` library, vendor package or `ASCEND_CUSTOM_OPP_PATH`
 is involved; the pool loads `libkvio_urma.so` and `kernel.o` by path, and
 the control plane is plain TCP to this same host_server (CLEAR/CRC/QUIT).
 
-On A5 (aarch64, CANN 9.1, bisheng, URMA UMDK devel):
+On A5 (aarch64, CANN 9.1, bisheng, URMA UMDK devel), build the native
+tier plus the companion wheel — everything lands in `~/kvio-build`:
 
 ```bash
-bash csrc/kvio_urma/build_env.sh --tier native --with-wheel --with-server
+bash csrc/kvio_urma/build_env.sh --tier native --with-wheel
+python -m pip install --no-deps ~/kvio-build/kvio_ubc-*.whl
 ```
 
-On the ASU host, start the RTP exporter with no client identity at all.
+On the ASU host, build and start the RTP exporter with no client
+identity at all (the smoke needs only `host_server`, not the wheel):
+`bash csrc/kvio_urma/build_env.sh --tier cpu --with-server` in the same
+source tree, then:
+
+```bash
+UMC_JETTY_TP=rtp ~/kvio-build/host_server udma1 :: 29761 endpoint.yaml
+```
+
 The client's transport point toward the server only exists after the
 client creates its local jetty/QP — the driver builds it then — so a
 UB-G endpoint file cannot be pre-completed at startup. The server
-resolves the peer TP lazily, when the client announces itself:
-
-```bash
-UMC_JETTY_TP=rtp ./run_server.sh udma1 :: 29761 endpoint.yaml
-```
-
-`UMC_PEER_EID` is not needed on this path; `endpoint.yaml` is written
-for humans only and is never copied to the client. Run the transport
-integration test with the wire bootstrap — no endpoint file on A5, the
-TCP control plane carries it (payload is one-sided URMA):
+resolves the peer TP lazily, when the client announces itself; the
+endpoint file is never copied to the client. The smoke driver reads the
+build outputs from `~/kvio-build` automatically, so the whole client
+side is one command:
 
 ```bash
 python benchmarks/npu_urma_minimal/native_backend_e2e.py \
-    --bootstrap \
-    --library ~/kvio-build/libkvio_urma.so \
-    --kernel  ~/kvio-build/kernel.o \
-    --server <ASU-ipv4> --port 29761
+    --bootstrap --server <ASU-ipv4> --port 29761
 ```
 
 The bootstrap is two-phase because of the TP timing above:
