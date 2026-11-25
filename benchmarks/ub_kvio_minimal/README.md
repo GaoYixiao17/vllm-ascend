@@ -167,6 +167,19 @@ native artifacts; `bash benchmarks/ub_kvio_minimal/package_server.sh` bundles
 it with the URMA and RaSocket provider (libra.so/libhccp.so) closures for
 deployment without a compiler.
 
+`bash benchmarks/ub_kvio_minimal/build_e2e.sh` is the end-to-end wrapper
+around those pieces: `--stage server` (default) runs the contract tests,
+compiles host_server and produces the ASU tarball in one command;
+`--stage native` adds the kvio_urma native stack and the kvio-ubc wheel;
+`--stage archive` emits the `git archive` source tarball for the A5 relay
+transfer (and warns when the worktree is dirty). `--stage audit` prints the
+layer map — which layers rebuild from this repository and which are the
+prebuilt, pinned NIDS bundle (commit 93cfae2: the UMC core, bridges, python
+modules and the vendor package's host/proto/api `.so`; the AscendC kernel
+sources are committed but a kernel rebuild belongs to the CANN opbuild
+pipeline). Nothing under `nids_container_e2e/` needs rebuilding for this
+smoke: no source feeding those artifacts changes on this branch.
+
 For the UB-G (cross-switch, RTP) variant the transport switch is all a
 server needs — no client EID. The client announces its EID over the
 control plane right after connecting, and the server appends
