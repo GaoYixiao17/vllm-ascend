@@ -32,12 +32,21 @@ at run time (bundled by `package_server.sh`).
 a different story**: they have no Ascend device, hence no HDC, no AICPU
 rdma socket service — RaSocket cannot exist there in any form, no matter
 which library is wrapped (not a deployment error; it is the architecture).
-On these hosts use `UMC_OOB_MODE=tcp` (client `--oob-mode tcp`): the
-CPU-side UDMA EID embeds a host-owned IPv4, so the control plane is a plain
-TCP connection — which is also how the reference UBP stack does its own
-connection setup (urpc's `ip_handshaker` handshakes over TCP/SSL).
-`UMC_OOB_MODE=tcp` equally serves IP-reachable NPU-host labs, and the
-launcher skips the RaSocket provider search entirely in that mode.
+On these hosts use **`UMC_OOB_MODE=ras_tcp`**: a plain TCP listener whose
+accept path consumes the 256-byte RaSocket connection frame the NPU client's
+device side sends right after the TCP handshake (192B NUL-padded tag + 64B
+NUL-padded decimal phyId text — `RsSocketTagSync`/`RsAllocClientConnNode` in
+hccp's rs_socket.c), so the **client keeps running the default
+`--oob-mode ra_socket` unchanged**: its connect is proxied from the Ascend
+device namespace onto the fabric's L3, which routes the device-side kernel
+TCP straight to the server host's kernel TCP (UB-G's L3 is an IP network;
+the reference kv server on ASU works exactly this way). The reference server
+never replies to the frame when its white-list is disabled and the device
+side treats tag-sync as connection-complete, so the smoke server only drains
+and verifies the frame, then both ends speak the plain line protocol. If the
+fabric carries no host-level IPv4 routing, `UMC_OOB_MODE=tcp` (client
+`--oob-mode tcp`, both ends host TCP) remains the IP-reachable-lab fallback;
+the launcher skips the RaSocket provider search in both TCP modes.
 
 The RaSocket API lives in two same-ABI provider libraries: **`libra.so`** —
 the RA library shipped with CANN (the NPU side has it; production stacks

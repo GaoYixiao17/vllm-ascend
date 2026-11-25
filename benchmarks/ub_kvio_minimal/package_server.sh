@@ -220,12 +220,20 @@ cat > "$root/run_server.sh" <<'EOF'
 #                          mapped or plain IPv4 are all accepted); UB-G
 #                          exports publish the server->client TP handle
 #                          (peer_tp_handle) into the endpoint file.
-#   UMC_OOB_MODE=ra_socket|tcp
+#   UMC_OOB_MODE=ra_socket|tcp|ras_tcp
 #                          control-plane transport. ra_socket (default) is
 #                          HCCP's socket API proxied through the Ascend
 #                          device's namespace: the only path that works on
 #                          EID-only fabrics where host TCP cannot route. tcp
 #                          binds the embedded IPv4 for IP-reachable labs.
+#                          ras_tcp binds the embedded IPv4 AND accepts an
+#                          RaSocket-mode NPU client: the accept path drains
+#                          the device side's 256-byte connection frame (tag +
+#                          decimal phyId, NUL padded), so client-side no
+#                          change is needed — the device-side kernel TCP
+#                          routes over the fabric's L3 to this host. This is
+#                          the mode for pure-CPU UB server hosts (udma
+#                          device, no NPU, e.g. an ASU).
 #   UMC_HCCP_LIB=<path>   explicit RaSocket provider path (libra.so or
 #                          libhccp.so, same ABI); authoritative — a missing
 #                          file fails hard in the binary instead of
@@ -319,7 +327,7 @@ find_libhccp() {
     fi
     return 1
 }
-if [ "${UMC_OOB_MODE:-ra_socket}" != "tcp" ]; then
+if [ "${UMC_OOB_MODE:-ra_socket}" != "tcp" ] && [ "${UMC_OOB_MODE:-ra_socket}" != "ras_tcp" ]; then
     hccp="$(find_libhccp || true)"
     if [ -n "$hccp" ]; then
         # Append, never prepend: the bundled lib/ keeps precedence and the
@@ -336,8 +344,10 @@ if [ "${UMC_OOB_MODE:-ra_socket}" != "tcp" ]; then
         echo "NOTE: no RaSocket provider file found; the binary falls back" >&2
         echo "      to the HAL-direct backend (libascend_hal.so from the run" >&2
         echo "      host's Ascend driver) and needs no provider file; a copy" >&2
-        echo "      of libra.so in $here/lib/, UMC_HCCP_LIB=<path>, or" >&2
-        echo "      UMC_OOB_MODE=tcp (IP-reachable fabrics) remain options" >&2
+        echo "      of libra.so in $here/lib/, UMC_HCCP_LIB=<path>," >&2
+        echo "      UMC_OOB_MODE=ras_tcp (pure-CPU UB hosts: RaSocket-wire" >&2
+        echo "      over TCP, NPU client unchanged), or UMC_OOB_MODE=tcp" >&2
+        echo "      (IP-reachable fabrics, client --oob-mode tcp) remain options" >&2
     fi
 fi
 if [ "${1:-}" = "--selftest" ]; then

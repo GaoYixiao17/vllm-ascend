@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -71,6 +72,13 @@ _Static_assert(sizeof(hccp_connect_t) == 224, "connect info ABI drift");
 _Static_assert(sizeof(hccp_sockinfo_t) == 232, "socket info ABI drift");
 _Static_assert(sizeof(hccp_close_t) == 24, "close info ABI drift");
 #define RAS_TAG "kvio-smoke"
+/* RaSocket connection frame the device side sends right after the TCP
+ * handshake: 192B tag (NUL padded) + 64B decimal phyId text (NUL padded),
+ * per rs_socket.c RsSocketTagSync/RsAllocClientConnNode and
+ * hccp_common.h SOCK_CONN_TAG_SIZE / rs_inner.h SOCK_CONN_DEV_ID_SIZE. */
+#define RAS_TAG_SIZE 192
+#define RAS_DEV_ID_SIZE 64
+#define RAS_TAG_FRAME_SIZE (RAS_TAG_SIZE + RAS_DEV_ID_SIZE)
 typedef int (*fn_ras_init_t)(int, hccp_rdev_t, void **);
 typedef int (*fn_ras_listen_t)(hccp_listen_t[], unsigned int);
 typedef int (*fn_ras_get_t)(unsigned int, hccp_sockinfo_t[], unsigned int, unsigned int *);
@@ -142,6 +150,7 @@ static int ctrl_recv_line(char *buf, size_t size) {
 static unsigned int ctrl_port;
 static int ctrl_family;
 static int g_tcp_listen = -1;
+static int g_ras_wire;          /* UMC_OOB_MODE=ras_tcp: drain the RaSocket frame */
 static void ctrl_close(void) {
     if (g_tcp) { fclose(g_tcp); g_tcp = NULL; return; }
     if (g_ras && g_ras_listen_stop) {
@@ -1028,6 +1037,35 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
     }
     return 1;
 }
+/* RaSocket-wire-over-TCP acceptor: consumes the 256-byte connection frame the
+ * device-side RaSocket client sends right after the TCP handshake
+ * (rs_socket.c RsSocketTagSync: SOCK_CONN_TAG_SIZE bytes of tag — NUL
+ * padded — followed by SOCK_CONN_DEV_ID_SIZE bytes of decimal phyId text,
+ * also NUL padded). The reference server never replies to this frame when
+ * its white-list is disabled (wlistEnable==0; enabling requires an explicit
+ * RA_RS_WLIST_ADD RPC our client never sends), and the device side treats
+ * TAG_SYNC as connection-complete. So the frame is simply drained — and the
+ * tag checked — after which the stream carries our plain line protocol for
+ * the rest of the session. This is what lets an RaSocket-mode NPU client
+ * (connect proxied from the Ascend device namespace) talk to a pure-CPU UB
+ * server host with no Ascend device of its own: the fabric's L3 routes the
+ * device-side kernel TCP straight to this host's kernel TCP. */
+static int ras_tcp_consume_frame(FILE *conn) {
+    unsigned char frame[RAS_TAG_FRAME_SIZE];
+    size_t got = 0;
+    while (got < sizeof frame) {
+        const size_t n = fread(frame + got, 1, sizeof frame - got, conn);
+        if (n == 0) return 0; /* peer closed or error before the frame completed */
+        got += n;
+    }
+    if (memcmp(frame, RAS_TAG, strlen(RAS_TAG)) != 0 || frame[strlen(RAS_TAG)] != '\0') {
+        fprintf(stderr, "RaSocket-wire frame tag mismatch (expected '%s'); closing\n", RAS_TAG);
+        return 0;
+    }
+    fprintf(stderr, "RaSocket-wire frame consumed: tag=%s peer_dev_id=%.*s\n",
+            RAS_TAG, (int)RAS_DEV_ID_SIZE, frame + RAS_TAG_SIZE);
+    return 1;
+}
 /* Block until the control connection arrives: TCP accept, or RaSocket poll
  * (role=server matches by rdev local_ip and tag). */
 static int ctrl_ready(void) {
@@ -1039,9 +1077,16 @@ static int ctrl_ready(void) {
         struct timeval tv = {.tv_sec = (time_t)CTRL_IO_TIMEOUT};
         setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        const int one = 1;
+        setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         g_tcp = fdopen(conn, "r+");
         if (!g_tcp) return 0;
         setbuf(g_tcp, NULL);
+        if (g_ras_wire && !ras_tcp_consume_frame(g_tcp)) {
+            fclose(g_tcp);
+            g_tcp = NULL;
+            return 0;
+        }
         return 1;
     }
     fprintf(stderr, "RaSocket control plane: waiting for client connection (tag=%s)\n", RAS_TAG);
@@ -1204,7 +1249,8 @@ int main(int argc, char **argv) {
     const char *oob_mode = getenv("UMC_OOB_MODE");
     if (!oob_mode || !*oob_mode || !strcasecmp(oob_mode, "ra_socket")) oob_mode = "ra_socket";
     else if (!strcasecmp(oob_mode, "tcp")) oob_mode = "tcp";
-    else { fprintf(stderr, "UMC_OOB_MODE must be ra_socket or tcp, got %s\n", oob_mode); return 2; }
+    else if (!strcasecmp(oob_mode, "ras_tcp")) oob_mode = "ras_tcp";
+    else { fprintf(stderr, "UMC_OOB_MODE must be ra_socket, tcp or ras_tcp, got %s\n", oob_mode); return 2; }
     {
         char *end = NULL;
         errno = 0;
@@ -1228,6 +1274,7 @@ int main(int argc, char **argv) {
     if (!strcmp(oob_mode, "ra_socket")) {
         if (!ra_setup(argv[1], ctrl_family, &bind_ip)) return 2;
     } else {
+        if (!strcmp(oob_mode, "ras_tcp")) g_ras_wire = 1;
         if (!tcp_setup(&bind_ip)) return 2;
     }
     printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s oob=%s\n",
