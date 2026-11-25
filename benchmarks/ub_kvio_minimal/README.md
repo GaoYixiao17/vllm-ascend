@@ -20,14 +20,24 @@ carries commands and verification replies only; no KV payload travels over it.
 
 Machines on this fabric are addressed by their URMA EID — full IPv6-shaped text
 such as `0000:0000:0048:0a80:0010:0000:0a64:0a0a` whose low 32 bits embed the
-device IPv4 (`0a64:0a0a` = 10.100.10.10). That IPv4 lives in the Ascend device's
-network namespace, so **host TCP cannot route between the two machines**: the
-default control plane is HCCP **RaSocket** (`UMC_OOB_MODE=ra_socket`), whose
-listen/connect/send/recv calls are proxied through the HDC mailbox into the
-device namespace — the same channel UMC's `oob_mode=ra_socket` bootstrap uses.
-The server dlopen's the RaSocket provider at run time (bundled by
-`package_server.sh`); IP-reachable labs can fall back with `UMC_OOB_MODE=tcp`
-(client `--oob-mode tcp`), which binds/connects the embedded IPv4.
+device IPv4 (`0a64:0a0a` = 10.100.10.10). On an **NPU host** that IPv4 lives in
+the Ascend device's network namespace, so **host TCP cannot route between the
+two machines**: the default control plane is HCCP **RaSocket**
+(`UMC_OOB_MODE=ra_socket`), whose listen/connect/send/recv calls are proxied
+through the HDC mailbox into the device namespace — the same channel UMC's
+`oob_mode=ra_socket` bootstrap uses. The server dlopen's the RaSocket provider
+at run time (bundled by `package_server.sh`).
+
+**Pure-CPU UB server hosts (a udma device, no NPU — an ASU-class machine) are
+a different story**: they have no Ascend device, hence no HDC, no AICPU
+rdma socket service — RaSocket cannot exist there in any form, no matter
+which library is wrapped (not a deployment error; it is the architecture).
+On these hosts use `UMC_OOB_MODE=tcp` (client `--oob-mode tcp`): the
+CPU-side UDMA EID embeds a host-owned IPv4, so the control plane is a plain
+TCP connection — which is also how the reference UBP stack does its own
+connection setup (urpc's `ip_handshaker` handshakes over TCP/SSL).
+`UMC_OOB_MODE=tcp` equally serves IP-reachable NPU-host labs, and the
+launcher skips the RaSocket provider search entirely in that mode.
 
 The RaSocket API lives in two same-ABI provider libraries: **`libra.so`** —
 the RA library shipped with CANN (the NPU side has it; production stacks

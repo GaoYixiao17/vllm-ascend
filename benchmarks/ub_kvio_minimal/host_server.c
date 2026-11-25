@@ -955,8 +955,11 @@ static int ra_setup(const char *device_name, int family, const hccp_ip_t *bind_i
                 "     for the HAL-direct RPC backend\n"
                 "Fix: the run host needs the Ascend driver (it ships\n"
                 "libascend_hal.so for the HAL backend), or a copy of libra.so\n"
-                "next to the binary / via %s. IP-reachable fabrics can use\n"
-                "UMC_OOB_MODE=tcp instead.\n",
+                "next to the binary / via %s. A pure-CPU UB server host (udma\n"
+                "device, no NPU) has no Ascend device, so RaSocket cannot exist\n"
+                "there in any form: run it with UMC_OOB_MODE=tcp (the control\n"
+                "plane binds the EID's embedded IPv4), and the NPU client with\n"
+                "--oob-mode tcp. IP-reachable fabrics can use tcp the same way.\n",
                 HCCP_LIB_ENV, HCCP_SCAN_ROOT, HCCP_SCAN_DEPTH, HCCP_LIB_ENV);
         return 0;
     }
