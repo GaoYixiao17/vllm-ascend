@@ -1119,7 +1119,31 @@ int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     const int rtp = use_rtp();
     urma_init_attr_t init = {0}; CHECK(urma_init(&init) == 0);
-    urma_device_t *dev = urma_get_device_by_name(argv[1]); CHECK(dev);
+    urma_device_t *dev = urma_get_device_by_name(argv[1]);
+    if (dev == NULL) {
+        /* "No such device" with no context sends users chasing a phantom
+         * name while the real cause is usually environmental: the device
+         * name is per-host (urmd/ubcore name what they see), or this
+         * liburma cannot enumerate anything (permissions on the device
+         * nodes, or a bundled liburma that does not match the local
+         * ubcore driver — USE_SYSTEM_LIBS=1 territory). Print what this
+         * library actually sees so the field diagnosis is one look. */
+        int n = 0;
+        urma_device_t **list = urma_get_device_list(&n);
+        fprintf(stderr, "urma device '%s' not found", argv[1]);
+        if (list != NULL && n > 0) {
+            fprintf(stderr, " — devices visible to this liburma:");
+            for (int i = 0; i < n; i++) fprintf(stderr, " %s", list[i]->name);
+            fprintf(stderr, "\n");
+        } else {
+            fprintf(stderr, " (this liburma enumerated 0 devices: check "
+                "urma_admin show on THIS host, /dev permissions, or a "
+                "liburma/ubcore version mismatch — try USE_SYSTEM_LIBS=1 "
+                "with the package launcher)\n");
+        }
+        if (list != NULL) urma_free_device_list(list);
+        exit(2);
+    }
     urma_context_t *ctx = urma_create_context(dev, 0); CHECK(ctx);
     urma_jfc_cfg_t cc = {.depth = 512};
     urma_jfc_t *cq = urma_create_jfc(ctx, &cc); CHECK(cq);
