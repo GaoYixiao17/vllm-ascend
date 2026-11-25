@@ -371,15 +371,21 @@ def main():
             pass  # a stale/missing snapshot is fine; DESC is authoritative
     if args.jetty_tp is not None:
         jetty_tp = args.jetty_tp
+        jetty_tp_explicit = True
     elif os.environ.get("UMC_JETTY_TP"):
         jetty_tp = os.environ["UMC_JETTY_TP"]
+        jetty_tp_explicit = True
     else:
-        jetty_tp = endpoint_tp or "ctp"
+        jetty_tp = endpoint_tp or None
+        jetty_tp_explicit = endpoint_tp is not None
         if endpoint_tp:
             print(f"jetty-tp: following endpoint snapshot transport={jetty_tp}", flush=True)
-        else:
-            print("jetty-tp: ctp (pass --jetty-tp or a snapshot to override)", flush=True)
-    if endpoint_tp and endpoint_tp != jetty_tp:
+    if jetty_tp_explicit and not jetty_tp:
+        parser.error("explicit transport selection arrived empty")
+    if not jetty_tp_explicit:
+        # Nothing chose yet: the DESC handshake will follow the live server.
+        jetty_tp = "ctp"  # provisional; replaced by the server's answer
+    elif endpoint_tp and endpoint_tp != jetty_tp:
         parser.error(
             f"--jetty-tp {jetty_tp} contradicts the endpoint snapshot's transport "
             f"UB_{endpoint_tp.upper()}; a mismatched pair hangs with empty CQs. "
@@ -416,35 +422,47 @@ def main():
     try:
         # Control plane first: it is the sole source of truth for the data
         # plane's bootstrap facts (EID, jetty id, qp key, mem key, remote
-        # addr/size, peer TP handle). DESC pulls them straight from the live
-        # server; a YAML written from the reply is only the bridge's required
-        # input format, regenerated per run next to the result file. The
-        # server's own endpoint file remains a human-readable snapshot.
+        # addr/size, peer TP handle). The announcement precedes DESC on
+        # purpose: the server's RTP answer looks up the transport point
+        # towards THIS client, which it can only do after learning our EID.
+        # A YAML rendered from the reply is only the bridge's required input
+        # format (memory filesystem, deleted after ub_init); the server's
+        # own endpoint file remains a human-readable snapshot.
         if args.oob_mode == "ra_socket":
             control = RaSocketControl(args.device, args.local_ip, args.server_ip, args.port)
         else:
             control = TcpControl(eid_embedded_ipv4(args.server_ip), args.port)
 
-        reply = control.command("DESC")
-        fields = reply.split()
-        if len(fields) < 7 or fields[0] != "DESC":
-            raise RuntimeError(f"bad DESC reply: {reply!r}")
-
         def command(text):
             reply = control.command(text)
             assert reply == "OK", (text, reply)
 
-        (server_eid, server_jetty, server_qp, server_key,
-         server_addr, server_size) = fields[1:7]
-        peer_tp_handle = fields[7] if len(fields) > 7 else None
-        if jetty_tp == "rtp":
-            assert peer_tp_handle and int(peer_tp_handle) != 0, (
-                f"RTP data plane needs a nonzero peer_tp_handle, server "
-                f"replied: {reply!r} (CTP server? restart it with "
-                f"UMC_JETTY_TP=rtp)")
-        # Announce ourselves so the server's snapshot file gains the same
-        # peer_tp_handle it just answered with (RTP without UMC_PEER_EID).
         command(f"EID {args.local_ip}")
+        reply = control.command("DESC")
+        fields = reply.split()
+        if len(fields) < 8 or fields[0] != "DESC":
+            raise RuntimeError(f"bad DESC reply: {reply!r}")
+        (server_eid, server_jetty, server_qp, server_key,
+         server_addr, server_size, server_tp) = fields[1:8]
+        # The server answers tp_handle=0 for CTP and a live handle for RTP:
+        # when nothing explicitly chose our side, follow the server instead
+        # of defaulting to ctp and silently mismatching into empty CQs.
+        server_tp = "rtp" if int(server_tp) != 0 else "ctp"
+        if not jetty_tp_explicit:
+            jetty_tp = server_tp
+            args.jetty_tp = jetty_tp
+            os.environ["UMC_JETTY_TP"] = jetty_tp
+            print(f"jetty-tp: following the server's answer ({jetty_tp})", flush=True)
+        elif jetty_tp != server_tp:
+            raise RuntimeError(
+                f"--jetty-tp {jetty_tp} contradicts the live server ({server_tp}); "
+                f"a mismatched pair hangs with empty CQs. Restart the server with "
+                f"UMC_JETTY_TP={jetty_tp} or pass --jetty-tp {server_tp}.")
+        peer_tp_handle = fields[7] if server_tp == "rtp" and int(fields[7]) != 0 else None
+        if jetty_tp == "rtp":
+            assert peer_tp_handle, (
+                f"RTP data plane needs a nonzero peer_tp_handle, server "
+                f"replied: {reply!r}")
         # The bridge consumes a YAML path, so the DESC reply is rendered into
         # that format on a memory filesystem (no disk, no cross-machine copy,
         # deleted after ub_init): the control plane stays the only source of

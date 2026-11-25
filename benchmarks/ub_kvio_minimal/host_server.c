@@ -98,9 +98,11 @@ static fn_ras_listen_t g_ras_listen_stop;  /* optional cleanup symbol */
 static void *g_ras;            /* RaSocketInit handle */
 static void *g_ras_fd;         /* accepted control connection */
 /* Line-oriented '\n'-terminated request/reply protocol on both transports;
- * fputs on an unbuffered stream and the RaSocket send loop behave alike. */
+ * fputs on an unbuffered stream and the RaSocket send loop behave alike.
+ * 1 KiB: the DESC bootstrap reply alone is ~480 bytes (128B mem key hex,
+ * 64B qp key hex, EID hex, numbers) and a short vsnprintf sends nothing. */
 static int ctrl_sendf(const char *fmt, ...) {
-    char buf[192];
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     const int len = vsnprintf(buf, sizeof buf, fmt, ap);
@@ -1237,6 +1239,10 @@ static int parse_peer_eid(urma_eid_t *peer_eid) {
 static urma_eid_t g_peer_eid;
 static int peer_eid_known;
 static int peer_tp_handle_pending;
+/* The exported seg context is freed right after the YAML snapshot; DESC
+ * answers from this copy instead of the dangling pointer. */
+static unsigned char g_mem_key[128];
+static uint32_t g_mem_key_size;
 static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
                            urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
     const uint64_t handle = lookup_tp(ctx, jetty, peer_eid);
@@ -1332,6 +1338,8 @@ int main(int argc, char **argv) {
      * the connected client announces its EID — so no server-side pre-
      * configuration is required. CTP exports never carry it. */
     if (rtp && !peer_eid_known) { peer_tp_handle_pending = 1; }
+    memcpy(g_mem_key, exported, exported_size);
+    g_mem_key_size = exported_size;
     CHECK(fclose(f) == 0); urma_put_seg_ctx(exported);
     /* Append the RTP peer_tp_handle to the endpoint file once the peer EID
      * is known: at startup from UMC_PEER_EID (file-copy deployments), or at
@@ -1434,9 +1442,9 @@ int main(int argc, char **argv) {
             char key_hex[2 * 128 + 1] = {0}, qp_hex[2 * 64 + 1] = {0},
                  eid_hex[2 * 16 + 1] = {0};
             static const char digits[] = "0123456789abcdef";
-            for (uint32_t i = 0; i < exported_size; ++i) {
-                key_hex[2 * i] = digits[exported[i] >> 4];
-                key_hex[2 * i + 1] = digits[exported[i] & 15];
+            for (uint32_t i = 0; i < g_mem_key_size; ++i) {
+                key_hex[2 * i] = digits[g_mem_key[i] >> 4];
+                key_hex[2 * i + 1] = digits[g_mem_key[i] & 15];
             }
             for (int i = 0; i < 64; ++i) {
                 qp_hex[2 * i] = digits[qp[i] >> 4];
