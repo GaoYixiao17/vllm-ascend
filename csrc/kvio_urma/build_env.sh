@@ -212,7 +212,18 @@ if [ "$with_wheel" = 1 ]; then
     command -v python3 >/dev/null 2>&1 || die "python3 not found for --with-wheel"
     python3 -c "import torch, torch_npu" ||
         die "--with-wheel needs torch and torch_npu importable in this python"
-    note "wheel: building kvio-ubc companion"
+    # Source-derived wheel version: rebuilds must upgrade cleanly over a
+    # previously installed 0.1.0, or pip silently keeps the stale wrappers
+    # (aiv_init_wire/aiv_attach/local_eid) with "same version installed".
+    KVIO_UBC_VERSION="0.1.0.$(date +%Y%m%d%H%M)"
+    git_sha="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)"
+    if [ -n "$git_sha" ]; then
+        KVIO_UBC_VERSION="0.1.0.g${git_sha}"
+        [ -n "$(git -C "$repo" status --porcelain -- "$src/torch_extension" 2>/dev/null)" ] &&
+            KVIO_UBC_VERSION="${KVIO_UBC_VERSION}.dirty"
+    fi
+    export KVIO_UBC_VERSION
+    note "wheel: building kvio-ubc ${KVIO_UBC_VERSION}"
     (cd "$repo" && python3 -m pip wheel --no-deps --no-build-isolation \
         "$src/torch_extension" -w "$out")
     note "wheel written to $out"

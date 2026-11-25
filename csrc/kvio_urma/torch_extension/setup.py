@@ -14,7 +14,11 @@ cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit
 
 setup(
     name="kvio-ubc",
-    version="0.1.0",
+    # Rebuilds carry a source-derived local version (exported by
+    # build_env.sh --with-wheel, falling back to a timestamp) so pip
+    # upgrades instead of reporting "already installed with the same
+    # version" for a wheel whose contents actually changed.
+    version=os.environ.get("KVIO_UBC_VERSION", "0.1.0"),
     description="NPU UBC KV transport companion library",
     py_modules=["ubc_kv_ops"],
     package_dir={"": str(root)},
