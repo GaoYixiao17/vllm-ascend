@@ -1309,8 +1309,16 @@ int main(int argc, char **argv) {
      * so the client's connect request must carry the same values. */
     hccp_ip_t bind_ip;
     memset(&bind_ip, 0, sizeof bind_ip);
+    /* Unset UMC_OOB_MODE auto-selects: the deployment's device class decides.
+     * A udma device name with no Ascend driver means a pure-CPU UB host where
+     * RaSocket cannot exist; the ras_tcp wire-compat acceptor is the only
+     * correct default there. Anything else keeps ra_socket. The launcher
+     * performs the same classification; this covers direct binary runs. */
     const char *oob_mode = getenv("UMC_OOB_MODE");
-    if (!oob_mode || !*oob_mode || !strcasecmp(oob_mode, "ra_socket")) oob_mode = "ra_socket";
+    if (!oob_mode || !*oob_mode) {
+        int pure_cpu = strncmp(argv[1], "udma", 4) == 0 && access("/usr/local/Ascend/driver/libascend_hal.so", F_OK) != 0;
+        oob_mode = pure_cpu ? "ras_tcp" : "ra_socket";
+    } else if (!strcasecmp(oob_mode, "ra_socket")) oob_mode = "ra_socket";
     else if (!strcasecmp(oob_mode, "tcp")) oob_mode = "tcp";
     else if (!strcasecmp(oob_mode, "ras_tcp")) oob_mode = "ras_tcp";
     else { fprintf(stderr, "UMC_OOB_MODE must be ra_socket, tcp or ras_tcp, got %s\n", oob_mode); return 2; }

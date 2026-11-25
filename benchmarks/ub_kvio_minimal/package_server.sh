@@ -252,13 +252,54 @@ cat > "$root/run_server.sh" <<'EOF'
 #   UMC_PHY_ID=<n>         Ascend device index whose namespace owns the EID
 #                          (default 0); the NPU client passes the same index
 #                          to ub_init as phy_id.
-#   USE_SYSTEM_LIBS=1      use the target host's own URMA libraries instead of
-#                          the bundled ones (needed when the bundled liburma
-#                          does not match the local ubcore kernel driver).
+#   USE_SYSTEM_LIBS=auto|1|0
+#                          1: use the target host's own URMA libraries
+#                          instead of the bundled ones (needed when the
+#                          bundled liburma does not match the local ubcore
+#                          kernel driver). Default 'auto': switch to the
+#                          system stack exactly when the target carries
+#                          its own liburma in the ldconfig cache — the
+#                          usual case for pure-CPU UB hosts (ASU) that
+#                          ship a matching urma userland with their
+#                          kernel driver. Set 0 to force the bundled
+#                          libraries.
+#   UMC_OOB_MODE           control-plane mode; 'auto' by default. Pure-CPU UB
+#                          hosts (udma device, no NPU) select ras_tcp
+#                          automatically; NPU hosts keep ra_socket. Explicit
+#                          ra_socket|tcp|ras_tcp still overrides.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-if [ "${USE_SYSTEM_LIBS:-0}" != "1" ] && [ -d "$here/lib" ] && compgen -G "$here/lib/*.so*" >/dev/null; then
+system_urma=""
+if command -v ldconfig >/dev/null 2>&1; then
+    system_urma="$(ldconfig -p 2>/dev/null | awk '/liburma\.so/{print $NF; exit}' || true)"
+fi
+use_system_libs="${USE_SYSTEM_LIBS:-auto}"
+use_bundled=0
+case "$use_system_libs" in
+    1) ;;
+    0) use_bundled=1 ;;
+    auto) if [ -z "$system_urma" ]; then use_bundled=1; fi ;;
+    *) echo "ERROR: USE_SYSTEM_LIBS must be auto, 0 or 1 (got $USE_SYSTEM_LIBS)" >&2; exit 2 ;;
+esac
+if [ "$use_system_libs" = "auto" ] && [ -n "$system_urma" ]; then
+    echo "== USE_SYSTEM_LIBS=auto: system liburma found ($system_urma); using the system urma stack" >&2
+fi
+if [ "$use_bundled" = 1 ] && [ -d "$here/lib" ] && compgen -G "$here/lib/*.so*" >/dev/null; then
     export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+# Control-plane default: a udma device with no Ascend stack means a pure-CPU
+# UB host — RaSocket cannot exist there; the ras_tcp wire-compat acceptor is
+# the only correct default. Keep ra_socket where an Ascend driver exists.
+if [ -z "${UMC_OOB_MODE:-}" ]; then
+    # Pure-CPU UB host: has a urma stack but neither the Ascend driver nor
+    # any davinci device node.
+    if [ -n "$system_urma" ] && [ ! -e /usr/local/Ascend/driver/libascend_hal.so ] \
+        && ! ls /dev/davinci* >/dev/null 2>&1; then
+        export UMC_OOB_MODE=ras_tcp
+        echo "== UMC_OOB_MODE=auto: pure-CPU UB host detected; defaulting to ras_tcp" >&2
+    else
+        export UMC_OOB_MODE=ra_socket
+    fi
 fi
 # Locate the RaSocket provider (libra.so, preferred, or libhccp.so; same
 # ABI) and put its directory on LD_LIBRARY_PATH. The build host often has
@@ -385,8 +426,10 @@ chmod 0755 "$root/run_server.sh"
     fi
     echo
     echo "NOTE: the bundled liburma must match the target host's ubcore kernel"
-    echo "driver. On version mismatch run with USE_SYSTEM_LIBS=1 if the target"
-    echo "has its own URMA stack installed."
+    echo "driver. This launcher defaults to USE_SYSTEM_LIBS=auto: when the"
+    echo "target carries its own liburma in the ldconfig cache (pure-CPU UB"
+    echo "hosts usually do), the system stack wins automatically; set"
+    echo "USE_SYSTEM_LIBS=0 to force the bundled libraries."
     echo
     echo "NOTE: lib/urma/ carries the device providers liburma dlopens from its"
     echo "own directory (invisible to ldd). Missing providers = zero devices"
