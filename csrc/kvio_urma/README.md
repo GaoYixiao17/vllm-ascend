@@ -9,6 +9,12 @@ The existing planner class is reused only to generate its device descriptor ABI.
 Architecture and the 2026-11-15 validation scope are summarized in the
 [KVIO architecture and UBC validation record](../../docs/source/developer_guide/Design_Documents/kvio_ubc_architecture_and_validation.md).
 
+The fused Gather's wait-kernel core occupancy (CQ polling on AIVs) and the
+three incremental schemes to remove or hide it — fold-into-finish serial
+sweep, stream-ordered AICPU sleep-poll operator, inter-layer early issue —
+are analyzed in
+[dsa_kv_gather poll de-occupency](docs/dsa_kv_gather_poll_offload.md).
+
 ## Supported initial scope
 
 - Ascend950DT / CANN 9.1.0, UB_CTP or UB_RTP transport-point type, one dedicated live token-none Host segment.
