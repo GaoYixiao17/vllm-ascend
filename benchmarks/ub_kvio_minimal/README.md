@@ -61,6 +61,20 @@ Otherwise copy the provider off a node that has it — into the package's
 `lib/` dir, or pointed at with `UMC_HCCP_LIB`, or given to the packer via
 `HCCP_LIB=<path>`.
 
+One more dlopen'd dependency the packer handles explicitly: liburma loads
+its **device providers** from an `urma/` directory *sibling to the loaded
+liburma.so* (its own path via `dladdr` + `/urma`), and only sysfs devices a
+provider matches become URMA devices. `ldd` cannot see them, so the packer
+stages the provider set it finds next to the resolved liburma into the
+package's `lib/urma/` — exactly the scan directory of the bundled copy. A
+package without `lib/urma/` (build host had a devel-only urma install)
+enumerates **zero devices** on the target: every DEVICE argument then fails
+with "No such device" no matter the name. Remedy on the target: drop a
+provider set of a matching stack version into `lib/urma/`, or run with
+`USE_SYSTEM_LIBS=1` when the host has its own urma stack. The authoritative
+device names on any host are `cat /sys/class/ubcore/*/ubdev` and
+`ls /dev/uburma/` (what `urma_admin show` reads).
+
 The NPU client keeps using CANN's own libra.so (found through the CANN
 environment's `LD_LIBRARY_PATH`) — no change is needed there.
 

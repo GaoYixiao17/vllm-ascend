@@ -29,6 +29,9 @@
 # Output: ./NAME.tar.gz containing
 #   NAME/bin/host_server      the server binary
 #   NAME/lib/*.so             URMA closure excluding base system libraries
+#   NAME/lib/urma/*.so        urma device providers (dlopen'd by liburma from
+#                             a sibling urma/ dir; invisible to ldd — without
+#                             them the bundled liburma sees zero devices)
 #   NAME/run_server.sh        relocatable launcher (LD_LIBRARY_PATH, --selftest)
 #   NAME/MANIFEST.txt         provenance, sha256 of every bundled file
 #
@@ -70,6 +73,29 @@ for lib in "${libs[@]}"; do
         bundle+=("$lib")
     fi
 done
+
+# liburma dlopens its device providers from a sibling "urma/" directory next
+# to the loaded library (urma_main.c: dladdr on its own path + "/urma"), and
+# only sysfs devices matched by a provider become urma devices. Those .so
+# files are invisible to ldd of the server binary — the same blind spot the
+# RaSocket provider has — so a package shipping liburma.so.1 without lib/urma/
+# enumerates ZERO devices on the target and every device name fails with
+# "No such device". Bundle the provider directory found next to the resolved
+# liburma; when this build host has none (a devel-only install), warn loudly
+# instead: the deployer must either drop the providers into lib/urma/ of the
+# unpacked package or run with USE_SYSTEM_LIBS=1 against the target's own
+# urma stack.
+urma_lib_path=""
+for lib in "${libs[@]}"; do
+    case "$(basename "$lib")" in
+        liburma.so*) urma_lib_path="$lib"; break ;;
+    esac
+done
+provider_dir=""
+if [ -n "$urma_lib_path" ] && [ -d "$(dirname "$urma_lib_path")/urma" ]; then
+    provider_dir="$(dirname "$urma_lib_path")/urma"
+fi
+
 
 # The RaSocket control plane provider is dlopen'd and therefore never shows
 # up in ldd output of the server binary: discover it explicitly and bundle it
@@ -145,6 +171,34 @@ install -m 0755 "$server" "$root/bin/host_server"
 for lib in "${bundle[@]}"; do
     install -m 0755 "$lib" "$root/lib/"
 done
+
+# Provider staging: lib/urma/ must sit next to the bundled liburma so the
+# loaded library's dladdr-based scan (<own dir>/urma) finds it at run time
+# (run_server.sh puts lib/ first on LD_LIBRARY_PATH, so the bundled copy is
+# the one that loads, and lib/urma is exactly its scan directory).
+n_prov=0
+if [ -n "$provider_dir" ]; then
+    mkdir -p "$root/lib/urma"
+    for so in "$provider_dir"/liburma*.so; do
+        [ -f "$so" ] || continue
+        install -m 0755 "$so" "$root/lib/urma/"
+        note "adding urma provider: $(basename "$so")"
+        n_prov=$((n_prov + 1))
+    done
+    if [ "$n_prov" -eq 0 ]; then
+        rmdir "$root/lib/urma" 2>/dev/null || true
+    fi
+fi
+if [ "$n_prov" -eq 0 ]; then
+    note "WARNING: no urma providers found (looked next to ${urma_lib_path:-liburma})"
+    note "  The bundled liburma will enumerate ZERO devices on the target and"
+    note "  every DEVICE argument fails with 'No such device'. Fix: copy a"
+    note "  provider set (liburma*.so from <urma-lib-dir>/urma/, same stack"
+    note "  version as the target's ubcore driver) into lib/urma/ of the"
+    note "  unpacked package, or run with USE_SYSTEM_LIBS=1 when the target"
+    note "  host has its own urma stack installed."
+fi
+
 
 cat > "$root/run_server.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -311,9 +365,25 @@ chmod 0755 "$root/run_server.sh"
     echo "Bundled libraries (base system libs excluded; the target provides them):"
     for lib in "${bundle[@]}"; do echo "  $(basename "$lib") <- $lib"; done
     echo
+    echo "Bundled urma providers (staged into lib/urma/):"
+    if [ "$n_prov" -gt 0 ]; then
+        for so in "$root/lib/urma"/liburma*.so; do
+            [ -f "$so" ] && echo "  $(basename "$so")"
+        done
+    else
+        echo "  (none — see the providers NOTE below)"
+    fi
+    echo
     echo "NOTE: the bundled liburma must match the target host's ubcore kernel"
     echo "driver. On version mismatch run with USE_SYSTEM_LIBS=1 if the target"
     echo "has its own URMA stack installed."
+    echo
+    echo "NOTE: lib/urma/ carries the device providers liburma dlopens from its"
+    echo "own directory (invisible to ldd). Missing providers = zero devices"
+    echo "enumerated = every DEVICE name fails with 'No such device'. When the"
+    echo "package ships without lib/urma (build host had a devel-only urma"
+    echo "install), copy a provider set of a matching stack version into"
+    echo "lib/urma/ on the target, or run with USE_SYSTEM_LIBS=1."
     echo
     echo "NOTE: the RaSocket control-plane provider (libra.so preferred, or"
     echo "libhccp.so; same ABI, UMC_OOB_MODE=ra_socket by default) is optional:"
