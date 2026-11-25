@@ -338,9 +338,11 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--operations", nargs="+", choices=["GET", "PUT"], default=["GET", "PUT"])
     parser.add_argument("--result", default="npu-result.json")
-    parser.add_argument("--jetty-tp", choices=["ctp", "rtp"], default=os.environ.get("UMC_JETTY_TP", "ctp"),
-                        help="Transport-point type: ctp is UB-C (default), rtp is UB-G. "
-                             "Forwarded to the UMC runtime through UMC_JETTY_TP and must match the server.")
+    parser.add_argument("--jetty-tp", choices=["ctp", "rtp"], default=None,
+                        help="Transport-point type: ctp is UB-C, rtp is UB-G. Unset "
+                             "follows the endpoint file's transport field, then the "
+                             "UMC_JETTY_TP env, then ctp. Forwarded to the UMC runtime "
+                             "through UMC_JETTY_TP and must match the server.")
     parser.add_argument("--oob-mode", choices=["ra_socket", "tcp"],
                         default=os.environ.get("UMC_OOB_MODE", "ra_socket"),
                         help="Control-plane transport to host_server: ra_socket (default, for "
@@ -349,9 +351,34 @@ def main():
     parser.add_argument("--reciprocal-import-log", help="Log receiving this process's UMC stdout/stderr; experimental RM reciprocal import")
     args = parser.parse_args()
     # UB-G keeps the Ubc profile and flips only the transport-point type to RTP;
-    # nothing normalizes CTP into RTP implicitly, so the switch must be explicit
-    # and symmetric on both ends.
-    os.environ["UMC_JETTY_TP"] = args.jetty_tp
+    # nothing normalizes CTP into RTP implicitly, so the choice must be symmetric
+    # on both ends. The server declares its type in the endpoint file
+    # (transport: UB_RTP/UB_CTP); an explicit --jetty-tp or UMC_JETTY_TP env
+    # still overrides, but disagreeing with the file is refused loudly instead
+    # of the silent empty-CQ hang a mismatch otherwise produces.
+    endpoint_tp = None
+    try:
+        endpoint_text = Path(args.endpoints).read_text()
+        m = re.search(r"^\s*transport:\s*UB_(RTP|CTP)\b", endpoint_text, re.M)
+        if m:
+            endpoint_tp = m.group(1).lower()
+    except OSError:
+        pass  # ub_init reports the missing file with full context
+    if args.jetty_tp is not None:
+        jetty_tp = args.jetty_tp
+    elif os.environ.get("UMC_JETTY_TP"):
+        jetty_tp = os.environ["UMC_JETTY_TP"]
+    else:
+        jetty_tp = endpoint_tp or "ctp"
+        print(f"jetty-tp: following endpoint file transport={jetty_tp}", flush=True)
+    if endpoint_tp and endpoint_tp != jetty_tp:
+        parser.error(
+            f"--jetty-tp {jetty_tp} contradicts the endpoint file's transport "
+            f"UB_{endpoint_tp.upper()}; a mismatched pair hangs with empty CQs. "
+            f"Restart the server with UMC_JETTY_TP={jetty_tp} or pass "
+            f"--jetty-tp {endpoint_tp}.")
+    args.jetty_tp = jetty_tp
+    os.environ["UMC_JETTY_TP"] = jetty_tp
     if not all(1 <= n <= 4096 for n in args.counts) or args.rounds < 1:
         parser.error("counts must be 1..4096 and rounds positive")
     import torch

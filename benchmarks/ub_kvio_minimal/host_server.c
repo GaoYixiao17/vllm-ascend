@@ -1174,14 +1174,29 @@ static int ctrl_ready(void) {
 }
 /* UB-G keeps the Ubc profile and flips only the transport-point type: the
  * server mirrors the NIDS UMC switch, defaulting to CTP under RM and using RTP
- * only when UMC_JETTY_TP=rtp. Nothing here normalizes CTP into RTP. */
-static int use_rtp(void) {
+ * only when UMC_JETTY_TP=rtp. Nothing here normalizes CTP into RTP. The one
+ * exception is the pure-CPU UB host: cross-switch is its only deployment
+ * shape, and the reference server there defaults to RTP, so UMC_JETTY_TP
+ * unset selects rtp exactly on udma devices without the Ascend driver. */
+static int is_pure_cpu_ub_host(const char *device_name) {
+    /* A udma device with no Ascend driver: no NPU, no HDC — the ASU shape. */
+    return strncmp(device_name, "udma", 4) == 0 &&
+           access("/usr/local/Ascend/driver/libascend_hal.so", F_OK) != 0;
+}
+static int use_rtp(const char *device_name) {
     const char *env = getenv("UMC_JETTY_TP");
-    if (!env || !*env) return 0;
-    if (!strcasecmp(env, "rtp")) return 1;
-    if (!strcasecmp(env, "ctp")) return 0;
-    fprintf(stderr, "UMC_JETTY_TP must be ctp or rtp, got %s\n", env);
-    exit(2);
+    if (env && *env) {
+        if (!strcasecmp(env, "rtp")) return 1;
+        if (!strcasecmp(env, "ctp")) return 0;
+        fprintf(stderr, "UMC_JETTY_TP must be ctp or rtp, got %s\n", env);
+        exit(2);
+    }
+    if (is_pure_cpu_ub_host(device_name)) {
+        fprintf(stderr, "UMC_JETTY_TP=auto: pure-CPU UB host; "
+                "defaulting to rtp (cross-switch UB-G; set UMC_JETTY_TP=ctp to override)\n");
+        return 1;
+    }
+    return 0;
 }
 /* Discover the RTP transport point from this server's JFS EID towards the
  * peer EID. The newest (last) entry is selected: TPs left behind by
@@ -1228,7 +1243,15 @@ int main(int argc, char **argv) {
         cap = (size_t)bytes;
     }
     setbuf(stdout, NULL);
-    const int rtp = use_rtp();
+    const int rtp = use_rtp(argv[1]);
+    if (rtp && !getenv("UMC_PEER_EID")) {
+        /* The RTP export publishes the server-to-client TP handle from
+         * UMC_PEER_EID; without it the endpoint file carries none and the
+         * client's import fails with an opaque EINVAL. Warn now, not there. */
+        fprintf(stderr, "WARNING: UMC_JETTY_TP=rtp without UMC_PEER_EID: the "
+                "endpoint file will carry no peer_tp_handle and the NPU "
+                "client's import will fail. Set UMC_PEER_EID=<client EID>.\n");
+    }
     urma_init_attr_t init = {0}; CHECK(urma_init(&init) == 0);
     urma_device_t *dev = urma_get_device_by_name(argv[1]);
     if (dev == NULL) {
@@ -1316,8 +1339,7 @@ int main(int argc, char **argv) {
      * performs the same classification; this covers direct binary runs. */
     const char *oob_mode = getenv("UMC_OOB_MODE");
     if (!oob_mode || !*oob_mode) {
-        int pure_cpu = strncmp(argv[1], "udma", 4) == 0 && access("/usr/local/Ascend/driver/libascend_hal.so", F_OK) != 0;
-        oob_mode = pure_cpu ? "ras_tcp" : "ra_socket";
+        oob_mode = is_pure_cpu_ub_host(argv[1]) ? "ras_tcp" : "ra_socket";
     } else if (!strcasecmp(oob_mode, "ra_socket")) oob_mode = "ra_socket";
     else if (!strcasecmp(oob_mode, "tcp")) oob_mode = "tcp";
     else if (!strcasecmp(oob_mode, "ras_tcp")) oob_mode = "ras_tcp";

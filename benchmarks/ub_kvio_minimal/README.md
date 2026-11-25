@@ -58,7 +58,16 @@ deployment the no-env run:
 `USE_SYSTEM_LIBS` defaults to `auto` (system liburma in the ldconfig cache
 wins — the usual pure-CPU UB host case), `UMC_OOB_MODE` defaults to
 `ras_tcp` on udma devices without an Ascend driver, and `BIND_IP ::` binds
-every local address. Explicit values still override each default.
+every local address. `UMC_JETTY_TP` also auto-defaults to `rtp` on
+pure-CPU UB hosts (their only deployment shape is cross-switch UB-G; the
+reference ASU server defaults the same way) — set `UMC_JETTY_TP=ctp` to
+override. RTP additionally needs `UMC_PEER_EID=<client EID>` so the
+endpoint file carries `peer_tp_handle`; the server warns at startup when
+it is missing. The client side needs no matching flag: an unset
+`--jetty-tp` follows the endpoint file's `transport:` field, and an
+explicit value that contradicts it is rejected with guidance instead of
+the silent empty-CQ hang a mismatched pair produces. Explicit values
+still override each default.
 
 **BIND_IP `::`** is production parity with kv_hash_staged_server's
 `--bind ::`: one dual-stack wildcard listener accepts connections addressed
@@ -192,10 +201,13 @@ connects the server's embedded IPv4 instead. This control-plane choice is
 independent of the UMC data-path bootstrap, which stays `static_config`
 through the endpoint file.
 
-UB-G clients must switch the transport-point type explicitly
-(`export UMC_JETTY_TP=rtp` or `--jetty-tp rtp`) and use an endpoint file from
-an RTP server. The profile stays `ubc` on both paths; nothing normalizes CTP
-into RTP, and mismatched sides hang with empty CQs rather than erroring.
+UB-G clients switch the transport-point type with `export
+UMC_JETTY_TP=rtp` or `--jetty-tp rtp`, or simply leave `--jetty-tp` unset:
+it then follows the RTP server's endpoint file (the server's own default
+on pure-CPU UB hosts). A value that contradicts the endpoint file is
+rejected with guidance. The profile stays `ubc` on both paths; nothing
+normalizes CTP into RTP, and mismatched sides are refused rather than
+left hanging with empty CQs.
 
 The server terminates after the client sends `QUIT`. It accepts one client.
 Use `--operations PUT --rounds 1` to diagnose writes independently. The optional
