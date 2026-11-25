@@ -151,7 +151,7 @@ static unsigned int ctrl_port;
 static int ctrl_family;
 static int g_tcp_listen = -1;
 static int g_ras_wire;          /* UMC_OOB_MODE=ras_tcp: drain the RaSocket frame */
-static int g_bind_any;          /* BIND_IP ::/any/*: wildcard, production style */
+static int g_bind_any;          /* BIND_IP wildcard (::, any, or *): production style */
 static void ctrl_close(void) {
     if (g_tcp) { fclose(g_tcp); g_tcp = NULL; return; }
     if (g_ras && g_ras_listen_stop) {
