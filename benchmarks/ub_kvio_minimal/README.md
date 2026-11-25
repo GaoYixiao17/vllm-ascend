@@ -142,8 +142,10 @@ passes to `ub_init` as `phy_id`.
 
 Requirements: two A5 machines with a configured UB fabric, matching
 URMA/CANN drivers, native URMA development headers on the Host server,
-libra.so (CANN's copy) on the NPU machine for the client, and the Python
-3.12 NIDS bundle in the NPU container. The server host needs only the
+libra.so (CANN's copy) on the NPU machine for the client, and, for the
+optional zero-compile smoke only, the Python 3.12 NIDS bundle in the NPU
+container (the recommended native client below needs none of it). The
+server host needs only the
 Ascend driver (its libascend_hal.so carries the HAL-direct RaSocket
 backend). The initial target is one 576-byte
 IO. Do not increase the count until both operations pass.
@@ -234,6 +236,53 @@ on pure-CPU UB hosts). A value that contradicts the endpoint file is
 rejected with guidance. The profile stays `ubc` on both paths; nothing
 normalizes CTP into RTP, and mismatched sides are refused rather than
 left hanging with empty CQs.
+
+## UB-G with the native client (no NIDS bundle)
+
+`npu_client.py` above drives the pinned prebuilt NIDS/UMC bundle
+(`nids_container_e2e`, commit 93cfae2) — a zero-compile convenience smoke.
+The recommended UB-G path reuses the UB-C-validated native operators
+instead (`csrc/kvio_urma`): the queue/WQE engine is transport-agnostic, and
+UB-G adds only the endpoint transport declaration plus the peer TP handle,
+both already implemented (`endpoint.hpp`, `runtime.cpp`'s RTP EXP import).
+No `nids_container_e2e` library, vendor package or `ASCEND_CUSTOM_OPP_PATH`
+is involved; the pool loads `libkvio_urma.so` and `kernel.o` by path, and
+the control plane is plain TCP to this same host_server (CLEAR/CRC/QUIT).
+
+On A5 (aarch64, CANN 9.1, bisheng, URMA UMDK devel):
+
+```bash
+bash csrc/kvio_urma/build_env.sh --tier native --with-wheel --with-server
+```
+
+On the ASU host, start the RTP exporter with the client's EID so the
+endpoint file is complete from startup — the native client reads the file
+once, before any control connection, so the startup-complete form is the
+one it needs:
+
+```bash
+UMC_JETTY_TP=rtp UMC_PEER_EID=<a5-eid> \
+    ./run_server.sh udma1 :: 29761 endpoint.yaml
+```
+
+Copy `endpoint.yaml` to A5 after `READY`, then run the transport
+integration test (TCP only clears/checks the pool; payload is one-sided
+URMA):
+
+```bash
+python benchmarks/npu_urma_minimal/native_backend_e2e.py \
+    --endpoint endpoint.yaml \
+    --library ~/kvio-build/libkvio_urma.so \
+    --kernel  ~/kvio-build/kernel.o \
+    --server <ASU-ipv4> --port 29761
+```
+
+`benchmarks/ubc_fuse/` exercises the same transport through the fused
+`UrmaGatherPool` once `torch.ops._C_ascend.dsa_kv_gather.urma` is
+registered (build the extension per its README). An RTP import failure
+surfaces as `tpn=0` or EINVAL in the client log — the full contract,
+including the fixed zero PSN and the newest-TP-entry selection, is in
+`csrc/kvio_urma/README.md` under "RTP (UB-G) import contract".
 
 The server terminates after the client sends `QUIT`. It accepts one client.
 Use `--operations PUT --rounds 1` to diagnose writes independently. The optional

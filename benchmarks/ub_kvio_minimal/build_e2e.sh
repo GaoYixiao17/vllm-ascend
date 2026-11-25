@@ -8,13 +8,14 @@
 #                  keeps changing — then packaged with its URMA/RaSocket
 #                  closure by package_server.sh. Needs gcc and the URMA UMDK
 #                  library only; no CANN.
-#   A5 (client):   a git-archive source tarball; the committed
-#                  nids_container_e2e bundle (prebuilt UMC core + vendor op
-#                  package) needs no build and npu_client.py runs from
-#                  source, so the A5 side has nothing to compile.
-#   A5 (B stack):  optional native kvio_urma artifacts (libkvio_urma.so,
-#                  kernel.o, kvio-ubc wheel) via csrc/kvio_urma/build_env.sh;
-#                  needs aarch64 + CANN + bisheng.
+#   A5 (native):   the recommended UB-G client: build_env.sh native-tier
+#                  artifacts (libkvio_urma.so, kernel.o, kvio-ubc wheel).
+#                  Reuses the UB-C-validated operators; UB-G adds only the
+#                  endpoint transport declaration and the peer TP handle.
+#   A5 (legacy):   optional zero-compile smoke through the pinned prebuilt
+#                  nids_container_e2e bundle (93cfae2) and npu_client.py;
+#                  not on the recommended path.
+#   A5 (source):   a git-archive tarball for the relay transfer either way.
 #
 # Layers that are prebuilt-only (no source in this repository, pinned by
 # commit 93cfae2 "add NIDS e2e deployment bundle", unchanged since): libumc,
@@ -102,8 +103,9 @@ audit() {
     cat <<EOF
 == Layer map (what is rebuildable from this repository and how)
   ASU server binary        host_server.c                    this script: --stage server
-  A5 client (python)       npu_client.py                   none, runs from source
-  A5 client B stack        csrc/kvio_urma/**               this script: --stage native
+  A5 client (native, rec.) csrc/kvio_urma/**               this script: --stage native
+  A5 client (legacy smoke) npu_client.py + pinned bundle   none; optional
+                           (nids_container_e2e, 93cfae2)
   vendor AscendC kernels   vendors/.../ascendc/*.cpp       CANN opbuild pipeline (not
                                                              wired here; sources unchanged)
   vendor host/proto/api    prebuilt .so only               no source in this repo
