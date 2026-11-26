@@ -280,13 +280,38 @@ every dependency, which is the usual source of a connect timeout on
 air-gapped hosts.
 
 On the ASU host, build and start the RTP exporter with no client
-identity at all (the smoke needs only `host_server`, not the wheel):
-`bash csrc/kvio_urma/build_env.sh --tier cpu --with-server` in the same
-source tree, then:
+identity at all (the smoke needs only `host_server`, not the wheel).
+Two ways to get the binary:
 
 ```bash
-UMC_JETTY_TP=rtp ~/kvio-build/host_server udma1 :: 29761 endpoint.yaml
+# (a) build on the ASU itself (needs gcc + the URMA UMDK headers):
+bash csrc/kvio_urma/build_env.sh --tier cpu --with-server
+
+# (b) build on A5 and ship the binary back (no compiler needed on
+#     the ASU; the binary is a single static-ish gcc artifact — only
+#     a matching architecture and liburma at run time matter):
+#   on A5:  bash csrc/kvio_urma/build_env.sh --tier cpu --with-server
+#           tar czf kvio-host-server.tar.gz -C ~/kvio-build host_server
+#           scp kvio-host-server.tar.gz <ASU>:~/
+#   on ASU: mkdir -p ~/kvio-server && tar xzf kvio-host-server.tar.gz -C ~/kvio-server
 ```
+
+Then start it (no `UMC_OOB_MODE`: a pure-CPU UB host auto-selects
+`ras_tcp` — a plain TCP listener that drains the 256-byte RaSocket
+connection frame each client sends after the handshake):
+
+```bash
+UMC_JETTY_TP=rtp ~/kvio-server/host_server udma1 :: 29761 \
+    ~/kvio-server/endpoint.yaml
+```
+
+The first success marker on the server console is
+`RaSocket-wire frame consumed: tag=kvio-smoke peer_dev_id=<id>` when
+the A5 client connects. On the ASU verify the binary's runtime deps
+with `ldd`: it needs `liburma.so.1` (resolve via the ASU's own URMA
+stack — do not copy A5's liburma over a mismatched driver stack) and
+a glibc at least as new as the A5 build host's; a GLIBC version error
+means the ASU userspace is older — build on the ASU instead (option a).
 
 The client's transport point toward the server only exists after the
 client creates its local jetty/QP — the driver builds it then — so a
@@ -301,7 +326,10 @@ python benchmarks/npu_urma_minimal/native_backend_e2e.py \
     --bootstrap --server <ASU-ipv4> --port 29761
 ```
 
-The bootstrap is two-phase because of the TP timing above:
+The bootstrap is two-phase because of the TP timing above, and the
+client speaks the wire handshake the production server expects — the
+256-byte RaSocket connection frame (tag `kvio-smoke` + decimal
+physical device id, NUL padded) is sent before the first command:
 
 1. the client queries `TRANSPORT` and follows the server's answer
    (`--transport rtp` additionally asserts it);

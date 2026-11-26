@@ -115,9 +115,34 @@ def exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_
         consumer.shutdown()
 
 
+# Wire-compatible RaSocket connection frame, mirroring the device-side
+# RsSocketTagSync the production server drains: 192 bytes of tag text
+# (NUL padded), then 64 bytes of decimal physical device id (NUL padded).
+# The smoke host_server in ras_tcp mode — its default on pure-CPU UB
+# hosts — consumes exactly these 256 bytes after the TCP handshake before
+# the line protocol starts, so this must be the first thing on the wire.
+RAS_TAG = b"kvio-smoke"
+RAS_TAG_SIZE = 192
+RAS_DEV_ID_SIZE = 64
+
+
+def ras_tag_frame(device_id):
+    frame = bytearray(RAS_TAG_SIZE + RAS_DEV_ID_SIZE)
+    frame[: len(RAS_TAG)] = RAS_TAG
+    digits = str(device_id).encode()
+    frame[RAS_TAG_SIZE : RAS_TAG_SIZE + len(digits)] = digits
+    return bytes(frame)
+
+
 def run(args):
     torch.npu.set_device(0)
     connection = socket.create_connection((args.server, args.port), timeout=30)
+    # Handshake frame first: ras_tcp servers drain it before any command.
+    import ubc_kv_ops
+
+    connection.sendall(
+        ras_tag_frame(ubc_kv_ops.physical_device_id(torch.npu.current_device()))
+    )
     control = connection.makefile("rwb", buffering=0)
 
     def command(text):
