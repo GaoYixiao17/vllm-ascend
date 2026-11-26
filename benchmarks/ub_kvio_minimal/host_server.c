@@ -97,6 +97,19 @@ static fn_ras_deinit_t g_ras_deinit;
 static fn_ras_listen_t g_ras_listen_stop;  /* optional cleanup symbol */
 static void *g_ras;            /* RaSocketInit handle */
 static void *g_ras_fd;         /* accepted control connection */
+#define CTRL_MAX_CONNS 32
+typedef struct ctrl_conn {
+    int fd;                     /* -1 = free slot (or the ra_socket pseudo-conn) */
+    char in[512];
+    size_t len;                 /* buffered partial line bytes */
+    int eid_known;              /* this connection announced a peer EID */
+    urma_eid_t peer_eid;
+    uint64_t tp_handle;         /* TP toward peer_eid, queried on announce */
+    urma_target_jetty_t *peer;  /* experimental IMPORT target (per connection) */
+} ctrl_conn;
+static ctrl_conn g_conns[CTRL_MAX_CONNS];
+static ctrl_conn *g_cur;        /* connection whose command is being answered */
+
 /* Line-oriented '\n'-terminated request/reply protocol on both transports;
  * fputs on an unbuffered stream and the RaSocket send loop behave alike.
  * 1 KiB: the DESC bootstrap reply alone is ~480 bytes (128B mem key hex,
@@ -199,18 +212,6 @@ static void ctrl_close(void) {
  * EID announce re-queries the TP list and selects the newest entry (the
  * same last-entry selection the NIDS reference server and perftest use),
  * which naturally follows the fresh TP of the new instance. */
-#define CTRL_MAX_CONNS 32
-typedef struct ctrl_conn {
-    int fd;                     /* -1 = free slot (or the ra_socket pseudo-conn) */
-    char in[512];
-    size_t len;                 /* buffered partial line bytes */
-    int eid_known;              /* this connection announced a peer EID */
-    urma_eid_t peer_eid;
-    uint64_t tp_handle;         /* TP toward peer_eid, queried on announce */
-    urma_target_jetty_t *peer;  /* experimental IMPORT target (per connection) */
-} ctrl_conn;
-static ctrl_conn g_conns[CTRL_MAX_CONNS];
-static ctrl_conn *g_cur;        /* connection whose command is being answered */
 /* True while the TCP/ras_tcp listener is up: connections arrive on sockets.
  * ra_socket mode never has a listener; its single connection uses slot 0. */
 static int g_tcp_listener_up;
@@ -1575,7 +1576,6 @@ next_round: ;
         if (!serve_line(&g_conns[0], line, ctx, jetty, rtp, argv[4], buf, cap)) break;
     }
     conn_drop(&g_conns[0]);
-finish:
     for (int i = 0; i < CTRL_MAX_CONNS; ++i)
         if (g_conns[i].fd >= 0 || g_conns[i].peer || g_conns[i].eid_known)
             conn_drop(&g_conns[i]);
