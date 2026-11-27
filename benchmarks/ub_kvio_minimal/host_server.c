@@ -1217,6 +1217,24 @@ static int ras_tcp_consume_frame(int fd) {
             RAS_TAG, (int)RAS_DEV_ID_SIZE, frame + RAS_TAG_SIZE);
     return 1;
 }
+/* Plain-tcp tolerance for the same frame: the native smoke client always
+ * sends the 256-byte connection frame right after connect (ras_tcp
+ * requires it), so an explicitly-configured UMC_OOB_MODE=tcp server would
+ * otherwise eat those bytes as a garbage command line and fail the first
+ * query. Peek the tag instead of assuming: clients that open with a real
+ * command (the legacy bundle client) are untouched. A peek timeout (a
+ * client that connects and stays silent) simply proceeds to the line
+ * protocol. */
+static int tcp_maybe_consume_frame(int fd) {
+    unsigned char peek[16];
+    const size_t need = strlen(RAS_TAG) + 1; /* tag text + NUL */
+    ssize_t n;
+    do { n = recv(fd, peek, sizeof peek, MSG_PEEK); } while (n < 0 && errno == EINTR);
+    if (n == 0) return 0; /* peer closed before speaking */
+    if (n < 0) return 1;  /* timeout: no frame, keep going */
+    if ((size_t)n < need || memcmp(peek, RAS_TAG, need) != 0) return 1;
+    return ras_tcp_consume_frame(fd);
+}
 /* Block until the control plane is up. ra_socket mode blocks until the one
  * client connects (legacy single-connection path). TCP/ras_tcp modes just
  * verify the listener: the multi-connection serve loop below accepts clients
@@ -1518,7 +1536,11 @@ int main(int argc, char **argv) {
                 setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof io);
                 const int one = 1;
                 setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-                if (g_ras_wire && !ras_tcp_consume_frame(conn)) { close(conn); continue; }
+                if (g_ras_wire) {
+                    if (!ras_tcp_consume_frame(conn)) { close(conn); continue; }
+                } else if (!tcp_maybe_consume_frame(conn)) {
+                    close(conn); continue;
+                }
                 ctrl_conn *c = conn_slot_new(conn);
                 if (!c) {
                     /* CTRL_MAX_CONNS is far above the 16 NPUs one A5 host

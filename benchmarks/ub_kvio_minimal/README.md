@@ -1,5 +1,9 @@
 # Minimal NPU single-sided Host-memory experiment
 
+> **跑冒烟看这里**:[B_STACK_RUNBOOK.md](B_STACK_RUNBOOK.md) —
+> 从源码包到 PASS 的 B 栈(native)完整操作流程,含故障对照表。
+> 本文件保留设计、契约与 UB-C 文件流兼容说明。
+
 Status on the tested A5 environment (2026-11-12): resource initialization and
 remote MR import succeed, but 576-byte NPU GET/PUT do not pass. GET returns
 SendWait `0x3002`; PUT returns `0x0302`, and verified Host bytes remain unchanged.
