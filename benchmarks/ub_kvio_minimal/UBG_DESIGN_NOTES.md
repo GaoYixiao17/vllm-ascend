@@ -93,27 +93,43 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 
 ## 6. 参考代码仓与文档
 
-**开源可用:**
+**本地参考 checkout(设计期真实读过的代码,工作区 `D:\code\nids-blue\` 下):**
 
-- **umdk(openEuler,已迁 AtomGit)**:<https://atomgit.com/openeuler/umdk>(gitee 镜像提示迁移)
-  内容:URMA 用户态库(**liburma,server 侧唯一链接依赖**)、TPSA(TP 管理代理)、CAM(SuperPOD 通信加速,北接 vllm/sglang)、URPC/ULOCK/USOCK。
-  用途:查 `urma_api.h` 语义、TP/link 管理、TPSA 配置行为;研究 libhccl 类配置加载逻辑时的开源对照。
-  注意:构建文档显示 URMA 部分走 Bazel(`src/urma/urma_bazel.sh`),openEuler 内核 6.6 + ub 内核模块。
+| 本地目录 | 代码仓 | 内容 / 本设计引用点 |
+|---|---|---|
+| `openeuler-umdk/` | <https://atomgit.com/openeuler/umdk> | **liburma 源头**。`src/urma/lib/urma/core/include/urma_api.h`(server 唯一链接依赖的 API 语义);TPSA/urmad(TP 管理);`build_env.sh` 的 `UMDK_ROOT` 探测路径即对准此仓布局 |
+| `LingquLab-hcomm/` | <https://github.com/LingquLab/hcomm> | **HCCP 协议栈源码**。`src/platform/hccp/rdma_service/rs_socket.c` 的 `SOCK_CONN_TAG_SIZE`/`SOCK_CONN_DEV_ID_SIZE` 帧逻辑 = 我们 ras_tcp 兼容帧的出处;白名单(wlist)行为;RaSocket API 语义 |
+| `openeuler-ubs-comm/` | <https://atomgit.com/openeuler/ubs-comm> | hcom 通信栈(C API 层)。HCCP 设备属性/建链结构的开源对照 |
+| `openeuler-kernel/` | <https://atomgit.com/openeuler/kernel> | UB 内核侧:`drivers/ub/*`(ubcore/uburma/udma),TP/JFS/JETTY 的内核接口与 ioctl 语义 |
+| `openeuler-kernel-gitee/` | <https://gitee.com/openeuler/kernel>(同上镜像) | 备用镜像 |
+| `hicann-driver/driver-master/` | 无 git(GitCode zip,`.gitcode` 标记) | 驱动层源码;`host_server.c` RaSocket 第三 provider(libascend_hal.so HAL-direct 后备)的依据 |
+| `hicann-runtime/runtime-master/` | 无 git(GitCode zip) | ACL runtime 层源码 |
+| `lingqulab-shmem/shmem-master/` | 无 git(GitCode zip) | HCCL shmem 语义对照 |
+
+注意 `openeuler-umdk` 是本地源码 checkout,但**线上正仓**是 AtomGit(前表 gitee 已提示迁移)——引用链接以 AtomGit 为准。
+
+**开源线上仓(供 agent 自行 clone):**
+
+- **umdk(openEuler,AtomGit)**:<https://atomgit.com/openeuler/umdk> — URMA 用户态库(liburma)、TPSA(TP 管理代理)、CAM(SuperPOD 通信加速,北接 vllm/sglang)、URPC/ULOCK/USOCK。构建走 Bazel(`src/urma/urma_bazel.sh`),openEuler 内核 6.6 + ub 内核模块。
+- **LingquLab/hcomm(GitHub)**:<https://github.com/LingquLab/hcomm> — HCCP 通信栈实现(rs_socket.c、白名单、RaSocket 服务)。
+- **openEuler/ubs-comm(AtomGit)**:<https://atomgit.com/openeuler/ubs-comm> — hcom C API 层。
+- **openEuler/kernel(AtomGit)**:<https://atomgit.com/openeuler/kernel> — UB 驱动层(drivers/ub)。
 - **本仓** B 栈即 `csrc/kvio_urma`(见 §5)。
 - CANN 开源范围仅算子层(`cann-ops`,gitee 已停维护迁 GitCode)。
 
-**闭源(勿再找公开仓,已验证 404):**
+**闭源边界(修正过的结论,别再犯同样检索错误):**
 
-- `libhccl`:无公开仓(`gitee.com/ascend/hccl` 404;`openeuler/hccp` 404)。黑盒手段:`strace -e trace=openat` 看文件加载顺序、`strings` 反推 schema、`ASCEND_GLOBAL_LOG_LEVEL=3` 日志。
-- `libra` / `libtsdclient`:CANN 内部,从 `$ASCEND_HOME_PATH/lib64` 链接。
+- `gitee.com/ascend/hccl` 与 `gitee.com/openeuler/hccp` 是 404,**但"搜不到 hccp 公开仓"≠ hccp 闭源**——正解是 HCCP 实现在 LingquLab/hcomm 与 openeuler/ubs-comm 两个仓(见上表,本地已验证)。查 HCCP/链路配置行为:先 grep 这两个仓,再黑盒(`strace -e trace=openat` 看文件加载顺序、`strings` 反推 schema、`ASCEND_GLOBAL_LOG_LEVEL=3` 日志)。
+- `libhccl`(与 HCCP 协议栈同名的预编译库文件)本体:以本地 `LingquLab-hcomm`/`hicann-*` checkout 与 CANN 安装树为准比对产物,未逐一确认其构建出处——需要时用上述黑盒手段定位配置加载。
+- `libra` / `libtsdclient`:CANN 内部产物,从 `$ASCEND_HOME_PATH/lib64` 链接,不追源码。
 
-**NIDS 内部设计文档(不在仓内;在本工作区根目录的剪贴板文件,内容宝贵,接手前必读):**
+**NIDS 内部设计文档(不在任何代码仓;在本工作区根目录的剪贴板文本文件,内容宝贵,接手前必读——其中结论已蒸馏进本文件 §3/§4):**
 
 - `UB-G 路径相对 UB-C 的核心.txt` — RTP/CTP 差异、双句柄交换、trans_mode 枚举、128100 结论
 - `建联与数据路径代码历史易错点清单.txt` — 错误签名全集、DevBaseAttrT 少 148 字节历史、TP 缓存规则、MR 发布被交换机丢
-- `kv_hash_staged_ser.txt` — 生产 server 设计:UCM SQE/CQE 任务分发、plain-TCP 控制面、三阶段启动、teardown 顺序、P→D 检测、300s 空闲回收
+- `kv_hash_staged_ser.txt` — 生产 server 设计:UCM SQE/CQE 任务分发、plain-TCP 控制面、三阶段启动、teardown 顺序、P→D 检测、300s 空闲回收(该 server 的源码仓不在此工作区,文档为唯一载体)
 
-**A 栈(废弃但 wire 协议出处):** `nids_container_e2e` 预编译包——RaSocket tag 帧格式兼容的参照。
+**A 栈(废弃但 wire 协议参照):** `nids_container_e2e` 预编译包——**在本仓内**(`vllm-ascend/nids_container_e2e/`,含 libumc*.so 与其 README);其源码树(commit 93cfae2)不在此工作区。
 
 ## 7. 端局方向(未开始,前置条件:冒烟 PASS)
 
@@ -121,6 +137,7 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 
 ## 8. 本环境的坑(接手即避)
 
+- **参考 checkout 就在本地**:工作区根 `D:\code\nids-blue\` 下有 8 个仓(umdk/hcomm/ubs-comm/kernel×2/hicann×2/shmem,见 §6 表)——查 HCCP/URMA/驱动行为**先 grep 本地**,不要先上网搜再得出"闭源"结论(本会话犯过:hccp 被误判闭源,实际 LingquLab/hcomm 就是)。
 - Windows 开发机无编译器:server 侧验证 = `scratch\check_host_server_syntax.py`(须 PASS)+ 括号配平;Python = `py_compile`;C++ = 通读 + CPU 契约层在目标机跑。
 - A5 推送/拉取从本机:`git -c http.sslBackend=openssl push <token-url>`(schannel 报 SEC_E_NO_CREDENTIALS;token 在 `D:\github_classic.txt`,直连失败重试 8 次)。ls-remote 验证远端头。
 - A5 中转包:`git archive --format=tar.gz --prefix=vllm-ascend/ -o <path> HEAD`。
