@@ -229,6 +229,7 @@ for i in 0..15: torch.npu.set_device 后跑 --bootstrap(驱动内部按设备解
 
 ## 7. 相关文档
 
+- [UBG_DESIGN_NOTES.md](UBG_DESIGN_NOTES.md) — **设计思路、硬契约、参考代码仓索引(agent 交接文档,改代码前先读)**
 - `benchmarks/ub_kvio_minimal/README.md` — server 设计、契约、UB-C 文件流兼容
 - `csrc/kvio_urma/README.md` — RTP import 契约(PSN 固定 0、最新 TP 条目、UMC_TP_INDEX)与 wire 接口
 - `csrc/kvio_urma/torch_extension/README.md` — wheel 构建与调用清单

@@ -2,6 +2,8 @@
 
 > **跑冒烟看这里**:[B_STACK_RUNBOOK.md](B_STACK_RUNBOOK.md) —
 > 从源码包到 PASS 的 B 栈(native)完整操作流程,含故障对照表。
+> **设计思路与参考代码仓**:[UBG_DESIGN_NOTES.md](UBG_DESIGN_NOTES.md) —
+> agent 交接文档:为什么这么设计、硬契约、代码地图、参考仓索引。
 > 本文件保留设计、契约与 UB-C 文件流兼容说明。
 
 Status on the tested A5 environment (2026-11-12): resource initialization and

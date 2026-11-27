@@ -1,0 +1,135 @@
+# UB-G wire bootstrap 设计思路与参考代码索引
+
+> 交接文档:给后续接手本工具链的 agent / 工程师。
+> **怎么跑**看 [B_STACK_RUNBOOK.md](B_STACK_RUNBOOK.md);本文讲**为什么这么设计、硬契约是什么、代码在哪、参考什么仓**。
+> 分支 `dsa-offload-develop-kvio-ubg`。改动纪律:**UB-C 路径一行不动,全部增量加在 UB-G**。
+
+---
+
+## 1. 任务与拓扑
+
+A5 NPU 客户端 ↔ ASU 纯 CPU UB 服务器,EID fabric,**UB-G(RTP,跨交换机)**目标:
+
+- 数据面:URMA 单边 IO,AIV 直驱(server 不搬数据)
+- 控制面:plain TCP 到 server 宿主 IPv4(交换机只路由 IPv4;plain TCP/IPv6 的 MR 发布会被丢)
+- 冒烟目标:client import → GET/PUT → CRC 校验 PASS
+
+## 2. 栈的取舍(历史结论,别走回头路)
+
+| 栈 | 内容 | 状态 |
+|---|---|---|
+| A 栈 | `nids_container_e2e` 预编译 UMC 包(commit 93cfae2,另一个 NIDS 源码树) | **废弃**。过时;但它的 RaSocket wire 帧格式是我们兼容协议的出处 |
+| B 栈 | 本仓 native `csrc/kvio_urma`(UB-C 已真机验证) | **正道**。队列/WQE 引擎传输无关,UB-G 只加 RTP import + TP 句柄交换 |
+
+hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdclient`,直接调 `RaCtx*` API。A 栈只是同一批 API 的包装壳。
+
+## 3. 关键设计决策(决策 → 依据 → 违反的后果)
+
+1. **两阶段 bootstrap(create_wire → OOB → attach_wire)**
+   依据:**TP 只在客户端创建本端 jetty/QP 之后才存在于内核**("client 建本端 jetty/QP 时驱动自动建")。server 在 client 起来之前查不到任何 TP。
+   违反后果:startup 时"完整的 endpoint 文件"在 UB-G 上**不可能存在**;import 早于本端 jetty 建立必然失败。
+2. **静态预填 + OOB 动态**
+   静态三要素:server IP/port、本端设备名。动态事实(jettyId/qpKey/memKey/remoteAddr/peer_tp_handle)全部从 wire 拿(DESC 答复)。
+   依据:免配置负担、免文件回拷(ASU→A5 不拷任何文件);P→D 重启场景下动态事实本来就会变。
+3. **本端 EID 从 QpKey 读回(`kvio_urma_local_eid`),不让用户填**
+   依据:announce 的 EID 必须与 TP 查询键一致——驱动建 jetty 时写进 QpKey 的 EID 就是唯一真值。用户手填必错。
+4. **server 按 EID 跟踪客户端,多连接 select 循环**
+   依据:worker:NPU:EID = 1:1:1,一个 A5 host ≤16 NPU = 16 个不同 EID。按 host 跟踪会混。
+5. **P→D 实例置换:同 EID 新连接 = 旧实例死、新实例起**
+   语义:重查 TP 列表、取**最新条目**,旧 handle **永不复用**(旧 TP 的 PSN 已前进,复用 → 0x3002)。
+   实现:host_server 的 `g_eid_registry` 同 EID 换连接即失效旧条目。
+6. **ras_tcp wire 兼容:连接后先发 256B RaSocket 帧**
+   格式:192B tag(`kvio-smoke`,NUL 填充)+ 64B 十进制 phyId(NUL 填充)。server 吞帧不答复(对齐 rs_socket.c `RsSocketTagSync` + 生产 server wlistEnable==0 行为)。
+   依据:纯 CPU UB 主机自动选 ras_tcp;这也让冒烟 client 说的是生产 wire 协议(端局 UCM 的第一块砖)。
+   注意:`UMC_OOB_MODE=tcp` 显式配置的 server 要用 MSG_PEEK 探 tag 容忍帧(驱动无条件发)。
+7. **NDESC 合并 announce+描述请求为一次往返**
+   依据:少一个 RTT;且强制 announce 在 phase 1 之后(server 查 TP 时 client jetty 必须已存在)。
+8. **transport 一致性校验(open_wire 内)**
+   phase 1 的 transport 决定了 JFS 优先级槽位;DESC 答复的 transport 若不一致(比如中途 server 重启换了 `UMC_JETTY_TP`),槽位与 import 不匹配 → 空 CQ + 0x3002。直接拒绝,错误消息写明。
+9. **QUIT 断连语义分模式**
+   TCP 模式:QUIT 只断该连接,server 常驻(支持多客户端、连续多轮)。ra_socket 旧模式(默认 NPU 主机):单连接,QUIT 即退——**原行为,不许改**。
+10. **teardown 顺序:先 conn_drop(含 unimport)再销毁 ctx**
+    对齐生产 server 的 `ReleaseAllClients` 先于 ctx destroy,否则 "already in use" 泄漏。
+
+## 4. 真机已验证的硬契约(不可协商,来自实机教训)
+
+- **import 一律走 `_ex` 扩展接口 + 显式 TP 配置**。CANN 9.1 兼容层把普通 import 转发成 _ex ioctl 但 TP 配置全零 → EPERM(errno 1,cmd 48)。
+- **PSN 两端固定 0**。发布值与导入值不会发散。
+- **trans_mode 枚举两套,必须显式映射**:NIDS Rc=0/Rm=1;URMA/HCCP **RM=1/RC=2**。透传 NIDS 枚举 → 传 0(非法)→ HCCP 拒 TP 查询 528101(历史事故)。
+- **JFS 优先级槽位必须匹配真实 tpType**。槽位绑定只能"预测"(配置+env 推导),import 后要做一致性校验。
+- **tpn 非零是 TP 激活的唯一权威指标**:import 后查 `peer.out.ub.tpn`,为 0 立即拒绝(所有 WQE 会被丢,空 CQ)。
+- **local_eid 用新建 jfs/jetty 的 EID 查 TP,不是 ctx EID**。
+- **TP attr 重传参数:已被真机证伪,不要实现**。固件拒绝(RaSetTpAttr → 128100/EINVAL),内核默认值生效。
+- TP 缓存:同 EID 对 ≤4 条(CTP 与 RTP 同);选**列表最后一条**(最新,跳过异常退出残留);`UMC_TP_INDEX` 可覆盖用于分诊。
+- 错误签名速查:
+
+| 签名 | 根因 |
+|---|---|
+| EPERM(1) + cmd 48 | 普通 import 走了兼容层、TP 配置全零 |
+| EINVAL(22) | peer_tp_handle 为 0 |
+| tpn=0 | TP 未激活 |
+| 0x3002 + 空 CQ | TP 查找/槽位不匹配(**不是** PSN) |
+| 128100 | RaSetTpAttr 重传参数被拒——**正常 UB-G 噪声,忽略** |
+| 528101 | trans_mode 非法值 |
+
+## 5. 代码地图(本仓)
+
+| 文件 | 角色 |
+|---|---|
+| `csrc/kvio_urma/runtime.cpp` | `NativeContext`:`open()`(UB-C,勿动)、`open_local`/`open_wire`(两阶段)、`import_peer`(RTP EXP import 契约)、TP 查询(最新条目+override);C 入口 `kvio_urma_create` / `_create_wire` / `_attach_wire` / `_local_eid` |
+| `csrc/kvio_urma/endpoint.hpp` | `read_endpoint`(文件流)、`parse_desc_line`(wire DESC 行→同一 map 形态,import_peer 无差别消费)、`resolve_transport`、`peer_tp_handle`、`select_priority` |
+| `csrc/kvio_urma/endpoint_test.cpp` | CPU 契约测试(含 DESC 行解析用例;g++ 直编,build_env 全 tier 跑) |
+| `csrc/attention/dsa_kv_gather/urma_context.cpp` | torch custom class `Context`(`torch.classes.kvio_ubc.Context`):`initialize`(UB-C)/`initialize_wire`/`attach_wire`/`local_eid`。**编在主扩展 `vllm_ascend_C` 里**(SOC_VERSION=ascend950 时),不在 wheel——改这里必须重编 vllm-ascend 本体 |
+| `csrc/kvio_urma/torch_extension/ubc_kv_ops.py` | Python 包装:`aiv_init` / `aiv_init_wire` / `aiv_attach` / `local_eid`(纯 wrapper,wheel 分发) |
+| `vllm_ascend/distributed/kv_transfer/sparse_kv_offload/kvio_urma.py` | `KVIOPrimitiveURMA.__init__` 的 bootstrap 分支:phase1 → `local_eid` → `kvio_urma_bootstrap` 回调 → phase2 |
+| `benchmarks/ub_kvio_minimal/host_server.c` | 冒烟 server:多连接 select、`serve_line` 命令梯(CRC/QUIT/TRANSPORT/NDESC/DESC/EID/TP/IMPORT/FILL/CLEAR/VERIFY)、EID registry、ras 帧处理 |
+| `benchmarks/npu_urma_minimal/native_backend_e2e.py` | 冒烟驱动:`--bootstrap` 模式、ras 帧发送、`~/kvio-build` 自动发现 |
+| `tests/ut/distributed/kv_transfer/sparse_kv_offload/test_kvio_wire_bootstrap_contract.py` | AST 契约测试:锁两阶段顺序、endpoint 文件豁免、回调校验(NPU-only 代码走 AST 路线,仓库既有模式) |
+| `csrc/kvio_urma/build_env.sh` | 分层构建入口:`--tier cpu\|native`、`--with-wheel`、`--with-server`;产物固定 `~/kvio-build` |
+| `benchmarks/ub_kvio_minimal/B_STACK_RUNBOOK.md` | 操作手册(编译/安装/跑/故障表) |
+
+线协议(应用层,可扩展):`\n` 终止命令。现有:`FILL/CLEAR/VERIFY/CRC/QUIT/EID/TP/IMPORT/DESC` + 本设计新增 `TRANSPORT`(查询 server transport)、`NDESC <eid_hex>`(announce+请求描述)。DESC 答复格式:
+`DESC <eid_hex32> <jetty_id> <qp_hex128> <key_hex256> <addr> <size> <tp_handle>`(tp=0 即 CTP)。
+
+## 6. 参考代码仓与文档
+
+**开源可用:**
+
+- **umdk(openEuler,已迁 AtomGit)**:<https://atomgit.com/openeuler/umdk>(gitee 镜像提示迁移)
+  内容:URMA 用户态库(**liburma,server 侧唯一链接依赖**)、TPSA(TP 管理代理)、CAM(SuperPOD 通信加速,北接 vllm/sglang)、URPC/ULOCK/USOCK。
+  用途:查 `urma_api.h` 语义、TP/link 管理、TPSA 配置行为;研究 libhccl 类配置加载逻辑时的开源对照。
+  注意:构建文档显示 URMA 部分走 Bazel(`src/urma/urma_bazel.sh`),openEuler 内核 6.6 + ub 内核模块。
+- **本仓** B 栈即 `csrc/kvio_urma`(见 §5)。
+- CANN 开源范围仅算子层(`cann-ops`,gitee 已停维护迁 GitCode)。
+
+**闭源(勿再找公开仓,已验证 404):**
+
+- `libhccl`:无公开仓(`gitee.com/ascend/hccl` 404;`openeuler/hccp` 404)。黑盒手段:`strace -e trace=openat` 看文件加载顺序、`strings` 反推 schema、`ASCEND_GLOBAL_LOG_LEVEL=3` 日志。
+- `libra` / `libtsdclient`:CANN 内部,从 `$ASCEND_HOME_PATH/lib64` 链接。
+
+**NIDS 内部设计文档(不在仓内;在本工作区根目录的剪贴板文件,内容宝贵,接手前必读):**
+
+- `UB-G 路径相对 UB-C 的核心.txt` — RTP/CTP 差异、双句柄交换、trans_mode 枚举、128100 结论
+- `建联与数据路径代码历史易错点清单.txt` — 错误签名全集、DevBaseAttrT 少 148 字节历史、TP 缓存规则、MR 发布被交换机丢
+- `kv_hash_staged_ser.txt` — 生产 server 设计:UCM SQE/CQE 任务分发、plain-TCP 控制面、三阶段启动、teardown 顺序、P→D 检测、300s 空闲回收
+
+**A 栈(废弃但 wire 协议出处):** `nids_container_e2e` 预编译包——RaSocket tag 帧格式兼容的参照。
+
+## 7. 端局方向(未开始,前置条件:冒烟 PASS)
+
+用户选定的终局:**native 客户端学 UCM 协议**,对接 kv_hash_staged_server 式任务分发 server(client UCM SQE → server recv slots → server 主动 urma_read/write client MR + CQE 回写)。本冒烟的 ras 帧 + NDESC/DESC wire 已是第一步。**冒烟不过不要开工**。
+
+## 8. 本环境的坑(接手即避)
+
+- Windows 开发机无编译器:server 侧验证 = `scratch\check_host_server_syntax.py`(须 PASS)+ 括号配平;Python = `py_compile`;C++ = 通读 + CPU 契约层在目标机跑。
+- A5 推送/拉取从本机:`git -c http.sslBackend=openssl push <token-url>`(schannel 报 SEC_E_NO_CREDENTIALS;token 在 `D:\github_classic.txt`,直连失败重试 8 次)。ls-remote 验证远端头。
+- A5 中转包:`git archive --format=tar.gz --prefix=vllm-ascend/ -o <path> HEAD`。
+- 气离网 A5 pip 三标志:`--no-deps --no-index --no-build-isolation`(缺 `--no-deps` 的 force-reinstall 会去解析依赖 → connect timeout)。
+- wheel 版本已改为源码注入(`KVIO_UBC_VERSION=0.1.0.g<sha>`);仍见 "same version installed" 就 `--force-reinstall`。
+- `urma_context.cpp` 变更 → 必须重编 vllm-ascend 本体(`pip install -e .`),wheel 只是 wrapper;症状 `Context has no attribute initialize_wire`。
+- 历史错误别重犯:曾把 "UMC_PEER_EID startup 完成端点" 写进 README(与 TP 时序矛盾,已改);曾让 EID announce 不更新 per-conn 状态(第二个客户端会拿到第一个的 TP,已修);驱动曾不发 ras 帧(首命令被吞,已修)。
+
+## 9. 仓库纪律
+
+- Conventional Commits + `-s` 签署(AGENTS.md);新功能要带测试(CPU 契约 / AST 契约 / UT);env 变量集中 `envs.py`(`UMC_*` 是 C 侧遗留命名,豁免但 README 要写)。
+- 一切 UB-C 回归不可接受:改 UB-G 前先确认 `open()`、文件流、ra_socket 单连接路径行为不变。
