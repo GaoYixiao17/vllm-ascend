@@ -108,6 +108,21 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 
 注意 `openeuler-umdk` 是本地源码 checkout,但**线上正仓**是 AtomGit(前表 gitee 已提示迁移)——引用链接以 AtomGit 为准。
 
+**ras wire 帧的完整协议(hcomm `rs_socket.c`,含白名单机制——后续 agent 必读):**
+
+帧 = 192B tag(NUL 填充)+ 64B 十进制 phyId 文本(NUL 填充)。服务端 accept 后先读满 256B,然后分岔:
+
+- `wlistEnable == 1`(白名单开,**hccp_service 守护进程的默认值**,param.c 解析失败/缺省都落 ENABLE):
+  1. `rs_socket_fill_wlist_by_phyID`(rs_socket.c:116)构造期望条目:tag 取帧内 tag;若 server 绑定的是 VNIC IP(设备命名空间),TCP 源 IP 不可信,则用帧内**十进制 phyId 经 HAL `DlHalGetDeviceInfo` 反查 VNIC IP** 当作真实 remoteIp——这就是 64B phyId 字段的存在意义;
+  2. `RsFindWhiteList`(按 server IP)→ `RsFindWhiteListNode`(tag+remoteIp+family 三元组匹配)→ `connLimit >= 1`;
+  3. 回 6 字节应答:**`a5a5a` = 通过 / `5a5a5` = 拒绝**;通过则 `connLimit--`;
+  4. 白名单条目不在配置文件里——运行时经 **HDC RPC `RA_RS_WLIST_ADD`(21)/`_V2`(40)** 注入(ra_hdc_socket.c 有 V1/V2 接口版本协商,处理器表 ra_adp.c:1562);
+  5. 客户端 `RsSocketClientValidSync`(rs_socket.c:957)等这个 6 字节应答:收到 `a5a5a` → `VALID_SYNC`(建链完成);`5a5a5` 或脏数据 → 关连接重连。
+- `wlistEnable == 0`(白名单关):**TAG_SYNC 即建链完成,不校验、不应答**——client 发完帧即认为连接可用(rs_socket.c:1332-1335 两分支)。
+  UB 生产路径(ping_mesh 对 RDMA_V2)显式传 `--whiteListStatus=0`(ping_mesh.cc:284);PEER 模式则手动开(communicator_impl.cc:3149)。
+
+**本工具链的取舍**:冒烟 host_server 只复刻 `wlistEnable==0` 分支(吞帧不校验,与生产 kv_hash_staged_server 的"只吞 256B"设计一致);冒烟 client 无条件发帧、不等 `a5a5a`。**UCM 端局客户端连生产 hccp 时必须补 ClientValidSync 逻辑**(生产 hccp 默认 wlist ENABLE,不等应答会拿到把帧当数据的服务端或被拒)。host_server 的 `peer_dev_id=` 日志只是信息回显,未做 VNIC 反查——够冒烟用。
+
 **开源线上仓(供 agent 自行 clone):**
 
 - **umdk(openEuler,AtomGit)**:<https://atomgit.com/openeuler/umdk> — URMA 用户态库(liburma)、TPSA(TP 管理代理)、CAM(SuperPOD 通信加速,北接 vllm/sglang)、URPC/ULOCK/USOCK。构建走 Bazel(`src/urma/urma_bazel.sh`),openEuler 内核 6.6 + ub 内核模块。
