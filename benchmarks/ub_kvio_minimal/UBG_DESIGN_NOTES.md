@@ -21,6 +21,13 @@ A5 NPU 客户端 ↔ ASU 纯 CPU UB 服务器,EID fabric,**UB-G(RTP,跨交换机
 | A 栈 | `nids_container_e2e` 预编译 UMC 包(commit 93cfae2,另一个 NIDS 源码树) | **废弃**。过时;但它的 RaSocket wire 帧格式是我们兼容协议的出处 |
 | B 栈 | 本仓 native `csrc/kvio_urma`(UB-C 已真机验证) | **正道**。队列/WQE 引擎传输无关,UB-G 只加 RTP import + TP 句柄交换 |
 
+**B 栈与 HCCP/TSD 的真实边界(数据面走、协议面绕,代码为证):**
+
+- **走的**:数据面整套就是 HCCP 的 RA 层——`runtime.cpp` include `<hccp.h>`/`<hccp_ctx.h>`,链接 `-lra`,所有原语都是 `RaCtx*`(Qp/Cq/Import/Rmem/GetTpInfoList)。RA 服务起法与 HCCL 宿主进程同款:借不到就 `TsdProcessOpen(procType=TSD_SUB_PROC_HCCP, extParam "--hdcType=18")` 让 **TSD** 拉起设备侧 HCCP 子服务(18 = `HDC_SERVICE_TYPE_RDMA_V2`,"support multiple processes",与 ping_mesh 生产 UB 路径同一类型),再进程内 `RaInit`(nicPosition=1 = NETWORK_OFFLINE,host 正常模式,非 PEER in-process listener)。
+- **借用的**:runtime.cpp:150-153——HCCL 等进程已拥有进程级 RA/HDC 服务时(再 RaInit 会 EEXIST),探测 `RaGetDevEidInfoNum` 直接**借用**,不重 init、不动它的 TSD child、不 RaDeinit;stderr 打 `RA ownership=caller/worker`。
+- **绕开的**:HCCP 的连接协议层——RaSocket 建链、白名单/`a5a5a` 握手、HCCL communicator/link establishment 一概不用,控制面是我们自己的 plain TCP + 手工帧。一个可见后果:自起的 hccp_service 只传了 `--hdcType` 没传 `--whiteListStatus`,它默认白名单 ENABLE——无所谓,那扇门挂在它的 RaSocket listener 上,而没人连它。
+- **ASU 侧完全另一世界**:无 NPU、无 TSD、无 libra;server 只链接 liburma(umdk)+ `-ldl`,TP 查询走本机 TPSA/urmad 栈。
+
 hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdclient`,直接调 `RaCtx*` API。A 栈只是同一批 API 的包装壳。
 
 ## 3. 关键设计决策(决策 → 依据 → 违反的后果)
@@ -140,7 +147,8 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 
 - `gitee.com/ascend/hccl` 与 `gitee.com/openeuler/hccp` 是 404,**但"搜不到 hccp 公开仓"≠ hccp 闭源**——正解是 HCCP 实现在 LingquLab/hcomm 与 openeuler/ubs-comm 两个仓(见上表,本地已验证)。查 HCCP/链路配置行为:先 grep 这两个仓,再黑盒(`strace -e trace=openat` 看文件加载顺序、`strings` 反推 schema、`ASCEND_GLOBAL_LOG_LEVEL=3` 日志)。
 - `libhccl`(与 HCCP 协议栈同名的预编译库文件)本体:以本地 `LingquLab-hcomm`/`hicann-*` checkout 与 CANN 安装树为准比对产物,未逐一确认其构建出处——需要时用上述黑盒手段定位配置加载。
-- `libra` / `libtsdclient`:CANN 内部产物,从 `$ASCEND_HOME_PATH/lib64` 链接,不追源码。
+- `libra`:**就是 hcomm 仓的 rdma_agent**(公开 API 头即 `hccp.h`/`hccp_ctx.h` 的 `Ra*`/`RaCtx*` 函数族),源码在 LingquLab-hcomm/`src/platform/hccp/rdma_agent`;CANN 只是把它编译进 toolkit lib64。行为疑问先读那个仓。
+- `libtsdclient` / `libruntime` / TSD 守护:真正闭源的 CANN 内部(`TsdProcessOpen` 协议在 hcomm test depends 里有头文件副本,本体不公开)。
 
 **NIDS 内部设计文档(不在任何代码仓;在本工作区根目录的剪贴板文本文件,内容宝贵,接手前必读——其中结论已蒸馏进本文件 §3/§4):**
 
