@@ -123,6 +123,8 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 
 **执法者住在哪(部署事实,代码锚点):** 校验代码跑在"拥有 listener 的那个进程"里(rs_epoll.c:91 `RsWlistCheckConnAdd` 在 accept 路径上)。生产部署下那个进程是 **hccp_service.bin,跑在每个 NPU 的 AI CPU(device OS)上**:TSD 拉起并监督它(param.c 参数全部 "from TSD",main.c 启动完成要 `SendStartUpFinishMsg` 上报 tsd.h),CMake 把它打进设备包(`generate_device_hccp_package`),listener 绑芯片 VNIC(设备网络命名空间,RoCE 网)。但注意两点权力都不在 AI CPU 自己手里:① 开关 `whiteListStatus` 是 **host 客户端起服务时经 `rtNetServiceOpen` 的 extParam 传的**(ping_mesh.cc:283 `TsdProcessOpenInit` 就在拼 `--whiteListStatus=...`),由 TSD 转传;② 白名单条目是 **host 客户端建连前经 HDC RPC 自注册**的(tag+IP)。AI CPU 侧只做比对+发 a5a5a/5a5a5——本质是"客户端先自报家门、服务端准入"的门禁,不是服务端自主的黑名单。同一段代码也可跑在 host 进程里:PEER 模式 in-process listen(ra_peer.c:152),communicator_impl.cc:3149 手动开白名单。**本工具链不涉及:冒烟 server 是纯 host 进程、白名单关;这个门只影响 UCM 端局连生产 hccp 时。**
 
+**"自报家门"的两层语义(谁登记,agent 别搞错):** ① 发帧——**每个客户端每条连接都必须发** 256B 帧,这是 wire 协议本体(TAG_SYNC 状态),与白名单开关无关,关着也照发。② 白名单登记——**不是客户端向 server 自报,是收端预存期望名单**:hccl_socket_manager.cc:100 注释原文即"填加向本端创建链接的客户端 RANK+IP 白名单",全部 AddWhiteList 调用点都在 listener 侧(遍历 serverSocketMap_,可一次批量登记整个 rank 表,如 hccd_impl_pml.cc:686 按 userRankSize 批量);tag 两端从同一拓扑数据确定性推导,client 发帧带的与 server 预存的天然一致。客户端的帧只是"出示门禁卡"——能不能进取决于保安名单里有没有这张卡,而名单是收端按拓扑提前录入的。每条目带 `connLimit` 准入额度,过检减一。**对本工具链的含义**:KVIO 客户端不在 HCCL 拓扑里,若端局连的生产 hccp 开着白名单,没人预登记我们 → `5a5a5` 拒;所以 UCM 路径要么对接 wlist=0 的部署(UB 生产恰是),要么把"服务侧登记 KVIO 客户端"做成集成点。
+
 **本工具链的取舍**:冒烟 host_server 只复刻 `wlistEnable==0` 分支(吞帧不校验,与生产 kv_hash_staged_server 的"只吞 256B"设计一致);冒烟 client 无条件发帧、不等 `a5a5a`。**UCM 端局客户端连生产 hccp 时必须补 ClientValidSync 逻辑**(生产 hccp 默认 wlist ENABLE,不等应答会拿到把帧当数据的服务端或被拒)。host_server 的 `peer_dev_id=` 日志只是信息回显,未做 VNIC 反查——够冒烟用。
 
 **开源线上仓(供 agent 自行 clone):**
