@@ -68,6 +68,13 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
 - **local_eid 用新建 jfs/jetty 的 EID 查 TP,不是 ctx EID**。
 - **TP attr 重传参数:已被真机证伪,不要实现**。固件拒绝(RaSetTpAttr → 128100/EINVAL),内核默认值生效。
 - TP 缓存:同 EID 对 ≤4 条(CTP 与 RTP 同);选**列表最后一条**(最新,跳过异常退出残留);`UMC_TP_INDEX` 可覆盖用于分诊。
+- **TP 生命周期与残留回收(内核源码考证,openEuler ubcore)**:正常/异常退出**都不是只能重启**,但"残留"确实存在,分层看:
+  - **进程死亡自动收尸**:uburma 给每个 ucontext 挂 `mmu_notifier`(uburma_dev_ops.c:35 `uburma_mmu_release`)——进程地址空间销毁(含 SIGKILL)即触发 `uburma_cleanup_uobjs(REMOVE_CLOSE)`,fd close 同样触发;uobject 按 destroy_order 全量走 unimport → disconnect。
+  - **释放是异步协商**:vtpn 引用计数归零后,`ubcore_disconnect_vtp`(ubcore_vtp.c:1805)摘哈希、向**对端 TPSA 发 DEL-VTP 请求**、状态转 WAIT_DESTROY;对端无应答则 `ubcore_queue_destroy_vtp_task` 挂延迟工作,**指数退避重试(3s 起,`timeout = 2^n × DESTROY_VTP_INI_INTERVAL`,上限 9 次 ≈25 分钟),耗尽后无条件 free**(vtp.c:2432/2451)。返回 `-ENOENT`(对端早已没有此 VTP)也直接 free。即:本地内核内存最终必释放,不依赖对端存活。
+  - **残留的是什么**:不是内核内存,是 **TP 表项层**——ubcore `tpid_list`(内核哈希,键=EID对+trans_mode+share_mode+tp_type+link_type)与驱动/TPSA 侧表项。`ubcore_get_tp_list` 是**创建语义**(请求 cnt+1 条,不够则 vendor 新建,ubcore_tp.c:313-354),旧条目不经协商不消失;这就是"异常退出残留 ≤4 条、选最新"的机制根源。对端死了→协商无对象→表项占位到硬上限。
+  - **"重新 import 把 TP reset 到 RTS"不成立**,三个代码理由:① API Guide §1.3.1:unimport 后 tpid 资源已释放、旧句柄失效,**必须重新 get_tp_list 拿新句柄**(感知用户不允许 unimport→直接 import);② `ubcore_modify_tpid` 的 RTS 转换只接受 RESET 源状态,**已是 RTS 则幂等 no-op 返回 0,不重置 PSN 不清对端**(ubcore_tp.c:820-851);③ 真正的 PSN 重置工具是 `urma_modify_tp`(attr_mask 带 `tx_psn/rx_psn`,注释"modify both rx/tx psn when restore tp";urma_perftest 就用它跨端协商 peer_tpn/mtu/PSN)——但它改的是**两端都活着**的 TP,对残留条目单边改只会造 0x3002 式失配。注意"当前管控面不支持此能力"仅指 **bonding 聚合设备**(User Guide §6.2 表),普通 UDMA 路径可用。
+  - **内核确有 TP 复用设计**:`ubcore_tpid_reuse` 表(键=EID对+trans+share+tp_type+stag/dtag,存 tp_handle/peer_tp_handle/tx_psn,reuse_state RESET/READY/ERROR)——新 import 按 key 命中可复用旧 TP 并恢复 PSN。按 key 自动发生,非手工 reset;A5 侧 NPU vendor 驱动是否实现未知(闭源)。
+  - **边界**:以上是 openEuler ubcore/UDMA(ASU 侧、Kunpeng UB 主机)的机制;**A5 客户端走 NPU vendor 的 RA/HCCP TP 管理(闭源),其回收语义只能黑盒观察**——NIDS 笔记的"异常退出残留"实测即该层行为。运维手段:ASU 侧 `urma_admin show dev <dev> tp [tp_id] / tpreuse` 可查残留;让对端**优雅退出**(QUIT teardown 顺序)触发协商删除;新实例拿最新条目即可用,旧条目在 4 条上限内只是占位。
 - 错误签名速查:
 
 | 签名 | 根因 |
