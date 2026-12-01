@@ -75,12 +75,13 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
   - **"重新 import 把 TP reset 到 RTS"不成立**,三个代码理由:① API Guide §1.3.1:unimport 后 tpid 资源已释放、旧句柄失效,**必须重新 get_tp_list 拿新句柄**(感知用户不允许 unimport→直接 import);② `ubcore_modify_tpid` 的 RTS 转换只接受 RESET 源状态,**已是 RTS 则幂等 no-op 返回 0,不重置 PSN 不清对端**(ubcore_tp.c:820-851);③ 真正的 PSN 重置工具是 `urma_modify_tp`(attr_mask 带 `tx_psn/rx_psn`,注释"modify both rx/tx psn when restore tp";urma_perftest 就用它跨端协商 peer_tpn/mtu/PSN)——但它改的是**两端都活着**的 TP,对残留条目单边改只会造 0x3002 式失配。注意"当前管控面不支持此能力"仅指 **bonding 聚合设备**(User Guide §6.2 表),普通 UDMA 路径可用。
   - **内核确有 TP 复用设计**:`ubcore_tpid_reuse` 表(键=EID对+trans+share+tp_type+stag/dtag,存 tp_handle/peer_tp_handle/tx_psn,reuse_state RESET/READY/ERROR)——新 import 按 key 命中可复用旧 TP 并恢复 PSN。按 key 自动发生,非手工 reset;A5 侧 NPU vendor 驱动是否实现未知(闭源)。
   - **边界**:以上是 openEuler ubcore/UDMA(ASU 侧、Kunpeng UB 主机)的机制;**A5 客户端走 NPU vendor 的 RA/HCCP TP 管理(闭源),其回收语义只能黑盒观察**——NIDS 笔记的"异常退出残留"实测即该层行为。运维手段:ASU 侧 `urma_admin show dev <dev> tp [tp_id] / tpreuse` 可查残留;让对端**优雅退出**(QUIT teardown 顺序)触发协商删除;新实例拿最新条目即可用,旧条目在 4 条上限内只是占位。
-- **urma_admin show --whole 能力参数的来源(两环境差异的判读)**:输出字段全部读自 `/sys/class/ub/ubdev*/`(admin_cmd_show.c:187-228 直接 parse sysfs 文件),而 sysfs 值是 **udma 驱动 probe 时三路合成**(udma_main.c:940-999):
-  ① **ubase 层(= ACPI/BIOS DSD)**:`ubase_get_dev_caps/get_udma_caps/get_adev_qos`——jfs/jfr/jfc/jetty 的 max_cnt/depth/start_idx、ceq_cnt、**rm_tp/rc_tp/um_tp 能力位**(读 `ubase_get_ub_feature` 全局 feature 位图)、**SL/priority 表**(tp_sl/ctp_sl/utp_sl 及数量,决定 priority_info 里 RTP/CTP 出现在哪些 SL 槽——**这份是平台 BIOS 写的,人可改但入口在 BIOS 表不是驱动参数**);chip_id/hw_ver 也在此(`st64b_en`/`multi_wqebb_dwqe` 按硬件版本开)。
-  ② **固件查询**:`query_caps_from_firmware`(udma_main.c:681,`udma_cmd_query_hw_resource` 命令)——sge/rsge/inline、max_read/write/cas/fetch_and_add 尺寸、atomic_feat、jetty_grp_num、seid 表、port_num、feature 位图。
-  ③ **驱动硬编码**:`max_msg_len=0x10000`、`jetty_in_grp=MAX_JETTY_IN_JETTY_GRP`、cqe_size 等(udma_main.c:942/996/997)。
-  **判读规则**:两环境差 jfs/jfr/jetty/ceq 数量或 rm_tp/rc_tp 能力位→ **大概率不是硬件差异,是 BIOS/ubase 配置不同**(同芯片也会因 UE 划分、BIOS UB feature 位图不同而不同);差 max_read/write/atomic 尺寸→ 看固件/硬件版本;`max_msg_size` 永远 64KB(硬编码)。**运行期不可通过任何用户态命令修改**(urma_admin 没有 set_caps;sysfs 侧只有 eid/ns/SL 少数项可写,`show_res` 的 TP/TPG stats 明确 not support)。要改:平台 BIOS(UB 拓扑/feature/UE 资源划分)或固件版本,重载 udma 模块生效。
-  **对工具链**:RTP(UB-G)可用性看 `rm_tp_cap.bs.rtp`(ubase feature 位)和 priority 表里 RTP 的 SL 槽;两个环境若这里不同,**冒烟能过的环境不是"配置更好",是 BIOS 打开了 UB feature**——另一台要么刷 BIOS 要么换机,不存在运行时开关。
+- **urma_admin show --whole 能力参数的来源(修正版,内核源码逐层考证)**:输出字段全部读自 `/sys/class/ub/ubdev*/`(admin_cmd_show.c:187-228),而 sysfs 值是 **udma 驱动 probe 时四路合成**:
+  ① **芯片控制面固件(ubase mailbox 查询,probe 期)**:ubase init 表(ubase_dev.c:951-1029)"query dev res / query chip info / query controller_info / init qos" 一连串 mailbox 命令——jfs/jfr/jfc/jetty 的 max_cnt/depth/start_idx、ceq_cnt、SL/priority 表。改它 = 刷芯片固件(厂商动作)。
+  ② **设备固件查询(udma 自己的通道)**:`udma_cmd_query_hw_resource`(udma_cmd.c:109,`UDMA_CMD_QUERY_UE_RES` 经 comdev 命令队列)——sge/rsge/inline、max_read/write/cas/fetch_and_add、atomic_feat、jetty_grp_num、seid 表、port_num、feature 位。
+  ③ **BIOS 的 UBRT ACPI 表(真正的"平台固件"来源)**:`ubfi` 驱动启动读**自定义 ACPI 表 UBRT**(ub_fi.c:15/37;DT 系统走 `/chosen/linux,ubios-information-table`)→ UBC 子表 → `ubc_feature`(ubc.c:664)→ `ubase_get_ub_feature()`(ubase_ubus.c:670)→ **rm_tp/rc_tp/um_tp 能力位**(udma_main.c:765-771)+ CNA/EID 范围/UB 控制器拓扑。**同一颗芯片,不同 BIOS 镜像可以报出不同 TP 能力位**。改它 = BIOS/UBIOS 升级(厂商;个别项未必在 setup 菜单开放)。
+  ④ **驱动常量**:`max_msg_len=0x10000`(udma_main.c:942)、`jetty_in_grp`(:997)、cqe_size。
+  **判读规则(两环境差异)**:TP 能力位(rm_tp/rc_tp)不同 → **BIOS UBRT 不同**(硅片可能一样);数量/深度/SL 表不同 → 芯片控制面固件(资源划分策略/固件版本);尺寸/atomic 不同 → 设备固件或硬件版本;chip_id/hw_ver 不同 → 真硬件不同;port state/active_mtu/speed 是**运行时链路协商**(线缆/交换机,每次可变)。运行期均不可改(urma_admin 无 set-caps;sysfs 可写子集仅 eid/ns/SL)。
+  **对工具链**:RTP(UB-G)可用性=③ 的 rm_tp 位 + ① 的 RTP SL 槽;若某环境缺,**不是运行时开关能开的**——要么 BIOS 层没提供(刷 BIOS/换机),要么芯片固件没使能(厂商刷固件)。
 - 错误签名速查:
 
 | 签名 | 根因 |
