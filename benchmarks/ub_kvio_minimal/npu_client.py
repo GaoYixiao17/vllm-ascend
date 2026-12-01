@@ -127,6 +127,94 @@ class _HccpCloseInfo(ctypes.Structure):
                 ("disuse_linger", ctypes.c_int)]
 
 
+class _TsdProcExtParam(ctypes.Structure):
+    _fields_ = [("param_info", ctypes.c_char_p), ("param_len", ctypes.c_uint64)]
+
+
+class _TsdProcOpenArgs(ctypes.Structure):
+    _fields_ = [("proc_type", ctypes.c_int32), ("_pad0", ctypes.c_uint32),
+                ("env_para_list", ctypes.c_void_p), ("env_cnt", ctypes.c_uint64),
+                ("file_path", ctypes.c_void_p), ("path_len", ctypes.c_uint64),
+                ("ext_param_list", ctypes.POINTER(_TsdProcExtParam)),
+                ("ext_param_cnt", ctypes.c_uint64),
+                ("sub_pid", ctypes.POINTER(ctypes.c_int32))]
+
+
+class _RaInitConfig(ctypes.Structure):
+    _fields_ = [("phy_id", ctypes.c_uint32), ("nic_position", ctypes.c_uint32),
+                ("hdc_type", ctypes.c_int), ("enable_hdc_async", ctypes.c_bool)]
+
+
+# Module state: the HDC session bootstrap (aclrtSetDevice + TsdProcessOpen +
+# RaInit) must run exactly once per process before any HDC RaSocket opcode.
+_HDC_SESSION_READY = False
+
+
+def ensure_hdc_session(device_id, provider_lib):
+    """Bring up the HDC session every HDC RaSocket opcode requires.
+
+    Mirrors spdk's HcommEndpointCreate (nvme_hcomm_resource.c) and kvio_urma's
+    initialize_owned_ra (runtime.cpp): aclrtSetDevice + TsdProcessOpen(
+    TSD_SUB_PROC_HCCP, \"--hdcType=18\") + RaInit(hdcType=18) establishes the
+    client<->device-OS rs daemon session. Without it RaSocketWhiteListAdd /
+    RaSocketBatchConnect fail instantly host-side with SOCK_CLOSE/128203 —
+    the request never leaves libra. Idempotent: only the first call per
+    process does work; later calls are a no-op so multiple
+    RaSocketControl/ras instances share one session."""
+    global _HDC_SESSION_READY
+    if _HDC_SESSION_READY:
+        return
+    # Step 1: bind the device (torch.npu.set_device may already have done
+    # this; aclrtSetDevice is idempotent, so calling it again is safe).
+    try:
+        acl = ctypes.CDLL("libascendcl.so")
+        acl.aclrtSetDevice.argtypes = [ctypes.c_int32]
+        acl.aclrtSetDevice.restype = ctypes.c_int32
+        ret = acl.aclrtSetDevice(device_id)
+        if ret != 0:
+            print(f"WARNING: aclrtSetDevice({device_id}) ret={ret}", flush=True)
+    except OSError:
+        print("WARNING: libascendcl.so not found; assuming the device is "
+              "already bound (e.g. torch.npu)", flush=True)
+    # Step 2: spawn the device-side hccp rs subprocess with HDC enabled.
+    tsd = ctypes.CDLL("libtsdclient.so")
+    tsd.TsdProcessOpen.argtypes = [ctypes.c_uint32,
+                                   ctypes.POINTER(_TsdProcOpenArgs)]
+    tsd.TsdProcessOpen.restype = ctypes.c_uint32
+    hdc_arg = b"--hdcType=18"
+    ext = _TsdProcExtParam(param_info=hdc_arg, param_len=len(hdc_arg) + 1)
+    sub_pid = ctypes.c_int32(0)
+    open_args = _TsdProcOpenArgs(proc_type=0,  # TSD_SUB_PROC_HCCP
+                                 ext_param_list=ctypes.pointer(ext),
+                                 ext_param_cnt=1,
+                                 sub_pid=ctypes.pointer(sub_pid))
+    ret = tsd.TsdProcessOpen(device_id, ctypes.byref(open_args))
+    if ret != 0:
+        raise RuntimeError(
+            f"TsdProcessOpen failed ret={ret}; the device-side hccp rs "
+            f"subprocess cannot be spawned, HDC RaSocket calls will fail")
+    # Step 3: create the HDC client + sync/async sessions (RaHdcInit).
+    if not hasattr(provider_lib, "RaInit"):
+        raise RuntimeError("provider library lacks RaInit; cannot establish "
+                           "the HDC session")
+    provider_lib.RaInit.argtypes = [ctypes.POINTER(_RaInitConfig)]
+    provider_lib.RaInit.restype = ctypes.c_int
+    cfg = _RaInitConfig(phy_id=device_id, nic_position=1, hdc_type=18,
+                        enable_hdc_async=True)
+    ret = provider_lib.RaInit(ctypes.byref(cfg))
+    if ret != 0:
+        # HCCL may already own RA in this process (RaHdcInit returns -EEXIST);
+        # the session then exists, which is all we need.
+        print(f"NOTE: RaInit ret={ret} (HDC session may already exist); "
+              "continuing", flush=True)
+    _HDC_SESSION_READY = True
+
+
+class _HccpWlistInfo(ctypes.Structure):
+    _fields_ = [("remote_ip", _HccpIp), ("conn_limit", ctypes.c_uint),
+                ("tag", ctypes.c_char * 192)]
+
+
 class RaSocketControl:
     """RaSocket control channel over the RA provider (libra.so/libhccp.so).
 
@@ -169,6 +257,10 @@ class RaSocketControl:
         if local_family != server_family:
             raise ValueError("local and server addresses must use the same family")
         self._fn = self._load_symbols()
+        # HDC session bootstrap (aclrtSetDevice + TsdProcessOpen + RaInit):
+        # without it every HDC RaSocket opcode below fails host-side with
+        # SOCK_CLOSE/128203. Idempotent at module level.
+        ensure_hdc_session(phy_id, self._lib)
         rdev = _HccpRdev()
         rdev.phy_id = phy_id
         rdev.family = local_family
@@ -178,13 +270,28 @@ class RaSocketControl:
         if ret != 0 or not handle:
             raise RuntimeError(f"RaSocketInit failed ret={ret} phy_id={phy_id}")
         self._handle = handle
+        # Register the connect in the device-side rs subprocess's whitelist
+        # BEFORE connecting: unregistered connects are rejected instantly
+        # (RaSocketBatchConnect returns SOCK_CLOSE/128203). Mirrors spdk's
+        # nvme_hcomm_ra_socket_connect (nvme_hcomm_connect.c): the whitelist
+        # entry's tag must equal the connect tag.
+        self._wlist = _HccpWlistInfo()
+        self._wlist.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
+        self._wlist.conn_limit = 1
+        self._wlist.tag = HCCP_TAG
+        if self._fn.get("wlist_add"):
+            ret = self._fn["wlist_add"](handle, ctypes.byref(self._wlist), 1)
+            if ret != 0:
+                print(f"RaSocketWhiteListAdd non-fatal ret={ret}", flush=True)
         conn = _HccpConnInfo()
         conn.handle = handle
         conn.remote_ip.raw = (ctypes.c_ubyte * 16).from_buffer_copy(server_raw)
         conn.port = port
         conn.tag = HCCP_TAG
         ret = self._fn["connect"](ctypes.byref(conn), 1)
-        if ret != 0:
+        # 0 = initiated; SOCK_EAGAIN = already in progress (both fine, spdk
+        # semantics); anything else is a real error.
+        if ret != 0 and ret != HCCP_SOCK_EAGAIN:
             self.close()
             raise RuntimeError(f"RaSocketBatchConnect failed ret={ret} port={port}")
         deadline = time.monotonic() + CTRL_IO_TIMEOUT
@@ -237,13 +344,22 @@ class RaSocketControl:
              [ctypes.POINTER(_HccpCloseInfo), ctypes.c_uint]),
             ("deinit", ("RaSocketDeinit", "ra_socket_deinit"),
              [ctypes.c_void_p]),
+            # Optional: older provider builds lack the whitelist API. Without
+            # it the connect is refused instantly (SOCK_CLOSE), so treat a
+            # missing pair as a soft error surfaced at connect time.
+            ("wlist_add", ("RaSocketWhiteListAdd", "ra_socket_white_list_add"),
+             [ctypes.c_void_p, ctypes.POINTER(_HccpWlistInfo), ctypes.c_uint]),
+            ("wlist_del", ("RaSocketWhiteListDel", "ra_socket_white_list_del"),
+             [ctypes.c_void_p, ctypes.POINTER(_HccpWlistInfo), ctypes.c_uint]),
         )
+        required = ("init", "connect", "get", "send", "recv", "close", "deinit")
         fns = {}
         missing = []
         for key, (v1, v2), argtypes in specs:
             fn = self._load_sym(self._lib, v1, v2)
             if fn is None:
-                missing.append(f"{v1}/{v2}")
+                if key in required:
+                    missing.append(f"{v1}/{v2}")
                 continue
             fn.argtypes = argtypes
             fn.restype = ctypes.c_int
@@ -253,6 +369,10 @@ class RaSocketControl:
                 "RaSocket provider is missing symbols (tried v1/v2 names): "
                 + ", ".join(missing)
             )
+        if "wlist_add" not in fns:
+            print("WARNING: provider lacks RaSocketWhiteListAdd; the rs "
+                  "subprocess will likely refuse the connect (128203)",
+                  flush=True)
         return fns
 
     def command(self, text):
@@ -303,6 +423,11 @@ class RaSocketControl:
             self._fn["close"](ctypes.byref(close_info), 1)
             self._fd = None
         if self._handle is not None:
+            # Drop the whitelist entry so the rs subprocess does not
+            # accumulate stale entries across reconnect cycles (spdk parity).
+            if getattr(self, "_wlist", None) is not None and self._fn.get("wlist_del"):
+                self._fn["wlist_del"](self._handle, ctypes.byref(self._wlist), 1)
+                self._wlist = None
             self._fn["deinit"](self._handle)
             self._handle = None
 

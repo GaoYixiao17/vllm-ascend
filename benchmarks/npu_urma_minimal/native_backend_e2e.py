@@ -135,19 +135,48 @@ def ras_tag_frame(device_id):
 
 
 def run(args):
-    torch.npu.set_device(0)
-    connection = socket.create_connection((args.server, args.port), timeout=30)
-    # Handshake frame first: ras_tcp servers drain it before any command.
-    import ubc_kv_ops
+    torch.npu.set_device(args.device)
+    if args.oob_mode == "auto":
+        # EID-shaped server addresses (IPv6 fabric text) are only routable from
+        # the Ascend device's network namespace, so the control channel must be
+        # HDC-proxied through libra's RaSocket ABI; plain IPv4 stays host TCP.
+        args.oob_mode = "ra_socket" if ":" in args.server else "tcp"
+    connection = None
+    if args.oob_mode == "ra_socket":
+        # EID-only fabric: plain host TCP cannot route to the server. The
+        # control channel runs over the RaSocket ABI (libra.so from CANN),
+        # proxied into the Ascend device's network namespace — the same
+        # provider host_server.c dlopens, so both ends share the wire format.
+        # The provider sends the TAG_SYNC connection frame during its own
+        # handshake: emitting a manual ras_tag_frame here would corrupt the
+        # stream the server's ras_tcp accept path drains.
+        if not args.local_ip:
+            raise SystemExit(
+                "--local-ip (this NPU's EID, e.g. from `hccn_tool -g -dev_info`) "
+                "is required with --oob-mode ra_socket"
+            )
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ub_kvio_minimal"))
+        from npu_client import RaSocketControl
 
-    connection.sendall(
-        ras_tag_frame(ubc_kv_ops.physical_device_id(torch.npu.current_device()))
-    )
-    control = connection.makefile("rwb", buffering=0)
+        control = RaSocketControl(args.device, args.local_ip, args.server, args.port)
 
-    def command(text):
-        control.write((text + "\n").encode())
-        return control.readline().decode().strip()
+        def command(text):
+            return control.command(text)
+
+    else:
+        connection = socket.create_connection((args.server, args.port), timeout=30)
+        # Handshake frame first: ras_tcp servers drain it before any command.
+        import ubc_kv_ops
+
+        connection.sendall(
+            ras_tag_frame(ubc_kv_ops.physical_device_id(torch.npu.current_device()))
+        )
+        raw = connection.makefile("rwb", buffering=0)
+        control = raw
+
+        def command(text):
+            raw.write((text + "\n").encode())
+            return raw.readline().decode().strip()
 
     if args.bootstrap:
         # UB-G two-phase wire bootstrap. No endpoint file is copied: the
@@ -165,10 +194,35 @@ def run(args):
         print(f"jetty-tp: following the server's answer ({transport})", flush=True)
 
         def bootstrap(local_eid):
-            reply = command(f"NDESC {local_eid}")
+            # The jetty's read-back EID is the host-channel (df18) address;
+            # the server's TP table is keyed on the NPU's fabric EID pair,
+            # so announce --local-ip when it is provided.
+            announced = args.local_ip or local_eid
+            reply = command(f"NDESC {announced}")
             if not reply.startswith("DESC "):
                 raise RuntimeError(f"wire bootstrap NDESC failed: {reply}")
+            print(f"DBG desc: {reply}")
             return reply
+
+        reciprocal = None
+        if transport == "rtp" and args.reciprocal != "off":
+            # Phase 2.5: after this side's extended RTP import, the server must
+            # run its reciprocal IMPORT (host_server.c) so its half of the
+            # transport point activates too. The library publishes
+            # "eid uasid jetty_id token tp" through KVIO_WIRE_INFO_FILE.
+            def reciprocal(info):
+                eid, uasid, jetty_id, token, tp = info.split()
+                reply = command(f"IMPORT {eid} {uasid} {jetty_id} {token} {tp}")
+                if reply != "OK":
+                    raise RuntimeError(f"server reciprocal IMPORT failed: {reply}")
+                print(f"server reciprocal import accepted (tp={tp})", flush=True)
+
+        import os
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(prefix="kvio_wire_info_", delete=False) as handle:
+            info_path = handle.name
+        os.environ["KVIO_WIRE_INFO_FILE"] = info_path
 
         config = SimpleNamespace(
             kvio_urma_library=args.library,
@@ -176,6 +230,7 @@ def run(args):
             kvio_urma_device=args.urma_device,
             kvio_urma_aivs=args.aivs,
             kvio_urma_bootstrap=bootstrap,
+            kvio_urma_reciprocal=reciprocal,
             kvio_urma_transport=0 if transport == "rtp" else 1,
             kvio_bootstrap_identity=f"{args.server}:{args.port}/{transport}",
         )
@@ -299,7 +354,7 @@ def run(args):
                     block_table=table,
                     num_decodes=1,
                 )
-                backend.prepare_native_tail_pages(name, meta, owner)
+                backend.prepare_tail_pages(name, meta, owner)
                 backend.check_step()
                 hot = stride - page
                 for plane, (tensor, src, width) in enumerate(zip(local, source, widths)):
@@ -318,6 +373,10 @@ def run(args):
                         page * width * dtype.itemsize
                     )
                 owner.tail_confirmed.fill_(7)
+                # plan_writeback rejects an eligible dirty page whose host
+                # block is unset (-53): parity slot 1 writes remote host
+                # page 1, matching the expected_remote update below.
+                owner.tail_host_blocks[0, 1] = 1
                 samples = torch.tensor([[42]], dtype=torch.int64, device="npu")
                 backend.writeback_completed_blocks(
                     owner.tail_tags,
@@ -380,7 +439,8 @@ def run(args):
     finally:
         command("QUIT")
         control.close()
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 def discover_build(defaults):
@@ -416,6 +476,15 @@ if __name__ == "__main__":
     parser.add_argument("--server", default="192.168.0.214")
     parser.add_argument("--port", type=int, default=29763)
     parser.add_argument("--urma-device", default="udmac0d1e2")
+    parser.add_argument("--oob-mode", choices=("auto", "tcp", "ra_socket"), default="auto",
+                        help="control-plane transport: auto picks ra_socket for EID-shaped "
+                             "server addresses (IPv6 fabric text, proxied through the Ascend "
+                             "device namespace via libra.so) and plain tcp for IPv4")
+    parser.add_argument("--local-ip", default="",
+                        help="this NPU's EID text (hccn_tool -g -dev_info); required with "
+                             "--oob-mode ra_socket")
+    parser.add_argument("--device", type=int, default=0,
+                        help="NPU index (torch device and RaSocket phy_id)")
     parser.add_argument(
         "--bootstrap",
         action="store_true",
@@ -424,6 +493,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--transport", default="", choices=("", "rtp", "ctp"),
                         help="expected transport; must agree with the server's answer")
+    parser.add_argument("--reciprocal", choices=("on", "off"), default="on",
+                        help="RTP wire bootstrap: send the server a reciprocal IMPORT after "
+                             "attach (default on; off reproduces the -55 single-sided baseline)")
     args = parser.parse_args()
     if not args.bootstrap and not args.endpoint:
         parser.error("--endpoint is required unless --bootstrap is set")

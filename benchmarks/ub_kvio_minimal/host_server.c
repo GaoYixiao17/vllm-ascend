@@ -34,6 +34,31 @@ static void hex(FILE *f, const void *v, size_t n, size_t padded) {
     const unsigned char *p = v;
     for (size_t i = 0; i < padded; ++i) fprintf(f, "%02x", i < n ? p[i] : 0);
 }
+/* Timestamped stderr log for field debugging: every line carries wall-clock
+ * time so captures taken on the server host align with client-side logs
+ * across machines. stderr is unbuffered, so no flush is needed. */
+static void tlog(const char *fmt, ...) {
+    char stamp[24];
+    const time_t now = time(NULL);
+    struct tm tm;
+    va_list ap;
+    localtime_r(&now, &tm);
+    if (strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm) == 0)
+        snprintf(stamp, sizeof stamp, "no-time");
+    fprintf(stderr, "[%s] ", stamp);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+/* 16 raw EID bytes -> 32-char lowercase hex text (buffer must hold 33). */
+static void eid_to_hex(char *out, const unsigned char *raw) {
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        out[2 * i] = digits[raw[i] >> 4];
+        out[2 * i + 1] = digits[raw[i] & 15];
+    }
+}
 /* ---- Control plane: HCCP RaSocket (default) or host TCP -----------------
  * EID-only fabrics address every node by its URMA EID (e.g.
  * 0000:0000:0048:0a80:0010:0000:0a64:0a0a); the IPv4 embedded in the EID's
@@ -98,6 +123,12 @@ static fn_ras_listen_t g_ras_listen_stop;  /* optional cleanup symbol */
 static void *g_ras;            /* RaSocketInit handle */
 static void *g_ras_fd;         /* accepted control connection */
 #define CTRL_MAX_CONNS 32
+/* Grace for a connection to deliver its first complete command line. The
+ * device-OS rs daemon keeps established control TCPs open forever once the
+ * client aborts before sending commands, so without a reaper those dead
+ * slots permanently eat CTRL_MAX_CONNS and every later connect is refused
+ * with "server busy". */
+#define CTRL_CMD_GRACE 30.0
 typedef struct ctrl_conn {
     int fd;                     /* -1 = free slot (or the ra_socket pseudo-conn) */
     char in[512];
@@ -106,6 +137,8 @@ typedef struct ctrl_conn {
     urma_eid_t peer_eid;
     uint64_t tp_handle;         /* TP toward peer_eid, queried on announce */
     urma_target_jetty_t *peer;  /* experimental IMPORT target (per connection) */
+    time_t opened;              /* accept time, for the first-command reaper */
+    int got_line;               /* at least one full command line received */
 } ctrl_conn;
 static ctrl_conn g_conns[CTRL_MAX_CONNS];
 static ctrl_conn *g_cur;        /* connection whose command is being answered */
@@ -236,6 +269,8 @@ static ctrl_conn *conn_slot_new(int fd)
         g_conns[i].eid_known = 0;
         g_conns[i].tp_handle = 0;
         g_conns[i].peer = NULL;
+        g_conns[i].opened = time(NULL);
+        g_conns[i].got_line = 0;
         return &g_conns[i];
     }
     return NULL;
@@ -256,6 +291,7 @@ static void conn_drop(ctrl_conn *c)
     c->len = 0;
     c->eid_known = 0;
     c->tp_handle = 0;
+    c->got_line = 0;
 }
 
 /* ---- RaSocket provider discovery -----------------------------------------
@@ -1191,15 +1227,17 @@ static int tcp_setup(const hccp_ip_t *bind_ip) {
  * device-side RaSocket client sends right after the TCP handshake
  * (rs_socket.c RsSocketTagSync: SOCK_CONN_TAG_SIZE bytes of tag — NUL
  * padded — followed by SOCK_CONN_DEV_ID_SIZE bytes of decimal phyId text,
- * also NUL padded). The reference server never replies to this frame when
- * its white-list is disabled (wlistEnable==0; enabling requires an explicit
- * RA_RS_WLIST_ADD RPC our client never sends), and the device side treats
- * TAG_SYNC as connection-complete. So the frame is simply drained — and the
- * tag checked — after which the stream carries our plain line protocol for
- * the rest of the session. This is what lets an RaSocket-mode NPU client
- * (connect proxied from the Ascend device namespace) talk to a pure-CPU UB
- * server host with no Ascend device of its own: the fabric's L3 routes the
- * device-side kernel TCP straight to this host's kernel TCP. */
+ * also NUL padded). The real RA server answers with a 6-byte whitelist
+ * verdict (see RsServerSendWlistCheckResult): a whitelist-enabled client
+ * (RaSocketWhiteListAdd seen; rs wlistEnable=1) blocks in TAG_SYNC until
+ * the verdict arrives, a whitelist-less one treats TAG_SYNC itself as
+ * connection-complete. Our clients are whitelist-enabled (spdk parity), so
+ * this drains the frame and always answers valid. After that the stream
+ * carries our plain line protocol for the rest of the session. This is what
+ * lets an RaSocket-mode NPU client (connect proxied from the Ascend device
+ * namespace) talk to a pure-CPU UB server host with no Ascend device of its
+ * own: the fabric's L3 routes the device-side kernel TCP straight to this
+ * host's kernel TCP. */
 static int ras_tcp_consume_frame(int fd) {
     unsigned char frame[RAS_TAG_FRAME_SIZE];
     size_t got = 0;
@@ -1210,11 +1248,37 @@ static int ras_tcp_consume_frame(int fd) {
         got += (size_t)n;
     }
     if (memcmp(frame, RAS_TAG, strlen(RAS_TAG)) != 0 || frame[strlen(RAS_TAG)] != '\0') {
-        fprintf(stderr, "RaSocket-wire frame tag mismatch (expected '%s'); closing\n", RAS_TAG);
+        tlog("fd=%d RaSocket-wire frame tag mismatch (expected '%s'); closing — "
+             "first wire bytes were NOT the connection frame; raw dump follows",
+             fd, RAS_TAG);
+        for (size_t i = 0; i < 32 && i < sizeof frame; i += 16)
+            tlog("fd=%d frame[%02zu..]=%02x %02x %02x %02x %02x %02x %02x %02x "
+                 "%02x %02x %02x %02x %02x %02x %02x %02x", fd, i,
+                 frame[i], frame[i+1], frame[i+2], frame[i+3], frame[i+4], frame[i+5],
+                 frame[i+6], frame[i+7], frame[i+8], frame[i+9], frame[i+10], frame[i+11],
+                 frame[i+12], frame[i+13], frame[i+14], frame[i+15]);
         return 0;
     }
-    fprintf(stderr, "RaSocket-wire frame consumed: tag=%s peer_dev_id=%.*s\n",
-            RAS_TAG, (int)RAS_DEV_ID_SIZE, frame + RAS_TAG_SIZE);
+    tlog("fd=%d RaSocket-wire frame consumed: tag=%s peer_dev_id=%.*s",
+         fd, RAS_TAG, (int)RAS_DEV_ID_SIZE, frame + RAS_TAG_SIZE);
+    /* The real RA server (rs_socket.c RsServerSendWlistCheckResult) answers
+     * the connection frame with a 6-byte whitelist verdict — "a5a5a\0" for
+     * valid, "5a5a5\0" for invalid. A client that enabled its rs whitelist
+     * via RaSocketWhiteListAdd (wlistEnable=1) blocks in TAG_SYNC until it
+     * reads this frame: without the reply the connect never completes and rs
+     * reconnects forever once the idle reaper closes the stale socket. Our
+     * clients always whitelist-add (spdk parity), so always answer valid.
+     * A whitelist-less client (wlistEnable=0, e.g. plain tcp labs) never
+     * reads this; it would see the 6 bytes as leading garbage — ras_tcp
+     * mode is reserved for whitelist-enabled RaSocket clients. */
+    static const char valid_flag[6] = "a5a5a";
+    size_t sent = 0;
+    while (sent < sizeof valid_flag) {
+        const ssize_t n = write(fd, valid_flag + sent, sizeof valid_flag - sent);
+        if (n < 0) { if (errno == EINTR) continue; return 0; }
+        sent += (size_t)n;
+    }
+    tlog("fd=%d RaSocket-wire whitelist verdict sent (valid)", fd);
     return 1;
 }
 /* Plain-tcp tolerance for the same frame: the native smoke client always
@@ -1293,11 +1357,45 @@ static int use_rtp(const char *device_name) {
     }
     return 0;
 }
+/* TP cache: the EID-pair RTP TP quota is 4 and urma_get_tp_list allocates a
+ * fresh TP per query under RM+RTP, so an uncached lookup per command burns
+ * the quota until the fifth allocation fails with ENOMEM and crashes the
+ * server. The reference patterns are perftest --tp_reuse (request 1, share
+ * it) and hcomm's TpManager (cache per EID pair + refcount): one query per
+ * peer EID per process, every site (NDESC/TP/EID/IMPORT/append) reuses the
+ * cached handle. A failed import invalidates the cache — the driver may have
+ * freed the TP, leaving a dangling handle. See
+ * jetty_tp_mapping_and_sharing.md (R5) and UBG_vs_UBC_代码路径差异.md §3.5. */
+static urma_eid_t g_tp_cache_eid;
+static uint64_t g_tp_cache_handle;
+static int g_tp_cache_state; /* 0 = empty, 1 = live handle */
 /* Discover the RTP transport point from this server's JFS EID towards the
- * peer EID. The newest (last) entry is selected: TPs left behind by
- * abnormally exited processes can be unreachable. TP retransmission attrs are
- * never set here; the firmware rejects them and the kernel defaults apply. */
+ * peer EID, cached per peer EID. The newest (last) entry is selected: TPs
+ * left behind by abnormally exited processes can be unreachable. UMC_TP_INDEX
+ * overrides the selection for field diagnosis. Returns 0 when no usable TP
+ * exists — callers answer an ERROR to the client instead of dying, so one
+ * bad query cannot take the whole exporter down with it. TP retransmission
+ * attrs are never set here; the firmware rejects them and the kernel
+ * defaults apply. */
 static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
+    /* UMC_TP_HANDLE (hex handle, e.g. from `urma_admin show dev udma1 tp`)
+     * bypasses the query entirely: when the EID-pair RTP TP quota is exhausted
+     * every urma_get_tp_list variant fails with ENOMEM and the existing TPs —
+     * still listed by urma_admin — become unreachable through the API. Setting
+     * this pin restores service using a driver-listed handle; 0 disables. */
+    const char *h_env = getenv("UMC_TP_HANDLE");
+    if (h_env && *h_env) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long long h = strtoull(h_env, &end, 0);
+        if (errno == 0 && end && *end == '\0' && h != 0)
+            return (uint64_t)h;
+        fprintf(stderr, "UMC_TP_HANDLE=%s is not a valid hex handle, ignoring\n", h_env);
+    }
+    if (g_tp_cache_state && memcmp(&g_tp_cache_eid, peer_eid, sizeof *peer_eid) == 0)
+        return g_tp_cache_handle;
+    if (g_tp_cache_state)
+        tlog("TP cache evict: a different peer EID replaces the cached handle");
     urma_get_tp_cfg_t cfg = {0};
     cfg.flag.bs.rtp = 1;
     cfg.trans_mode = URMA_TM_RM;
@@ -1305,9 +1403,38 @@ static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const 
     cfg.peer_eid = *peer_eid;
     urma_tp_info_t list[MAX_TP_LIST];
     uint32_t cnt = MAX_TP_LIST;
-    CHECK(urma_get_tp_list(ctx, &cfg, &cnt, list) == 0);
-    CHECK(cnt > 0);
-    return list[cnt - 1].tp_handle;
+    const int ret = urma_get_tp_list(ctx, &cfg, &cnt, list);
+    char local_hex[2 * 16 + 1] = {0}, peer_hex[2 * 16 + 1] = {0};
+    eid_to_hex(local_hex, jetty->jetty_id.eid.raw);
+    eid_to_hex(peer_hex, peer_eid->raw);
+    if (ret != 0 || cnt == 0) {
+        tlog("TP query FAILED ret=%d cnt=%u local_eid=%s peer_eid=%s "
+             "(EID-pair RTP TP quota is 4: leaked TPs from crashed runs must "
+             "be reaped, and the client's local jetty must exist first)",
+             ret, cnt, local_hex, peer_hex);
+        return 0;
+    }
+    uint32_t pick = cnt - 1; /* newest last: stale TPs from abnormal exits are unreachable */
+    const char *idx_env = getenv("UMC_TP_INDEX");
+    if (idx_env && *idx_env) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long idx = strtoul(idx_env, &end, 0);
+        if (errno == 0 && end && *end == '\0' && idx < cnt) pick = (uint32_t)idx;
+        else fprintf(stderr, "UMC_TP_INDEX=%s out of range (cnt=%u), using newest\n", idx_env, cnt);
+    }
+    for (uint32_t i = 0; i < cnt; ++i)
+        tlog("TP candidate %u/%u handle=%llu%s",
+             i + 1, cnt, (unsigned long long)list[i].tp_handle,
+             i == pick ? " (selected)" : " (newest last)");
+    g_tp_cache_eid = *peer_eid;
+    g_tp_cache_handle = list[pick].tp_handle;
+    g_tp_cache_state = 1;
+    return g_tp_cache_handle;
+}
+static void tp_cache_invalidate(void) {
+    g_tp_cache_state = 0;
+    g_tp_cache_handle = 0;
 }
 /* The client's EID is a deployment fact, like the exported device name: the
  * endpoint file is copied to the NPU container out of band, and an RTP export
@@ -1342,6 +1469,10 @@ static uint32_t g_mem_key_size;
 static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
                            urma_jetty_t *jetty, const urma_eid_t *peer_eid) {
     const uint64_t handle = lookup_tp(ctx, jetty, peer_eid);
+    if (handle == 0) {
+        fprintf(stderr, "peer_tp_handle append skipped: no usable TP toward the peer\n");
+        return;
+    }
     FILE *f = fopen(yaml_path, "a");
     CHECK(f);
     fprintf(f, "    peer_tp_handle: %llu\n", (unsigned long long)handle);
@@ -1350,6 +1481,10 @@ static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
             (unsigned long long)handle, yaml_path);
 }
 int main(int argc, char **argv) {
+    /* Build stamp first, before anything can fail: identifies the exact
+     * binary a field log came from (compile date/time + compiler version). */
+    tlog("host_server build: compiled %s %s, compiler: %s",
+         __DATE__, __TIME__, __VERSION__);
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "usage: %s DEVICE {BIND_IP|::|any|*} PORT ENDPOINT_YAML [BYTES]\n", argv[0]);
         return 2;
@@ -1507,6 +1642,12 @@ int main(int argc, char **argv) {
         if (!strcmp(oob_mode, "ras_tcp")) g_ras_wire = 1;
         if (!tcp_setup(&bind_ip)) return 2;
     }
+    tlog("server up: device=%s bind=%s port=%s oob=%s transport=%s jetty=%u "
+         "host_bytes=%zu endpoint=%s UMC_OOB_MODE=%s UMC_JETTY_TP=%s",
+         argv[1], g_bind_any ? "(wildcard)" : argv[2], argv[3], oob_mode,
+         rtp ? "UB_RTP" : "UB_CTP", jetty->jetty_id.id, cap, argv[4],
+         getenv("UMC_OOB_MODE") ? getenv("UMC_OOB_MODE") : "(unset)",
+         getenv("UMC_JETTY_TP") ? getenv("UMC_JETTY_TP") : "(unset)");
     printf("READY host_bytes=%zu endpoint=%s mem_key_bytes=%u jetty=%u transport=%s oob=%s\n",
            cap, argv[4], exported_size, jetty->jetty_id.id, rtp ? "UB_RTP" : "UB_CTP", oob_mode);
     if (!ctrl_ready()) return 2;
@@ -1528,9 +1669,44 @@ int main(int argc, char **argv) {
             struct timeval tv = {.tv_sec = 1};
             const int ready = select(max + 1, &rfds, NULL, NULL, &tv);
             if (ready < 0) { if (errno == EINTR) continue; perror("select"); return 2; }
+            /* idle reaper: the 1 s select tick gives us a cheap periodic
+             * sweep. Connections that consumed the wire frame but never
+             * delivered a command line are client-abandoned; rs keeps the
+             * TCP half-open on its side, so nothing else would free them. */
+            {
+                const time_t now = time(NULL);
+                for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
+                    ctrl_conn *c = &g_conns[i];
+                    if (c->fd < 0 || c->got_line) continue;
+                    if (difftime(now, c->opened) > CTRL_CMD_GRACE) {
+                        tlog("reaping idle control connection %d "
+                             "(no command within %.0fs)", c->fd, CTRL_CMD_GRACE);
+                        conn_drop(c);
+                    }
+                }
+            }
             if (FD_ISSET(g_tcp_listen, &rfds)) {
                 const int conn = accept(g_tcp_listen, NULL, NULL);
-                if (conn < 0) { perror("accept"); continue; }
+                if (conn < 0) { tlog("accept failed: %s", strerror(errno)); continue; }
+                {
+                    struct sockaddr_storage ss;
+                    socklen_t sl = sizeof ss;
+                    char peer[INET6_ADDRSTRLEN + 16] = "?";
+                    if (getpeername(conn, (struct sockaddr *)&ss, &sl) == 0) {
+                        char addr[INET6_ADDRSTRLEN] = {0};
+                        const void *src = ss.ss_family == AF_INET6
+                            ? (const void *)&((struct sockaddr_in6 *)&ss)->sin6_addr
+                            : (const void *)&((struct sockaddr_in *)&ss)->sin_addr;
+                        if (inet_ntop(ss.ss_family, src, addr, sizeof addr))
+                            snprintf(peer, sizeof peer, "%s%s:%u",
+                                     ss.ss_family == AF_INET6 ? "[" : "", addr,
+                                     ss.ss_family == AF_INET6
+                                         ? ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)
+                                         : ntohs(((struct sockaddr_in *)&ss)->sin_port));
+                    }
+                    tlog("accept fd=%d peer=%s (raw mode: %s)",
+                         conn, peer, g_ras_wire ? "ras_tcp" : "plain/tcp");
+                }
                 struct timeval io = {.tv_sec = (time_t)CTRL_IO_TIMEOUT};
                 setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof io);
                 setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof io);
@@ -1551,7 +1727,7 @@ int main(int argc, char **argv) {
                     close(conn);
                     continue;
                 }
-                fprintf(stderr, "control connection %d open\n", conn);
+                tlog("control connection %d open", conn);
             }
             for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
                 ctrl_conn *c = &g_conns[i];
@@ -1565,6 +1741,7 @@ int main(int argc, char **argv) {
                         if (c->in[j] != '\n') continue;
                         c->in[j] = '\0';
                         g_cur = c;
+                        c->got_line = 1;    /* live client: exempt from reaper */
                         if (!serve_line(c, c->in + start, ctx, jetty, rtp, argv[4], buf, cap)) {
                             /* QUIT: this connection is finished. */
                             conn_drop(c);
@@ -1581,7 +1758,8 @@ int main(int argc, char **argv) {
                     break;  /* drained: wait for the next select round */
                 }
                 if (got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR)) {
-                    fprintf(stderr, "control connection %d closed\n", c->fd);
+                    tlog("control connection %d closed (%s)", c->fd,
+                         got == 0 ? "peer EOF" : strerror(errno));
                     conn_drop(c);
                 }
 next_round: ;
@@ -1645,6 +1823,11 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
                       urma_jetty_t *jetty, int rtp, const char *endpoint_path,
                       unsigned char *buf, size_t cap) {
     unsigned n, seed; char op[16];
+    {
+        const char *sp = strchr(line, ' ');
+        tlog("conn %d <- %.*s", c->fd,
+             sp ? (int)(sp - line) : (int)strlen(line), line);
+    }
     if (!strncmp(line, "CRC", 3)) {
         /* Verification only; never used to move KV payload. */
         uint32_t table[256];
@@ -1673,10 +1856,10 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
     if (!strncmp(line, "NDESC", 5) && line[5] == ' ') {
         /* Native two-phase bootstrap: the client has already created its
          * local jetty (so the TP toward it exists in the kernel), announces
-         * its EID inline, and asks for the full descriptor. P->D semantics:
-         * a re-announce of the same EID re-queries the TP list and selects
-         * the newest entry, following the fresh TP the new instance created;
-         * the old instance's stale handle is never reused. */
+         * its EID inline, and asks for the full descriptor. The TP handle is
+         * cached per EID pair: a re-announce of the same EID reuses it, never
+         * re-querying (every RM+RTP query allocates a fresh TP and the EID
+         * pair caps at 4 — perftest --tp_reuse / hcomm TpManager semantics). */
         char eid[64];
         urma_eid_t announced;
         if (sscanf(line + 6, "%63s", eid) != 1 || urma_str_to_eid(eid, &announced) != 0) {
@@ -1687,10 +1870,14 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
         c->eid_known = 1;
         if (rtp) {
             c->tp_handle = lookup_tp(ctx, jetty, &announced);
-            fprintf(stderr, "peer EID %s announced (conn %d): tp=%llu\n",
-                    eid, c->fd, (unsigned long long)c->tp_handle);
+            if (c->tp_handle == 0) {
+                ctrl_sendf("ERROR tp query failed\n");
+                return 1;
+            }
+            tlog("peer EID %s announced (conn %d): tp=%llu",
+                 eid, c->fd, (unsigned long long)c->tp_handle);
         } else {
-            fprintf(stderr, "peer EID %s announced (conn %d): CTP export\n", eid, c->fd);
+            tlog("peer EID %s announced (conn %d): CTP export", eid, c->fd);
         }
         /* Register/refresh: same EID from a new connection is a P->D
          * instance swap — the previous owner's registry entry is dropped
@@ -1756,9 +1943,12 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
         }
         c->peer_eid = announced;
         c->eid_known = 1;
-        if (rtp) c->tp_handle = lookup_tp(ctx, jetty, &announced);
-        fprintf(stderr, "peer EID announced by client (conn %d): %s tp=%llu\n",
-                c->fd, eid, (unsigned long long)c->tp_handle);
+        if (rtp) {
+            c->tp_handle = lookup_tp(ctx, jetty, &announced);
+            if (c->tp_handle == 0) { ctrl_sendf("ERROR tp query failed\n"); return 1; }
+        }
+        tlog("peer EID announced by client (conn %d): %s tp=%llu",
+             c->fd, eid, (unsigned long long)c->tp_handle);
         if (!peer_eid_known) {
             g_peer_eid = announced;
             peer_eid_known = 1;
@@ -1785,6 +1975,7 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
         }
         if (!rtp) { ctrl_sendf("ERROR TP requires UMC_JETTY_TP=rtp\n"); return 1; }
         const uint64_t handle = lookup_tp(ctx, jetty, &peer_eid);
+        if (handle == 0) { ctrl_sendf("ERROR tp query failed\n"); return 1; }
         ctrl_sendf("TP_OK %llu\n", (unsigned long long)handle);
         return 1;
     }
@@ -1806,11 +1997,16 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
         if (rtp) {
             urma_import_jetty_ex_cfg_t ex = {0};
             ex.tp_handle = lookup_tp(ctx, jetty, &remote.jetty_id.eid);
+            if (ex.tp_handle == 0) { ctrl_sendf("ERROR tp query failed\n"); return 1; }
             ex.peer_tp_handle = client_tp;
             ex.tag = 0;
             ex.tp_attr.tx_psn = 0;
             ex.tp_attr.rx_psn = 0;
             c->peer = urma_import_jetty_ex(ctx, &remote, &tok, &ex);
+            /* A failed import can leave the driver holding a freed TP: the
+             * cached handle is dangling, so evict it (hcomm TpManager
+             * semantics — never reuse a handle across a failed import). */
+            if (c->peer == NULL) tp_cache_invalidate();
         } else {
             c->peer = urma_import_jetty(ctx, &remote, &tok);
         }

@@ -168,6 +168,11 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$root/bin" "$root/lib"
 
 install -m 0755 "$server" "$root/bin/host_server"
+# Field-deployment helper: fabric reachability self-check to run on the ASU
+# (ping peer EIDs, list listeners/interfaces); optional, never fatal.
+if [ -f "$src_repo/benchmarks/ub_kvio_minimal/check_fabric.sh" ]; then
+    install -m 0755 "$src_repo/benchmarks/ub_kvio_minimal/check_fabric.sh" "$root/"
+fi
 for lib in "${bundle[@]}"; do
     install -m 0755 "$lib" "$root/lib/"
 done

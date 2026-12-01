@@ -479,7 +479,10 @@ class UrmaModelStorage:
                     cache.ndim not in (3, 4) or cache.shape[1] != page_size or (cache.ndim == 4 and cache.shape[2] != 1)
                 ):
                     raise ValueError("KVIO remote tail caches require [pages, page_size, (1), token_dim]")
-                geometry.append((mr_id, int(metadata[0]), int(metadata[1]), width, tokens // pools, tokens))
+                # Column 6 is the first eligible remote host page (the plan
+                # kernel's DIRECT-mode host lower bound), not the local token
+                # count: the registered layout exposes every host page.
+                geometry.append((mr_id, int(metadata[0]), int(metadata[1]), width, tokens // pools, 0))
         self._writeback_geometry = torch.tensor(geometry, dtype=torch.int64, device=self.device)
         states = _MAX_PLANES * len(self._layers) * pools * _TAIL_SLOTS
         if states > self.primitive.max_io:

@@ -102,6 +102,22 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
                 desc_line = bootstrap(ubc_kv_ops.local_eid(self._context))
                 # Phase 2: import + metadata + kernel from the live answer.
                 ubc_kv_ops.aiv_attach(self._context, desc_line, config.kvio_urma_kernel)
+                # Phase 2.5 (RTP): the library just published this side's jetty
+                # identity and selected TP handle via KVIO_WIRE_INFO_FILE. The
+                # server needs them for its reciprocal IMPORT — without it the
+                # server half of the transport point is never activated and the
+                # data plane stalls with no CQE.
+                reciprocal = getattr(config, "kvio_urma_reciprocal", None)
+                if reciprocal is not None:
+                    import os
+
+                    info_path = os.environ.get("KVIO_WIRE_INFO_FILE", "")
+                    if not info_path or not Path(info_path).is_file():
+                        raise RuntimeError(
+                            "RTP reciprocal import requested but the library published no "
+                            "KVIO_WIRE_INFO_FILE (is this an RTP wire bootstrap?)"
+                        )
+                    reciprocal(Path(info_path).read_text().strip())
             self.remote_bytes = self._context.remote_bytes()
             # This fence is recorded outside capture and drained by the host.
             # ExternalEvent is a graph event; host synchronize crashes on CANN 9.1.
