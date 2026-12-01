@@ -195,6 +195,7 @@ client                                 server
 | 症状 | 含义 | 处理 |
 |---|---|---|
 | connect 超时 | server 没起/端口错/防火墙 | server 控制台看监听行;`ss -ltn` 验证 |
+| `ping <ASU-IP>` 不通 | **不等于 TCP 不通**。UB 栈(urma_ping/ping_mesh/TPSA MAD)全部不回答 ICMP;ping EID 形式地址(IPv6/映射地址)必然不通——交换机只路由 IPv4,且 EID 不归主机内核网络栈 | 分诊:A5 `ip route get <IP>`(有无路由/走哪个口)→ `ip neigh \| grep <IP>`(ARP INCOMPLETE/FAILED=二层 VLAN/交换机转发问题;REACHABLE 但超时=对端防火墙滤 ICMP)→ ASU `tcpdump -ni any icmp` 抓不到=路径断,抓到不回=firewalld。**ICMP 被滤不挡冒烟,直接 `nc -vz <IP> 29761` 验控制面**;数据面用 urma_ping(两端都要跑,走 jetty) |
 | `pip install` connect timeout | pip 在解析依赖碰 index | 三标志齐全:`--no-deps --no-index --no-build-isolation` |
 | `initialize_wire` AttributeError | 主扩展 `vllm_ascend_C` 是旧源码编的 | §3.2 步骤 ③ 重编 |
 | pip 提示 already installed same version | wheel 版本号相同 | `--force-reinstall`;新版源码已注入 `0.1.0.g<sha>` 自然升级 |
