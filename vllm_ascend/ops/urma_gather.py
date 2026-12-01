@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-_MAX_INFLIGHT = 8192
+_MAX_INFLIGHT = 4096  # SQ ring depth (kSqDepth in csrc/transport.hpp); inflight must stay within it
 _DEFAULT_COMPLETION_INTERVAL = 16
 _DEFAULT_MAX_INFLIGHT = 2048
 
@@ -61,7 +61,7 @@ class UrmaGatherPool:
         if max_inflight is not None and (
             type(max_inflight) is not int or max_inflight < window or max_inflight > _MAX_INFLIGHT
         ):
-            raise ValueError("max_inflight must cover the staging window and be at most 8192")
+            raise ValueError("max_inflight must cover the staging window and be at most 4096")
         if not regions or any(t.device.type != "npu" or not t.is_contiguous() or not t.numel() for t in regions):
             raise ValueError("URMA Gather needs nonempty contiguous NPU regions")
         if torch.npu.is_current_stream_capturing():

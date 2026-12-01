@@ -12,7 +12,7 @@ namespace native_urma {
 // Bounded outstanding work removes ring-wrap ambiguity.
 QUEUE_INLINE bool retire_checkpoint(uint32_t entry, uint32_t produced, uint32_t& retired) {
   const uint32_t active = produced - retired;
-  const uint32_t covered = ((entry - retired) & (kRingDepth - 1)) + 1;
+  const uint32_t covered = ((entry - retired) & (kSqDepth - 1)) + 1;
   if (!active || active > kMaxInflight || covered > active) return false;
   retired += covered;
   return true;

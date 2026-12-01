@@ -35,8 +35,8 @@ int main() {
           expected.local = region.address + slot * width;
           expected.remote = 0x200000000ull + 3 * width + source * width;
           expected.bytes = width;
-          expected.pi = seq & (kRingDepth - 1);
-          expected.owner = 1 ^ ((seq >> 14) & 1);
+          expected.pi = seq & (kSqDepth - 1);
+          expected.owner = 1 ^ ((seq >> kSqShift) & 1);
           auto oracle = encode(expected);
           assert(valid(expected));
           assert(std::memcmp(&actual, &oracle, sizeof(Wqe)) == 0);

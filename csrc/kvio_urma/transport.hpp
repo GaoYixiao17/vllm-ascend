@@ -3,11 +3,23 @@
 #include <stdint.h>
 namespace native_urma {
 constexpr uint32_t kMaxAivs = 64;
+// CQ ring depth. The CQ is allocated with cq.in.depth == kRingDepth; both
+// endpoints allow max_jfc_depth >= 32768, so 16384 fits everywhere.
 constexpr uint32_t kRingDepth = 16384;
+// SQ ring depth. Must equal qa.sqDepth in runtime.cpp: the kernel indexes the
+// SQ ring modulo kSqDepth and derives the SQE owner bit from bit kSqShift of
+// the producer sequence (hardware wraps the SQ at its allocated depth).
+// NPU (udmac0d0e3) max_jfs_depth is 8192 and ASU (udma1) also reports 8192;
+// 4096 stays at half the device limit on purpose.
+constexpr uint32_t kSqDepth = 4096;
+constexpr uint32_t kSqShift = 12;  // log2(kSqDepth)
 constexpr uint32_t kMaxWindow = 64;
 // ABI5: SQ producer, CQ consumer and retired SQ positions are independent.
 constexpr uint32_t kQueueError = 0, kCqConsumer = 1, kSqRetired = 2, kPendingCq = 3;
-constexpr uint32_t kMaxInflight = kRingDepth / 2;
+// Unretired SQ slots may never exceed the SQ ring: software reuses an SQ slot
+// (produced & (kSqDepth - 1)) only after its CQE retires, so produced - retired
+// must stay within kSqDepth.
+constexpr uint32_t kMaxInflight = kSqDepth;
 struct Region {
   uint64_t address, bytes;
 };

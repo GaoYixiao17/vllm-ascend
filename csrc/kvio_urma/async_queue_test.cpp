@@ -67,7 +67,7 @@ int main() {
         for (unsigned i = 0; i < batch; ++i)
           if ((i + 1) % interval == 0 || i + 1 == batch) {
             unsigned end = produced + i + 1;
-            assert(retire_checkpoint((end - 1) & (kRingDepth - 1), produced + batch, retired));
+            assert(retire_checkpoint((end - 1) & (kSqDepth - 1), produced + batch, retired));
             ++cq;
           }
         produced += batch;

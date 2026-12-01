@@ -181,8 +181,8 @@ class UrmaGather {
       const uint32_t i = checkpoint_index(ordinal, pending, p->completion_interval);
       sqe.SetValue(i * 16, sqe.GetValue(i * 16) | flags);
     }
-    const uint32_t first = produced & (kRingDepth - 1);
-    const uint32_t head = pending < kRingDepth - first ? pending : kRingDepth - first;
+    const uint32_t first = produced & (kSqDepth - 1);
+    const uint32_t head = pending < kSqDepth - first ? pending : kSqDepth - first;
     GlobalTensor<uint32_t> gm;
     gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(q->sq + uint64_t(first) * 64), head * 16);
     PipeBarrier<PIPE_ALL>();

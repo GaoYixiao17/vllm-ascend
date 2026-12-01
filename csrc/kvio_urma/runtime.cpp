@@ -2,11 +2,15 @@
 // Worker-owned C API. Caller owns ACL initialization, device and stream.
 #include <acl/acl.h>
 #include <hccp.h>
+#include <hccp_async_ctx.h>
 #include <hccp_ctx.h>
 #include <runtime/kernel.h>
 #include <tsd/tsd_client.h>
 #include <urma_types.h>
 
+#include <unistd.h>
+
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +35,9 @@ static void check_call(int rc, const char* call) {
     throw std::runtime_error(std::string(call) + " rc=" + std::to_string(rc));
 }
 #define URMA_CALL(x) check_call((x), #x)
+// Exported by libra.so but only declared in the source tree's hccp_async.h,
+// which CANN 9.1 shipped headers omit.
+extern "C" int RaGetAsyncReqResult(void *reqHandle, int *reqResult);
 static void require(bool ok, const char* msg) {
   if (!ok) throw std::runtime_error(msg);
 }
@@ -61,6 +68,13 @@ struct NativeContext {
   // context EID: perftest convention, and the two can differ.
   union HccpEid jetty_eid{};
   bool jetty_eid_captured = false;
+  /* Local jetty identity from QpCreateInfo.ub (uasid + jetty id) plus the
+   * selected local RTP TP handle. Together with the fixed 4242 token these
+   * are the exact facts the server's reciprocal IMPORT needs (host_server.c
+   * "IMPORT <eid> <uasid> <id> <token> <client_tp>" handler), exposed through
+   * the KVIO_WIRE_INFO_FILE side channel for the wire bootstrap's phase 2.5. */
+  uint32_t jetty_uasid = 0, jetty_jetty_id = 0;
+  uint64_t local_tp_handle = 0;
   // Pending import diagnostics from the extended RTP import. peer_tpn comes
   // from the kernel's IMPORT ioctl output; zero means the TP never activated
   // and every later CQE would be dropped (LOC_ACCESS_ERR + tpn=0 pattern).
@@ -156,12 +170,33 @@ struct NativeContext {
     require(count && count <= 4096, "invalid EID count");
     std::vector<HccpDevEidInfo> eids(count);
     URMA_CALL(RaGetDevEidInfoList(ri, eids.data(), &count));
+    // Optional EID-based endpoint selection: KVIO_EID_SELECT carries the 32-hex
+    // target EID so the caller can bind the context to a specific fabric EID
+    // instead of the first name match (multiple urma endpoints on one NPU carry
+    // different EIDs — host-channel vs fabric subnets).
+    char eid_select[33]{};
+    if (const char* env = std::getenv("KVIO_EID_SELECT"); env && *env) {
+      std::snprintf(eid_select, sizeof eid_select, "%s", env);
+      for (char* p = eid_select; *p; ++p) *p = char(std::tolower(*p));
+    }
     const HccpDevEidInfo* selected = nullptr;
-    for (auto& eid : eids)
-      if (!std::strcmp(name, eid.name)) {
+    for (auto& eid : eids) {
+      char hex[33]{};
+      for (unsigned i = 0; i < 16; ++i)
+        std::snprintf(hex + 2 * i, 3, "%02x", eid.eid.raw[i]);
+      std::fprintf(stderr, "Native URMA candidate name=%s eid=%s eidIndex=%u "
+                   "physical_npu=%u\n", eid.name, hex, eid.eidIndex, physical_device);
+      if (*eid_select && !std::strcmp(eid_select, hex)) {
         selected = &eid;
         break;
       }
+    }
+    if (!selected && !*eid_select)
+      for (auto& eid : eids)
+        if (!std::strcmp(name, eid.name)) {
+          selected = &eid;
+          break;
+        }
     if (!selected) {
       std::set<std::string> names;
       for (const auto& eid : eids) names.emplace(eid.name);
@@ -206,7 +241,7 @@ struct NativeContext {
     DevBaseAttr caps{};
     URMA_CALL(RaGetDevBaseAttr(ctx, &caps));
     QpCreateAttr qa{};
-    qa.sqDepth = 4096;
+    qa.sqDepth = kSqDepth;
     qa.rqDepth = 256;
     qa.transportMode = CONN_RM;
     qa.ub.mode = JETTY_MODE_USER_CTL_NORMAL;
@@ -216,7 +251,7 @@ struct NativeContext {
     qa.ub.flag.bs.shareJfr = 1;
     qa.ub.jfsFlag.bs.errorSuspend = 1;
     qa.ub.jfsFlag.bs.outorderComp = 0;
-    qa.ub.extMode.sqebbNum = 4096;
+    qa.ub.extMode.sqebbNum = kSqDepth;
     qa.ub.priority = select_priority(MAX_PRIORITY_CNT, kind, [&](unsigned i) {
       return kind == TransportKind::kRtp ? caps.ub.priorityInfo[i].tpType.bs.rtp
                                          : caps.ub.priorityInfo[i].tpType.bs.ctp;
@@ -245,6 +280,8 @@ struct NativeContext {
       // EID, so capture it once for RTP TP queries.
       if (!jetty_eid_captured) {
         std::memcpy(jetty_eid.raw, qi.key.value, sizeof(jetty_eid.raw));
+        jetty_uasid = qi.ub.uasid;
+        jetty_jetty_id = qi.ub.id;
         jetty_eid_captured = true;
       }
       q.state.sq = qi.ub.sqBuffVa;
@@ -272,7 +309,51 @@ struct NativeContext {
     std::memcpy(cfg.peerEid.raw, network_eid, 16);
     HccpTpInfo infos[HCCP_MAX_TPID_INFO_NUM]{};
     unsigned num = HCCP_MAX_TPID_INFO_NUM;
-    URMA_CALL(RaCtxGetTpInfoList(ctx, &cfg, infos, &num));
+    {
+      char lhex[33]{}, phex[33]{};
+      for (unsigned i = 0; i < 16; ++i) {
+        std::snprintf(lhex + 2 * i, 3, "%02x", cfg.localEid.raw[i]);
+        std::snprintf(phex + 2 * i, 3, "%02x", cfg.peerEid.raw[i]);
+      }
+      std::fprintf(stderr, "Native URMA tp_query local=%s peer=%s flag_rtp=1 mode=RM\n",
+                   lhex, phex);
+    }
+    // Smoke-test bypass: the rs-daemon-delegated TP query can fail ENODEV
+    // (228102) even with valid EIDs, while a direct device-OS urma_get_tp_list
+    // succeeds. KVIO_LOCAL_TP_HANDLE injects that probe's TP handle directly.
+    if (const char* env = std::getenv("KVIO_LOCAL_TP_HANDLE"); env && *env) {
+      unsigned long long parsed = 0;
+      try {
+        parsed = std::stoull(env, nullptr, 0);
+      } catch (const std::exception&) {
+        require(false, "KVIO_LOCAL_TP_HANDLE is not an integer");
+      }
+      require(parsed, "KVIO_LOCAL_TP_HANDLE must be non-zero");
+      std::fprintf(stderr, "Native URMA local_tp=ENV:%llu\n", parsed);
+      return parsed;
+    }
+    // CANN 9.1 libra's sync RaCtxGetTpInfoList hardcodes the in-process peer
+    // path, so under mode=NETWORK_OFFLINE it looks for the dev_cb locally and
+    // fails with 228102 (ENODEV) even though the dev_cb lives in the device-OS
+    // rs daemon. The async wrapper RaGetTpInfoListAsync routes the same query
+    // over HDC to the daemon, which owns the urma_ctx the TP handles and the
+    // following jetty import both live in. Poll RaGetAsyncReqResult until it
+    // stops returning EAGAIN.
+    void *tpReq = nullptr;
+    URMA_CALL(RaGetTpInfoListAsync(ctx, &cfg, infos, &num, &tpReq));
+    int tpRc = -1;
+    bool tpDone = false;
+    for (int spin = 0; spin < 30000; ++spin) {  // ~30s @1ms
+      int waitRet = RaGetAsyncReqResult(tpReq, &tpRc);
+      if (waitRet == 0) {
+        tpDone = true;
+        break;
+      }
+      usleep(1000);
+    }
+    require(tpDone, "RTP transport-point query over HDC timed out");
+    std::fprintf(stderr, "Native URMA tp_query_async rc=%d\n", tpRc);
+    require(tpRc == 0, "RTP transport-point query over HDC failed");
     require(num, "no RTP transport point between the configured EIDs");
     unsigned index = num - 1;
     if (const char* env = std::getenv("UMC_TP_INDEX"); env && *env) {
@@ -288,6 +369,17 @@ struct NativeContext {
     }
     std::fprintf(stderr, "Native URMA rtp_tp_list=%u selected=%u handle=%llu\n",
                  num, index, static_cast<unsigned long long>(infos[index].tpHandle));
+    /* TP pairing triage: the extended RTP import takes both ends' handles,
+     * and the two must denote the same transport point. The server side
+     * caches its handle per peer EID (it only re-queries after a failed
+     * import), so dumping every candidate here lets the operator match the
+     * client's pick against the DESC answer's peer_tp_handle. KVIO_DEBUG_TP
+     * prints the whole fabric-visible list; UMC_TP_INDEX then overrides the
+     * newest-default selection. */
+    if (const char* dbg = std::getenv("KVIO_DEBUG_TP"); dbg && *dbg)
+      for (unsigned i = 0; i < num; ++i)
+        std::fprintf(stderr, "Native URMA rtp_tp[%u/%u]=%llu\n", i, num,
+                     static_cast<unsigned long long>(infos[i].tpHandle));
     return infos[index].tpHandle;
   }
   void import_peer(const EndpointValues& values) {
@@ -307,6 +399,7 @@ struct NativeContext {
       peer.in.ub.mode = JETTY_IMPORT_MODE_EXP;
       peer.in.ub.tpType = kRtpTransportType;
       peer.in.ub.expImportCfg.tpHandle = lookup_local_tp(values);
+      local_tp_handle = peer.in.ub.expImportCfg.tpHandle;
       peer.in.ub.expImportCfg.peerTpHandle = peer_tp_handle(values);
       require(peer.in.ub.expImportCfg.peerTpHandle,
               "UB-G RTP import requires a non-zero peer_tp_handle in the endpoint file");
@@ -321,12 +414,41 @@ struct NativeContext {
     peer_tpn = peer.out.ub.tpn;
     require(peer_tpn, "imported TP is not activated (tpn=0); check the TP query "
                       "local_eid and the extended import path");
-    if (kind == TransportKind::kRtp)
+    if (kind == TransportKind::kRtp) {
       std::fprintf(stderr, "Native URMA rtp_import_tpn=%u\n", peer_tpn);
+      /* Side channel for the server's reciprocal IMPORT (host_server.c
+       * "IMPORT <eid> <uasid> <id> <token> <client_tp>"): after this
+       * endpoint's own extended RTP import succeeded, the server still
+       * holds no activation for its half of the transport point. The
+       * caller (wire bootstrap phase 2.5) reads this file and sends the
+       * IMPORT over the control wire. Facts: the created jetty's EID,
+       * uasid and jetty id from QpCreateInfo.ub, the fixed 4242 token,
+       * and this side's selected TP handle. */
+      if (const char* path = std::getenv("KVIO_WIRE_INFO_FILE"); path && *path) {
+        char eid_text[40] = {};
+        static const char digits[] = "0123456789abcdef";
+        size_t at = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+          if (i && !(i % 2)) eid_text[at++] = ':';
+          eid_text[at++] = digits[jetty_eid.raw[i] >> 4];
+          eid_text[at++] = digits[jetty_eid.raw[i] & 15];
+        }
+        std::ofstream out(path, std::ios::out | std::ios::trunc);
+        require(out.is_open(), "KVIO_WIRE_INFO_FILE is not writable");
+        out << eid_text << ' ' << jetty_uasid << ' ' << jetty_jetty_id
+            << ' ' << 4242 << ' ' << local_tp_handle << '\n';
+        require(out.good(), "KVIO_WIRE_INFO_FILE write failed");
+        std::fprintf(stderr, "Native URMA wire_info file=%s\n", path);
+      }
+    }
     MrImportInfoT mem{};
     mem.in.key.size = std::stoul(values.at("mem_key.size"));
     require(mem.in.key.size == sizeof(urma_seg_t), "wrong native segment ABI");
-    unhex(values.at("mem_key.value"), mem.in.key.value, 128);
+    // The DESC/file value carries exactly key.size bytes (the exported
+    // urma_seg_t), not the full MEM_KEY_SIZE buffer, so decode the declared
+    // size; the buffer itself is MEM_KEY_SIZE wide.
+    require(mem.in.key.size <= sizeof(mem.in.key.value), "native segment key overflows the import buffer");
+    unhex(values.at("mem_key.value"), mem.in.key.value, mem.in.key.size);
     urma_seg_t exported{};
     std::memcpy(&exported, mem.in.key.value, sizeof(exported));
     require(exported.attr.bs.token_policy == URMA_TOKEN_NONE,
@@ -340,6 +462,19 @@ struct NativeContext {
                 base.remote <= UINT64_MAX - base.remote_bytes,
             "invalid exported remote bounds");
     base.tpn = peer.out.ub.tpn;
+    /* TP-slot triage: on this build the extended RTP import returns the TP's
+     * tpid (index+1, 1..128 — see the UMC_TP_INDEX scans) in out.ub.tpn, but
+     * the device-side TP table (device OS `urma_admin show dev udmac0d0e3 tp`,
+     * NPU4) shows the 128 RM/RTP TPs on physical tpn slots 160..669
+     * (tpn_start = 160 + 4*i, tp_cnt = 2 per TP). If the WQE's word[2] tpn
+     * (wire.hpp) has no physical slot the hardware drops it silently and the
+     * CQ stays empty (-55). KVIO_TPN_OVERRIDE forces the WQE tpn so the
+     * mismatch can be proven or ruled out end-to-end. */
+    if (const char* ovr = std::getenv("KVIO_TPN_OVERRIDE"); ovr && *ovr) {
+      base.tpn = static_cast<uint32_t>(std::strtoul(ovr, nullptr, 0));
+      std::fprintf(stderr, "Native URMA tpn override=%u (import returned %u)\n",
+                   base.tpn, peer.out.ub.tpn);
+    }
     base.segment = exported.token_id >> 8;
     unsigned char eid[16];
     unhex(values.at("eid"), eid, 16);
@@ -503,6 +638,17 @@ struct NativeContext {
     upload_metadata(local_states, local_regions.data(),
                     unsigned(local_regions.size()));
     load_kernel(kernel);
+    /* kvio_urma_bind already snapshotted c->base into the device Params
+     * buffers when only phase 1 had run (queues/tpn/remote still zero).
+     * Refresh them now that import and metadata upload filled base, or the
+     * kernel dereferences NULL rings and faults with aivec-271. */
+    for (unsigned read = 0; read < 2; ++read) {
+      if (!args[read]) continue;
+      Params p = base;
+      p.read = read;
+      URMA_CALL(aclrtMemcpy(args[read], sizeof(p), &p, sizeof(p),
+                            ACL_MEMCPY_HOST_TO_DEVICE));
+    }
   }
   /* Regions captured at open_local; open_wire re-uploads them after import
    * (the device-side region table must match the registered set). */
@@ -648,11 +794,105 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
     int32_t device = -1;
     URMA_CALL(aclrtGetDevice(&device));
     require(device == int32_t(c->device), "native context device changed");
+    if (const char* dbg = std::getenv("KVIO_DEBUG_PARAMS"); dbg && *dbg) {
+      Params p{};
+      URMA_CALL(aclrtMemcpy(&p, sizeof(p), c->args[read], sizeof(p),
+                            ACL_MEMCPY_DEVICE_TO_HOST));
+      int64_t counts[2] = {-1, -1};
+      if (p.count)
+        URMA_CALL(aclrtMemcpy(counts, sizeof(counts),
+                              reinterpret_cast<void*>(p.count), sizeof(counts),
+                              ACL_MEMCPY_DEVICE_TO_HOST));
+      std::vector<Queue> qs(p.lanes);
+      if (p.queues && p.lanes)
+        URMA_CALL(aclrtMemcpy(qs.data(), qs.size() * sizeof(Queue),
+                              reinterpret_cast<void*>(p.queues),
+                              qs.size() * sizeof(Queue), ACL_MEMCPY_DEVICE_TO_HOST));
+      for (unsigned lane = 0; lane < p.lanes && lane < 8; ++lane)
+        std::fprintf(stderr,
+                     "KVIO_DEBUG_PARAMS read=%u lanes=%u window=%u capacity=%u "
+                     "n=%lld rest=%lld regions=%u tpn=%u remote_bytes=%llu "
+                     "interval=%u inflight=%u q[%u]=[sq=%llx cq=%llx "
+                     "sq_db=%llx cq_db=%llx seq=%u r0=%u r1=%u r2=%u r3=%u]\n",
+                     read, p.lanes, p.window, p.capacity, (long long)counts[0],
+                     (long long)counts[1], p.region_count, unsigned(p.tpn),
+                     (unsigned long long)p.remote_bytes, p.completion_interval,
+                     p.max_inflight, lane,
+                     (unsigned long long)qs[lane].sq,
+                     (unsigned long long)qs[lane].cq,
+                     (unsigned long long)qs[lane].sq_db,
+                     (unsigned long long)qs[lane].cq_db,
+                     qs[lane].sequence, qs[lane].reserved[0],
+                     qs[lane].reserved[1], qs[lane].reserved[2],
+                     qs[lane].reserved[3]);
+    }
     void* args[] = {c->args[read]};
     URMA_CALL(rtKernelLaunch(&c->transfer_stub, c->lanes, args, sizeof(args),
                              nullptr, stream));
     URMA_CALL(rtKernelLaunch(&c->finish_stub, 1, args, sizeof(args), nullptr,
                              stream));
+    if (const char* dbg = std::getenv("KVIO_DEBUG_DUMP"); dbg && *dbg) {
+      /* Failure-scene snapshot for CQ-timeout triage: after the stream
+       * retires, read every lane's produced/consumed/retired counters and
+       * dump the last posted WQE plus the CQE slots the kernel was polling.
+       * A non-zero CQE with a mismatched owner bit points at the completion
+       * decode; an all-zero CQE means the request never completed on the
+       * wire. SQ indices use the kernel's kSqDepth mask. */
+      std::fprintf(stderr, "KVIO_DUMP_STEP sync begin read=%u\n", read);
+      URMA_CALL(aclrtSynchronizeStream(static_cast<aclrtStream>(stream)));
+      std::fprintf(stderr, "KVIO_DUMP_STEP sync done read=%u\n", read);
+      Params p{};
+      URMA_CALL(aclrtMemcpy(&p, sizeof(p), c->args[read], sizeof(p),
+                            ACL_MEMCPY_DEVICE_TO_HOST));
+      std::vector<Queue> qs(p.lanes);
+      URMA_CALL(aclrtMemcpy(qs.data(), qs.size() * sizeof(Queue),
+                            reinterpret_cast<void*>(p.queues),
+                            qs.size() * sizeof(Queue),
+                            ACL_MEMCPY_DEVICE_TO_HOST));
+      for (unsigned lane = 0; lane < p.lanes && lane < 8; ++lane) {
+        const Queue& q = qs[lane];
+        const uint32_t produced = q.sequence;
+        const uint32_t consumed = q.reserved[kCqConsumer];
+        const uint32_t retired = q.reserved[kSqRetired];
+        std::fprintf(stderr,
+                     "KVIO_DEBUG_DUMP read=%u lane=%u produced=%u consumed=%u "
+                     "retired=%u err=%u pending=%u\n",
+                     read, lane, produced, consumed, retired,
+                     q.reserved[kQueueError], q.reserved[kPendingCq]);
+        if (!q.sq || !q.cq) continue;
+        auto dump = [&](const char* tag, uint64_t ring, uint32_t index) {
+          /* The SQ/CQ ring VAs belong to the jetty's DMA-mapped device
+           * memory; a host-side D2H memcpy on them segfaults the process.
+           * Stage through an own device buffer with a device-to-device
+           * copy, then bring that back. */
+          static void* staging = nullptr;
+          std::fprintf(stderr, "KVIO_DUMP_STEP lane=%u %s malloc\n", lane, tag);
+          if (!staging)
+            URMA_CALL(aclrtMalloc(&staging, 128, ACL_MEM_MALLOC_HUGE_FIRST));
+          std::fprintf(stderr, "KVIO_DUMP_STEP lane=%u %s d2d src=%llx\n",
+                       lane, tag, (unsigned long long)(ring +
+                       (uint64_t)(index % kRingDepth) * 64));
+          URMA_CALL(aclrtMemcpy(staging, 128,
+                                reinterpret_cast<void*>(
+                                    ring + (uint64_t)(index % kRingDepth) * 64),
+                                64, ACL_MEMCPY_DEVICE_TO_DEVICE));
+          std::fprintf(stderr, "KVIO_DUMP_STEP lane=%u %s d2h\n", lane, tag);
+          uint32_t w[16]{};
+          URMA_CALL(aclrtMemcpy(w, sizeof(w), staging, 64,
+                                ACL_MEMCPY_DEVICE_TO_HOST));
+          std::fprintf(stderr, "KVIO_DUMP_STEP lane=%u %s print\n", lane, tag);
+          std::fprintf(stderr, "KVIO_DEBUG_DUMP lane=%u %s[%u]=", lane, tag,
+                       index);
+          for (unsigned i = 0; i < 16; ++i)
+            std::fprintf(stderr, "%s%08x", i ? " " : "", w[i]);
+          std::fprintf(stderr, "\n");
+        };
+        /* Ring reads from host (D2H or D2D) segfault on the jetty's special
+         * queue-mapping VA; counters only. WQE/CQE content needs a
+         * device-side dumper. */
+        (void)dump;
+      }
+    }
     return 0;
   } catch (const std::exception& e) {
     message(error, length, e.what());

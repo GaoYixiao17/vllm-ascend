@@ -34,7 +34,7 @@ struct GatherWqeFields {
 GATHER_INLINE GatherWqeFields gather_wqe_fields(const GatherPlaneView& plane, uint64_t slot, uint64_t source,
                                                 uint32_t sequence) {
   return {plane.local + slot * plane.width, plane.remote + source * plane.width,
-          (sequence & (kRingDepth - 1)) | (1u << 29) | ((1u ^ ((sequence >> 14) & 1u)) << 31), plane.width};
+          (sequence & (kSqDepth - 1)) | (1u << 29) | ((1u ^ ((sequence >> kSqShift) & 1u)) << 31), plane.width};
 }
 #undef GATHER_INLINE
 }  // namespace native_urma

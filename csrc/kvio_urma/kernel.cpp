@@ -106,8 +106,8 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       r.local = regions[mr].address + uint64_t(offset) + done;
       r.remote = p->remote + uint64_t(remote) + done;
       r.pi = 0;
-      r.pi = produced & (kRingDepth - 1);
-      r.owner = 1 ^ ((produced >> 14) & 1);
+      r.pi = produced & (kSqDepth - 1);
+      r.owner = 1 ^ ((produced >> kSqShift) & 1);
       const Wqe w = encode(r);
       // Stage contiguous SQEs in UB and publish once per window.
       for (unsigned k = 0; k < 16; ++k)
@@ -122,8 +122,8 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
     }
     if (!posted) break;
     PipeBarrier<PIPE_ALL>();
-    const uint32_t first = (produced - posted) & (kRingDepth - 1);
-    const uint32_t head = posted < kRingDepth - first ? posted : kRingDepth - first;
+    const uint32_t first = (produced - posted) & (kSqDepth - 1);
+    const uint32_t head = posted < kSqDepth - first ? posted : kSqDepth - first;
     GlobalTensor<uint32_t> sq;
     sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(q->sq + uint64_t(first) * 64), head * 16);
     DataCopy(sq, sqe, head * 16);
