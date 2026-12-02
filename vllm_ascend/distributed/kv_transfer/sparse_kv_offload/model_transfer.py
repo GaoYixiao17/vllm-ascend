@@ -211,7 +211,19 @@ class ModelTransfer(KVIODescriptorPlanner):
             self._closing = True
             if self._stream is not None:
                 self._stream.synchronize()
-            if int(self.error_latch.item()):
-                raise RuntimeError("Failed model IO has unknown in-flight ownership; retain registered tensors")
-            self.runtime.close()
-            super().close(synchronize=False)
+            latch_error = int(self.error_latch.item())
+            if latch_error:
+                # Error latch is set (e.g. the sticky-error test path). Tearing down the
+                # wire is still mandatory: skipping aiv_destroy leaves TP/jetty stale,
+                # which makes the next run fail on peer import and eventually exhausts
+                # the TP query path. Surface the error only after teardown completes.
+                warnings.warn(f"Model transfer closing with error latch {latch_error}; forcing teardown")
+            self._closed = True
+            try:
+                self.runtime.close()
+                super().close(synchronize=False)
+            finally:
+                if latch_error:
+                    raise RuntimeError(
+                        "Failed model IO has unknown in-flight ownership; retain registered tensors"
+                    )
