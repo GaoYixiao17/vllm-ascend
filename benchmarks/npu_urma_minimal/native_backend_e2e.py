@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import signal
 import socket
 import sys
 import zlib
@@ -134,7 +135,26 @@ def ras_tag_frame(device_id):
     return bytes(frame)
 
 
+def _install_signal_cleanup():
+    """Turn SIGTERM/SIGINT into SystemExit so run()'s finally blocks execute.
+
+    P&D flows kill the client between phases; dying by default signal
+    disposition skips backend.close() (TP teardown) and re-creates the leak
+    the sticky-latch fix addresses. Raising from the handler unwinds through
+    the finally chain: backend.close() -> runtime wire teardown, QUIT to the
+    server so it unpimports. Best effort only: a signal delivered while a C
+    extension holds the GIL defers the handler until it returns, and SIGKILL
+    is never catchable.
+    """
+    def _handler(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+
+
 def run(args):
+    _install_signal_cleanup()
     torch.npu.set_device(args.device)
     if args.oob_mode == "auto":
         # EID-shaped server addresses (IPv6 fabric text) are only routable from

@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <netinet/tcp.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1480,11 +1481,24 @@ static void append_peer_tp(const char *yaml_path, urma_context_t *ctx,
     fprintf(stderr, "peer_tp_handle=%llu appended to %s\n",
             (unsigned long long)handle, yaml_path);
 }
+/* Cooperative shutdown for SIGTERM/SIGINT: the serve loops poll this between
+ * blocking calls so the common teardown (unimport, unregister, ctrl close)
+ * keeps running on the way out instead of dying mid-connection. */
+static volatile sig_atomic_t g_shutdown;
+static void on_shutdown(int sig) { (void)sig; g_shutdown = 1; }
+
 int main(int argc, char **argv) {
     /* Build stamp first, before anything can fail: identifies the exact
      * binary a field log came from (compile date/time + compiler version). */
     tlog("host_server build: compiled %s %s, compiler: %s",
          __DATE__, __TIME__, __VERSION__);
+    /* A client that dies mid-reply leaves our write() facing a closed socket;
+     * SIGPIPE's default disposition would take the whole server down with
+     * one flaky client. EPIPE from write() is handled per-connection; the
+     * signal itself must never fire. */
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_shutdown);
+    signal(SIGINT, on_shutdown);
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "usage: %s DEVICE {BIND_IP|::|any|*} PORT ENDPOINT_YAML [BYTES]\n", argv[0]);
         return 2;
@@ -1669,6 +1683,7 @@ int main(int argc, char **argv) {
             struct timeval tv = {.tv_sec = 1};
             const int ready = select(max + 1, &rfds, NULL, NULL, &tv);
             if (ready < 0) { if (errno == EINTR) continue; perror("select"); return 2; }
+            if (g_shutdown) { tlog("shutdown signal received, exiting gracefully"); goto teardown; }
             /* idle reaper: the 1 s select tick gives us a cheap periodic
              * sweep. Connections that consumed the wire frame but never
              * delivered a command line are client-abandoned; rs keeps the
@@ -1771,11 +1786,13 @@ next_round: ;
     /* ---- ra_socket: the legacy single-connection loop ---- */
     g_cur = &g_conns[0];
     for (;;) {
+        if (g_shutdown) { tlog("shutdown signal received, exiting gracefully"); break; }
         char line[512];
         if (ctrl_recv_line(line, sizeof line) != 0) break;
         if (!serve_line(&g_conns[0], line, ctx, jetty, rtp, argv[4], buf, cap)) break;
     }
     conn_drop(&g_conns[0]);
+teardown:
     for (int i = 0; i < CTRL_MAX_CONNS; ++i)
         if (g_conns[i].fd >= 0 || g_conns[i].peer || g_conns[i].eid_known)
             conn_drop(&g_conns[i]);
