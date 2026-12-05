@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import os
 import signal
 import socket
 import sys
@@ -340,7 +341,12 @@ def run(args):
                     common_inputs=common,
                     block_table=torch.ones((1, 2048), dtype=torch.int32, device="npu"),
                 )
-                for iteration in range(45):
+                # KVIO_E2E_GATHERS (default 45): stress-ladder tooling scales
+                # this loop to 45/500/2000/8000 to watch cumulative production
+                # cross the SQ 4096 wrap — the first five rounds keep the
+                # varying-width probes, everything after runs full width.
+                gather_rounds = int(os.environ.get("KVIO_E2E_GATHERS", "45"))
+                for iteration in range(gather_rounds):
                     n = (0, 1, 7, 65, 2048)[iteration] if iteration < 5 else 2048
                     query.fill_(-1)
                     membership.zero_()
@@ -460,7 +466,7 @@ def run(args):
                         dict(
                             packed=packed,
                             status="PASS",
-                            dynamic_gathers=45,
+                            dynamic_gathers=gather_rounds,
                             native_tail_get=True,
                             accepted_put=True,
                             sticky_error=True,
