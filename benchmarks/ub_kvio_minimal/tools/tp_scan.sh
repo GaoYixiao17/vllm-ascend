@@ -26,8 +26,10 @@ for i in $INDEXES; do
     LOG="$OUTDIR/idx_${i}.log"
     echo "[tp_scan] UMC_TP_INDEX=$i"
     (
-        timeout --signal=KILL "$TIMEOUT" \
-            docker exec "$CTR" bash -lc "UMC_TP_INDEX='$i' bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
+        # timeout INSIDE the container command (same 2026-12-06 review fix as
+        # stress_ladder/auto_verify: a host-side timeout kills only the
+        # docker exec client, never the container's python e2e).
+        docker exec "$CTR" bash -lc "UMC_TP_INDEX='$i' timeout --signal=KILL '$TIMEOUT' bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
             >"$LOG" 2>&1 && echo 0 || echo $?
     ) >/dev/null 2>&1 || true
     st="$(grep -q '"status": "PASS"' "$LOG" 2>/dev/null && echo PASS || echo FAIL)"

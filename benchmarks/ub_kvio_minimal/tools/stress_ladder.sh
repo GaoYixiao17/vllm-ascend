@@ -42,8 +42,12 @@ for g in $LADDER; do
     echo "[stress_ladder] level $idx: gathers=$g timeout=${T}s -> $LOG"
     START="$(date +%s)"
     (
-        if timeout --signal=KILL "$T" \
-            docker exec "$CTR" bash -lc "KVIO_E2E_GATHERS='$g' bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
+        # timeout INSIDE the container command (2026-12-06 review fix):
+        # killing the docker exec client on the host leaves the container's
+        # python e2e running — it keeps the NPU and the server connection
+        # and poisons the next level. timeout(1) is coreutils, present in
+        # the py311 container image.
+        if docker exec "$CTR" bash -lc "KVIO_E2E_GATHERS='$g' timeout --signal=KILL '$T' bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
             >"$LOG" 2>&1; then
             echo 0 >"$RC"
         else

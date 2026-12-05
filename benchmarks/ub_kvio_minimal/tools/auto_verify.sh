@@ -79,8 +79,10 @@ step "running e2e (timeout ${E2E_TIMEOUT}s)"
 CTR="${KVIO_E2E_CONTAINER:?need KVIO_E2E_CONTAINER}"
 rm -f "$E2E_RC"
 (
-    if timeout --signal=KILL "$E2E_TIMEOUT" \
-        docker exec "$CTR" bash -lc "bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
+    # timeout INSIDE the container command (2026-12-06 review fix): a host-side
+    # timeout only kills the docker exec client; the container's python e2e
+    # would keep running, holding the NPU and the server connection.
+    if docker exec "$CTR" bash -lc "timeout --signal=KILL '$E2E_TIMEOUT' bash $(printf '%q' "$SCRIPT_DIR/run_e2e.sh")" \
         >"$E2E_LOG" 2>&1; then
         echo 0 >"$E2E_RC"
     else
