@@ -233,6 +233,13 @@ def run(args):
             def reciprocal(info):
                 eid, uasid, jetty_id, token, tp = info.split()
                 reply = command(f"IMPORT {eid} {uasid} {jetty_id} {token} {tp}")
+                # Version-coupled guard removed (2026-12-06 review): an old
+                # server answers a bare "OK" (no echo), a new one answers
+                # "OK <tp>". Accept both so this client deploys against
+                # either server build; validate the echo only when present.
+                if reply == "OK":
+                    print(f"server reciprocal import accepted (tp={tp})", flush=True)
+                    return
                 if not reply.startswith("OK "):
                     raise RuntimeError(f"server reciprocal IMPORT failed: {reply}")
                 echoed = reply.split()[1]
