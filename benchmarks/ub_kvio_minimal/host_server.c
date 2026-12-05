@@ -231,6 +231,58 @@ static void ctrl_close(void) {
     }
     if (g_ras && g_ras_deinit) { g_ras_deinit(g_ras); g_ras = NULL; }
 }
+/* ---- Perftest-style JFC drain (change 8) ----------------------------------
+ * ASU3 root cause: unbinding/unimporting with WRs still in flight lets
+ * them hit a TP the firmware has already taken offline; the firmware
+ * then reports TP_UNEXPECTED_OPCODE (tpn=0) instead of TPID_FLUSH_DONE,
+ * which the driver escalates unconditionally to a whole-card ELR — and
+ * the ELR's skip-activate window then kills un-restartable daemons on
+ * the host (see UBG_DESIGN_NOTES.md and the ASU3 root-cause report).
+ * The urma_perftest recipe (perftest_resources.c destroy_duplex_ctx:
+ * modify_jetty_to_error → drain_inflight_wr → unimport/destroy) drains
+ * the JFC first so the flush completes gracefully instead.
+ * Two modes, mirroring drain_inflight_wr:
+ *  - non-blocking (want_flush_done == 0): one poll-discard sweep of
+ *    whatever is already complete, never blocks. Used per connection in
+ *    conn_drop: the shared jetty serves every later connection, so it
+ *    must NOT be put into ERROR for one dying client (invariant 3).
+ *  - waiting (want_flush_done == 1): poll until a CQE arrives with
+ *    URMA_CR_WR_FLUSH_ERR_DONE, sleeping DRAIN_RETRY_US only on empty
+ *    polls — CQE flow resets the retry budget, so steady completion
+ *    traffic can never time the drain out (perftest semantics). Bounded
+ *    by DRAIN_MAX_RETRY empty polls (~1 s), then a final sweep either
+ *    way. Returns 1 only when flush-done was actually seen. */
+#define DRAIN_POLL_BATCH 16
+#define DRAIN_MAX_RETRY 100
+#define DRAIN_RETRY_US 10000
+static urma_jfc_t *g_drain_jfc;   /* the exporter's JFC, set once created */
+static int drain_jfc(urma_jfc_t *jfc, int want_flush_done)
+{
+    urma_cr_t cr[DRAIN_POLL_BATCH];
+
+    if (jfc == NULL)
+        return 0;
+    if (!want_flush_done) {
+        while (urma_poll_jfc(jfc, DRAIN_POLL_BATCH, cr) > 0) { /* discard */ }
+        return 0;
+    }
+    int flush_done = 0;
+    uint32_t retry = 0;
+    while (!flush_done && retry < DRAIN_MAX_RETRY) {
+        const int n = urma_poll_jfc(jfc, DRAIN_POLL_BATCH, cr);
+        if (n <= 0) {
+            usleep(DRAIN_RETRY_US);
+            retry++;
+            continue;
+        }
+        retry = 0;   /* live CQE flow: the budget counts idle polls only */
+        for (int j = 0; j < n; ++j)
+            if (cr[j].status == URMA_CR_WR_FLUSH_ERR_DONE)
+                flush_done = 1;
+    }
+    while (urma_poll_jfc(jfc, DRAIN_POLL_BATCH, cr) > 0) { /* final sweep */ }
+    return flush_done;
+}
 /* ---- Per-connection state (UB-G multi-client control plane) ---------------
  * One A5 host carries up to 16 NPUs; each NPU runs one worker with its own
  * EID (worker:NPU:EID = 1:1:1), so the server tracks clients by EID, not by
@@ -280,6 +332,13 @@ static void conn_drop(ctrl_conn *c)
 {
     if (c->fd < 0 && !c->eid_known) return;    /* free slot */
     if (c->peer) {
+        /* Change 8: drain before unimport. In-flight WRs hitting a TP the
+         * firmware already tore down are the entry of the ASU3 crash chain
+         * (TP_UNEXPECTED_OPCODE → unconditional ELR). Non-blocking on
+         * purpose: the shared jetty keeps serving later connections, so it
+         * is never put into ERROR here — the full perftest recipe
+         * (modify→ERROR + waiting drain) runs only at process teardown. */
+        drain_jfc(g_drain_jfc, 0);
         if (urma_unimport_jetty(c->peer) != 0)
             fprintf(stderr, "WARNING: peer unimport failed (stale TP)\n");
         c->peer = NULL;
@@ -1548,6 +1607,7 @@ int main(int argc, char **argv) {
     urma_context_t *ctx = urma_create_context(dev, 0); CHECK(ctx);
     urma_jfc_cfg_t cc = {.depth = 512};
     urma_jfc_t *cq = urma_create_jfc(ctx, &cc); CHECK(cq);
+    g_drain_jfc = cq;    /* change 8: conn_drop drains this before unimport */
     urma_jfr_cfg_t rc = {.depth = 16, .trans_mode = URMA_TM_RM, .max_sge = 1, .jfc = cq};
     urma_jfr_t *rq = urma_create_jfr(ctx, &rc); CHECK(rq);
     urma_jetty_cfg_t jc = {0}; jc.flag.bs.share_jfr = 1; jc.shared.jfr = rq;
@@ -1797,6 +1857,23 @@ teardown:
         if (g_conns[i].fd >= 0 || g_conns[i].peer || g_conns[i].eid_known)
             conn_drop(&g_conns[i]);
     ctrl_close();
+    /* Change 8, process-level perftest recipe (destroy_duplex_ctx order):
+     * put the jetty into ERROR, then wait (bounded) for the send side's
+     * flush-done CQE before any delete. After this point the firmware
+     * flushes remaining WRs as CQEs instead of firing the
+     * TP_UNEXPECTED_OPCODE path that escalates to a whole-card ELR.
+     * A modify failure never skips the drain: the JFC may already hold
+     * the flush CQE. */
+    {
+        urma_jetty_attr_t attr = {.mask = JETTY_STATE, .state = URMA_JETTY_STATE_ERROR};
+        if (urma_modify_jetty(jetty, &attr) != 0)
+            tlog("teardown: modify_jetty->ERROR failed, draining best-effort");
+        if (drain_jfc(cq, 1))
+            tlog("teardown: flush-done CQE received, TP quiesced");
+        else
+            tlog("teardown: no URMA_CR_WR_FLUSH_ERR_DONE seen within 1s, "
+                 "drained best-effort");
+    }
     CHECK(urma_unregister_seg(mr) == 0); free(buf);
     CHECK(urma_delete_jetty(jetty) == 0); CHECK(urma_delete_jfr(rq) == 0);
     CHECK(urma_delete_jfc(cq) == 0); CHECK(urma_delete_context(ctx) == 0);
@@ -2027,7 +2104,15 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
         } else {
             c->peer = urma_import_jetty(ctx, &remote, &tok);
         }
-        ctrl_sendf(c->peer ? "OK\n" : "ERROR peer import failed\n");
+        /* The confirmation echoes the client's tp back: the client matches
+         * it against what it sent, so a corrupted or mismatched import is
+         * caught at handshake time instead of stalling the data plane. */
+        if (c->peer == NULL)
+            ctrl_sendf("ERROR peer import failed\n");
+        else if (rtp)
+            ctrl_sendf("OK %llu\n", (unsigned long long)client_tp);
+        else
+            ctrl_sendf("OK\n");
         return 1;
     }
     if (sscanf(line, "%15s %u %u", op, &n, &seed) != 3 || n < 1 || n > MAX_IO) {

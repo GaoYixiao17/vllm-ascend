@@ -233,9 +233,16 @@ def run(args):
             def reciprocal(info):
                 eid, uasid, jetty_id, token, tp = info.split()
                 reply = command(f"IMPORT {eid} {uasid} {jetty_id} {token} {tp}")
-                if reply != "OK":
+                if not reply.startswith("OK "):
                     raise RuntimeError(f"server reciprocal IMPORT failed: {reply}")
-                print(f"server reciprocal import accepted (tp={tp})", flush=True)
+                echoed = reply.split()[1]
+                if echoed != tp:
+                    raise RuntimeError(
+                        f"server reciprocal import echoed tp={echoed}, "
+                        f"expected {tp}: the server imported a different "
+                        "transport point than this side published"
+                    )
+                print(f"server reciprocal import accepted (tp={echoed})", flush=True)
 
         import os
         import tempfile

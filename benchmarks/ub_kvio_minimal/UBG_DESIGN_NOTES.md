@@ -83,6 +83,8 @@ hccp/RA 链路保持:client 链接 CANN 自带 `-lascendcl -lruntime -lra -ltsdc
   ④ **驱动常量**:`max_msg_len=0x10000`(udma_main.c:942)、`jetty_in_grp`(:997)、cqe_size。
   **判读规则(两环境差异)**:TP 能力位(rm_tp/rc_tp)不同 → **BIOS UBRT 不同**(硅片可能一样);数量/深度/SL 表不同 → 芯片控制面固件(资源划分策略/固件版本);尺寸/atomic 不同 → 设备固件或硬件版本;chip_id/hw_ver 不同 → 真硬件不同;port state/active_mtu/speed 是**运行时链路协商**(线缆/交换机,每次可变)。运行期均不可改(urma_admin 无 set-caps;sysfs 可写子集仅 eid/ns/SL)。
   **对工具链**:RTP(UB-G)可用性=③ 的 rm_tp 位 + ① 的 RTP SL 槽;若某环境缺,**不是运行时开关能开的**——要么 BIOS 层没提供(刷 BIOS/换机),要么芯片固件没使能(厂商刷固件)。
+- **拆除必先排干(改动八,2026-12-05 落地)**:ASU3 整机失联链 = unbind/unimport 时在途 WR 撞已拆 TP → 固件报 TP_UNEXPECTED_OPCODE(tpn=0)而非 TPID_FLUSH_DONE → 驱动无条件整卡 ELR → skip-activate 窗口打死不可重启 daemon。防护已实现在 host_server.c(参照 umdk urma_perftest destroy_duplex_ctx 官方配方):① **连接级**(conn_drop)unimport 前调 `drain_jfc(g_drain_jfc, 0)` 非阻塞清空已完成的补全——**共享 jetty 绝不按连接置 ERROR**(它服务后续所有连接);② **进程级**(teardown 标签)先 `urma_modify_jetty(→URMA_JETTY_STATE_ERROR)`(失败不中断)再 `drain_jfc(cq, 1)` 等待 `URMA_CR_WR_FLUSH_ERR_DONE`(batch 16/retry 100×10ms,**只计空转轮询**,CQE 流动重置计数),之后才 unregister/delete;成功日志 "teardown: flush-done CQE received, TP quiesced",超时 "drained best-effort"。③ RM+UB 全程不 bind/unbind(只 import_ex/unimport)——unbind 正是内核 `udma_close_ue_rx` 放大器的入口(单 TP 去激活升级设备级 deactivate)。**假说待 ASU3 实测裁定**:排干后固件应改报 TPID_FLUSH_DONE(内核自动 ERR→RESET 静默恢复,ubcore_device.c:1586-1604),ELR 消失;裁决方法 = e2e watch 日志增量无 `tp level error`/`ELR`/`deactivate dev` 签名 + server 存活。
+- **IMPORT 确认行带 tp 回显(改动四收尾)**:RTP 反向 import 成功后 server 回 `OK <client_tp>`(回显收到的五元组 tp),客户端(e2e reciprocal 回调)校验回显与发送一致——串话/损坏在建联期暴露,不拖到数据面 -55。CTP 路径回复保持 `OK`(无 tp 概念)。
 - 错误签名速查:
 
 | 签名 | 根因 |
