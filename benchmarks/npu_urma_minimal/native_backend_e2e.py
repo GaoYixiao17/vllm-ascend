@@ -285,6 +285,45 @@ def run(args):
         expected = f"CRC {zlib.crc32(expected_remote):08x}"
         assert actual == expected, (actual, expected)
 
+    def cooperative_close(backend, snapshot=False):
+        """Teardown-chain red line (2026-12-07 fix, defect 1): the client's
+        TP pair may be destroyed only AFTER the server removed its import;
+        the server may unimport only after this side is provably silent.
+        RM completion means remote ACK, so the round's last check_step
+        already proved the fabric quiet — the synchronize below is
+        belt-and-braces (the poisoned-context path's -53 was rejected at
+        plan time, never posted, so the device is idle there too).
+        Order: quiesce → [SNAPSHOT] → TEARDOWN → TD_ACK → aiv_destroy.
+        If TD_ACK is not forthcoming — command() raises on timeout, or an
+        old server answers ERROR — do NOT destroy: skip backend.close()
+        and let process exit sweep both sides. Destroying into the
+        unknown half is the crash chain entered from the other end."""
+        torch.npu.synchronize()
+        if snapshot:
+            reply = command("SNAPSHOT")
+            if not reply.startswith("OK "):
+                raise RuntimeError(f"P-phase snapshot failed: {reply}")
+            dirty = int(reply.split()[1])
+            assert dirty > 0, "P phase wrote nothing — snapshot would be empty"
+            print(f"PASS P-phase snapshot saved ({dirty} dirty pages)", flush=True)
+        try:
+            reply = command("TEARDOWN")
+        except Exception as error:  # timeout on the TD_ACK wait
+            print(
+                f"WARNING: TEARDOWN wait failed ({error}); leaving context to "
+                "process exit instead of destroying blind",
+                flush=True,
+            )
+            return
+        if reply != "TD_ACK":
+            print(
+                f"WARNING: server did not ack TEARDOWN ({reply!r}); leaving "
+                "context to process exit instead of destroying blind",
+                flush=True,
+            )
+            return
+        backend.close()
+
     try:
         if args.phase == "d":
             # D-only round: the server (or its launcher with
@@ -523,7 +562,7 @@ def run(args):
                         flush=True,
                     )
             finally:
-                backend.close()
+                cooperative_close(backend)
         if args.phase == "p":
             # P-phase carry-over. The two write rounds leave the buffer in a
             # mixed geometry (the last one is unpacked bf16, plus the tail
@@ -554,19 +593,25 @@ def run(args):
                 backend.upload_snapshot("model.layers.0", source[0], source[1])
                 backend.check_step()
             finally:
-                backend.close()
-            reply = command("SNAPSHOT")
-            if not reply.startswith("OK "):
-                raise RuntimeError(f"P-phase snapshot failed: {reply}")
-            dirty = int(reply.split()[1])
-            assert dirty > 0, "P phase wrote nothing — snapshot would be empty"
+                # snapshot=True: SNAPSHOT (server-side fingerprint scan) runs
+                # while the connection is alive and the fabric is quiet,
+                # inside the cooperative teardown, BEFORE TEARDOWN.
+                cooperative_close(backend, snapshot=True)
             print(
-                f"PASS P-phase snapshot saved ({dirty} dirty pages); "
-                "next: restart server with UMC_RESTORE_IMAGE=1 and run --phase d",
+                "PASS P-phase image mirrored; next: --phase d against a "
+                "server restarted with UMC_RESTORE_IMAGE=1 (or the same "
+                "process, if it kept serving after cooperative teardown)",
                 flush=True,
             )
     finally:
-        command("QUIT")
+        # QUIT last, after every lifetime ended cooperatively (server-side
+        # import already gone via TEARDOWN). Guarded: a server that died
+        # mid-TEARDOWN would turn this QUIT into a timeout that masks the
+        # original exception.
+        try:
+            command("QUIT")
+        except Exception:
+            pass
         control.close()
         if connection is not None:
             connection.close()

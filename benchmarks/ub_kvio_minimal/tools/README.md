@@ -62,7 +62,10 @@ build_env.sh ──> package_server.sh ──> deploy_server.sh ──> run_e2e.
    `statvfs` 检查磁盘空间(留 64 MiB 余量,不足则拒绝并记日志),
    经 `.tmp`+rename 原子落盘为部署目录下 `kvio_p_image.bin`。
 2. **重启 server**:`UMC_RESTORE_IMAGE=1` 启动,注册前把镜像载回 buffer
-   (失败即退出,绝不拿空白 buffer 静默跑 D)。
+   (失败即退出,绝不拿空白 buffer 静默跑 D)。拆除链协同握手(2026-12-07)
+   落地后,**同一 server 进程不重启直接跑 D 轮**是首选路径(每生命周期
+   TEARDOWN→TD_ACK 协同退出,server 侧 import 已拆干净);重启+镜像恢复
+   是该进程确已死亡时的等效替代(RESTORE 幂等,两种世界同一命令流)。
 3. **D 轮**(`KVIO_E2E_PHASE=d`):只跑读路径(45×gather/GET 默认,
    `KVIO_E2E_GATHERS` 可加压),首个命令 `RESTORE` 复核镜像在位。
 
