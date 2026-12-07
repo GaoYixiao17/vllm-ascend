@@ -2197,9 +2197,9 @@ static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
  * that never heals). tp_cache_invalidate() runs up front, BEFORE the
  * driver can hand anyone a stale cached handle; the next NDESC walks a
  * fresh urma_get_tp_list query. */
-static void peer_detach(ctrl_conn *c)
+static int peer_detach(ctrl_conn *c)
 {
-    if (c->peer == NULL) return;
+    if (c->peer == NULL) return 0;
     /* P3 (review 2026-12-07): non-blocking sweep, not want_flush_done=1 —
      * the shared jetty is NOT in ERROR here, so FLUSH_ERR_DONE cannot
      * arrive and a blocking wait would burn its full idle budget on
@@ -2208,10 +2208,24 @@ static void peer_detach(ctrl_conn *c)
      * fabric quiet; this pass only harvests completed CQEs so the
      * unimport below does not collide with a server-side CQE read. */
     drain_jfc(g_drain_jfc, 0);
-    if (urma_unimport_jetty(c->peer) != 0)
-        fprintf(stderr, "WARNING: peer unimport failed at detach (stale TP)\n");
-    c->peer = NULL;
     tp_cache_invalidate();
+    if (urma_unimport_jetty(c->peer) != 0) {
+        /* perftest contrast (2026-12-07 analysis): its unimport runs
+         * same-process, same-lifetime, so failure is immediately local.
+         * Ours is a CROSS-PROCESS promise — TD_ACK authorizes the client
+         * to destroy its TP pair. Acking after a failed unimport would
+         * hand it permission to build the reverse order (import toward a
+         * dead TP, the defect-2 entry) with our blessing. So: report
+         * failure, KEEP the handle (the process-teardown sweep retries
+         * it — dropping c->peer here would strand the residual where
+         * nothing can reach it), and let the caller answer ERR so the
+         * client falls into its already-existing not-acked path: skip
+         * the destroy, leak both sides to process exit. Leak, never a
+         * false ack. */
+        fprintf(stderr, "WARNING: peer unimport failed at detach (stale TP)\n");
+        return -1;
+    }
+    c->peer = NULL;
     /* Full per-connection protocol reset so the next attach on this
      * connection (e2e runs several storage lifetimes per channel) walks
      * the complete NDESC/IMPORT path with fresh TP lookups. */
@@ -2221,6 +2235,7 @@ static void peer_detach(ctrl_conn *c)
     c->tp_handle = 0;
     c->eid_known = 0;
     tlog("conn %d peer detached: import removed, TP cache invalidated", c->fd);
+    return 0;
 }
 
 /* Per-connection command ladder. Returns 0 when this connection is finished
@@ -2261,8 +2276,13 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * stray TEARDOWN from a half-upgraded client is an unknown
          * ordering, refuse it and let the teardown sweep own the import. */
         if (!c->coop) { ctrl_sendf("ERR NOTNEG\n"); return 1; }
-        peer_detach(c);
-        ctrl_sendf("TD_ACK\n");
+        /* TD_ACK only for a real detach: a failed unimport must NOT ack —
+         * the client would take it as permission to destroy its TP pair
+         * while our import still points at it (false ack = authorized
+         * reverse order). ERR DETACH lands in the client's existing
+         * not-acked path: skip destroy, leak to process exit. */
+        if (peer_detach(c) == 0) ctrl_sendf("TD_ACK\n");
+        else ctrl_sendf("ERR DETACH\n");
         return 1;
     }
     if (!strncmp(line, "QUIT", 4)) {
@@ -2279,7 +2299,13 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * ended with TEARDOWN). Legacy (or unannounced) connections get
          * plain OK and their import goes through the process-teardown
          * sweep — same bounded-leak policy as conn_drop. */
-        if (c->coop) peer_detach(c);
+        if (c->coop) {
+            /* Failure here does not change the OK reply semantics (the
+             * reply only means "channel closing"); the residual import
+             * stays reachable in c->peer for the teardown sweep. */
+            if (peer_detach(c) != 0)
+                tlog("conn %d QUIT detach failed; residual kept for teardown sweep", c->fd);
+        }
         ctrl_sendf("OK\n");
         return 0;
     }
