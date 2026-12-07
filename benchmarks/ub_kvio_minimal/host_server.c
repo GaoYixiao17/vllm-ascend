@@ -374,7 +374,10 @@ static int snapshot_path(char *out, size_t outsz, const char *endpoint_path) {
  * Returns 0 on success. */
 static int save_snapshot(const unsigned char *buf, size_t cap,
                          const char *endpoint_path, uint32_t *dirty_pages) {
-    char path[PATH_MAX], tmp[PATH_MAX];
+    /* tmp must out-size path by the suffix: same-size buffers trip
+     * -Werror=format-truncation ("%s.tmp" of a full PATH_MAX string has
+     * a 4-byte overflow window) and rightly so. */
+    char path[PATH_MAX], tmp[PATH_MAX + 8];
     snapshot_path(path, sizeof path, endpoint_path);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     unsigned char clean[SNAP_PAGE];
