@@ -28,6 +28,30 @@ build_env.sh ──> package_server.sh ──> deploy_server.sh ──> run_e2e.
 | `tp_dump.sh` | device OS | urma_admin TP 表快照 + dmesg 尾巴,前后对比残留 |
 | `tpcache_refresh_probe.py` | 构建机容器 | OOB 线协议探测 server TP 缓存失效路径,不依赖 SSH |
 | `log_base.sh` / `log_diff.sh` | device OS | messages/dmesg 基线与增量过滤 |
+| `teardown_smoke.py`(npu_urma_minimal) | 构建机容器 | TEARDOWN 握手独立冒烟(见下) |
+
+### 拆除链握手独立冒烟(teardown_smoke.py)
+
+验证 2026-12-07 协同拆除握手,不跑 e2e 主干:
+
+```bash
+# 容器内:
+python benchmarks/npu_urma_minimal/teardown_smoke.py \
+    --server <ip> --port 29761 --urma-device udmac0d1e2 --device 0 \
+    --rounds 2          # 默认 --case data:先发一发真 PUT 再拆
+python benchmarks/npu_urma_minimal/teardown_smoke.py \
+    --server <ip> --case idle --rounds 2   # 对照:纯建连零 WR
+```
+
+- `--case data`:真实 PUT 后 TEARDOWN(拆的是**用过**的 TP);
+- `--case idle`:纯 attach 零 WR(拆从未过数据的 TP,退化路径对照);
+- `--rounds 2`:第二个周期即**同 server 进程二次建连**——缺陷二(僵尸态)
+  的裁定点,同时验证 TP 缓存主动失效后 NDESC 走全新查询;
+- PASS 判据:每周期 `TD_ACK` 到达 + client destroy 在 ACK 后 + detach 后
+  server 仍应答 CRC;输出 JSON `status: PASS/FAIL`;
+- **对照旧实现**:git checkout 旧 host_server.c 跑 `--case data` +
+  `--rounds 2` 复现原竞态(需配合 watch 日志确认签名),或直接比对 server
+  日志里 `peer detached` 标记——旧代码没有该行、退回 conn_drop unimport。
 
 ## 环境变量总表(全部工具的参数面)
 
