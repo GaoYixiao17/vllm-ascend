@@ -286,10 +286,31 @@ def run(args):
         assert actual == expected, (actual, expected)
 
     try:
-        assert command("CLEAR 1 0") == "OK"
+        if args.phase == "d":
+            # D-only round: the server (or its launcher with
+            # UMC_RESTORE_IMAGE=1) already applied the P-phase image into
+            # the fresh buffer. Verify the carry-over before any data-plane
+            # work: a missing/blank image fails HERE, not deep in gather.
+            # (RESTORE is idempotent: re-applying saved dirty pages onto the
+            # same image changes nothing.)
+            reply = command("RESTORE")
+            if reply != "OK":
+                raise RuntimeError(
+                    f"D-phase restore failed: {reply} — run a 'p' round first "
+                    "(SNAPSHOT) or start the server with UMC_RESTORE_IMAGE=1"
+                )
+            print("PASS D-round image restored", flush=True)
         for packed in (True, False):
-            assert command("CLEAR 1 0") == "OK"
-            expected_remote[:] = bytes([0xA5]) * len(expected_remote)
+            if args.phase == "d":
+                # D-only round: restore was verified above; skip every write
+                # phase (CLEAR would wipe the image, uploads would rewrite
+                # it) and exercise the gather/GET read path only, once
+                # (packed mode geometry), against the carried-over image.
+                if not packed:
+                    break
+            else:
+                assert command("CLEAR 1 0") == "OK"
+                expected_remote[:] = bytes([0xA5]) * len(expected_remote)
             dtype, widths = (torch.int8, (656, 0)) if packed else (torch.bfloat16, (512, 64))
             page, pages, stride = 4, 16, 4112
             local = [torch.zeros((1, stride, 1, width), dtype=dtype, device="npu") for width in widths]
@@ -309,25 +330,35 @@ def run(args):
             )
             try:
                 name = "model.layers.0"
-                backend.upload_snapshot(name, source[0], source[1])
-                backend.check_step()
-                crc()
-                # P/D byte ingress also uses real PUT + GET verification.
-                payload = bytes(range(127))
-                returned = backend.upload_remote_bytes(name, 0, 128, payload)
-                assert returned == payload
-                expected_remote[128 : 128 + len(payload)] = payload
-                crc()
-                print("PASS native snapshot and P/D byte ingress", packed, flush=True)
-                exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_offset, pages, page)
-                backend.check_step()
-                crc()
-                # Restore the source and exercise same-context repeated dynamic GET.
-                backend.upload_snapshot(name, source[0], source[1])
+                if args.phase == "d":
+                    # D-only: no uploads (they would overwrite the restored
+                    # image), no PD ingress, no writeback. The gather/GET
+                    # loop below is the entire round — the image on the
+                    # server came from the 'p' round's SNAPSHOT.
+                    pass
+                else:
+                    backend.upload_snapshot(name, source[0], source[1])
+                    backend.check_step()
+                    crc()
+                    # P/D byte ingress also uses real PUT + GET verification.
+                    payload = bytes(range(127))
+                    returned = backend.upload_remote_bytes(name, 0, 128, payload)
+                    assert returned == payload
+                    expected_remote[128 : 128 + len(payload)] = payload
+                    crc()
+                    print("PASS native snapshot and P/D byte ingress", packed, flush=True)
+                    exercise_pd_worker(backend, name, source, geometry, expected_remote, remote_offset, pages, page)
+                    backend.check_step()
+                    crc()
+                    # Restore the source and exercise same-context repeated dynamic GET.
+                    backend.upload_snapshot(name, source[0], source[1])
                 for plane, tensor in enumerate(source):
                     data = tensor.view(torch.uint8).cpu().numpy().tobytes()
                     begin = remote_offset[plane]
                     expected_remote[begin : begin + len(data)] = data
+                # In the D round expected_remote describes what the server
+                # buffer now holds (image restored at startup + CRC verified),
+                # so the raw sources above simply re-state the same image.
                 query = torch.full((1, 2048), -1, dtype=torch.int32, device="npu")
                 membership = torch.zeros((1, 1, 2096), dtype=torch.int16, device="npu")
                 table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
@@ -369,113 +400,171 @@ def run(args):
                             for i in range(n):
                                 assert torch.equal(got[i], want[i % (pages * page)])
                             assert bool((got[n:] == 0xA5).all()), "GET modified guards"
-                backend.configure_writeback(1, page)
-                state_shape = (2, 1, 1, 2)
-                owner = SimpleNamespace(
-                    _get_offload_layer_id=lambda _: 0,
-                    topk_buffers_k=[local[0]],
-                    topk_buffers_v=[local[1]],
-                    tail_tags=torch.full(state_shape, -1, dtype=torch.int32, device="npu"),
-                    tail_valid=torch.zeros((*state_shape, page), dtype=torch.uint8, device="npu"),
-                    tail_dirty=torch.zeros(state_shape, dtype=torch.int32, device="npu"),
-                    tail_errors=torch.zeros((1, 1), dtype=torch.int32, device="npu"),
-                    tail_confirmed=torch.zeros(1, dtype=torch.int32, device="npu"),
-                    tail_origin=torch.full((1,), -1, dtype=torch.int32, device="npu"),
-                    tail_request_pools=torch.full((1,), -1, dtype=torch.int32, device="npu"),
-                    tail_host_blocks=torch.full((1, 2), -1, dtype=torch.int32, device="npu"),
-                    tail_addresses=torch.zeros((4, 1), dtype=torch.int64, device="npu"),
-                    offload_layer_names=[name],
-                    block_size=page,
-                )
-                meta = SimpleNamespace(
-                    req_ids_tensor=torch.tensor([1], dtype=torch.int32, device="npu"),
-                    seq_lens=torch.tensor([6], dtype=torch.int32, device="npu"),
-                    cum_query_lens=torch.tensor([1], dtype=torch.int32, device="npu"),
-                    block_table=table,
-                    num_decodes=1,
-                )
-                backend.prepare_tail_pages(name, meta, owner)
-                backend.check_step()
-                hot = stride - page
-                for plane, (tensor, src, width) in enumerate(zip(local, source, widths)):
-                    if not width:
-                        continue
-                    got = tensor.view(-1, width).view(torch.uint8).cpu()
-                    want = src.view(-1, width).view(torch.uint8).cpu()
-                    assert torch.equal(got[hot], want[4]), "historical tail prefix GET failed"
-                    assert bool((got[hot + 1 : hot + page] == 0).all())
-                    tensor.view(torch.uint8).reshape(stride, -1)[hot : hot + page].fill_(31 + plane)
-                    owner.tail_valid[plane, 0, 0, 1].fill_(1)
-                    owner.tail_dirty[plane, 0, 0, 1] = 1
-                    owner.tail_tags[plane, 0, 0, 1] = 1
-                    begin = remote_offset[plane] + page * width * dtype.itemsize
-                    expected_remote[begin : begin + page * width * dtype.itemsize] = bytes([31 + plane]) * (
-                        page * width * dtype.itemsize
+                if args.phase == "d":
+                    # D-only round: everything below is write-path (tail
+                    # prepare writes remote host pages, writeback PUTs them
+                    # back, sticky-error poisons the context). Skipping it
+                    # keeps the round read-only against the restored image.
+                    print(
+                        json.dumps(
+                            dict(
+                                phase="d",
+                                packed=packed,
+                                status="PASS",
+                                dynamic_gathers=gather_rounds,
+                            )
+                        ),
+                        flush=True,
                     )
-                owner.tail_confirmed.fill_(7)
-                # plan_writeback rejects an eligible dirty page whose host
-                # block is unset (-53): parity slot 1 writes remote host
-                # page 1, matching the expected_remote update below.
-                owner.tail_host_blocks[0, 1] = 1
-                samples = torch.tensor([[42]], dtype=torch.int64, device="npu")
-                backend.writeback_completed_blocks(
-                    owner.tail_tags,
-                    owner.tail_valid,
-                    owner.tail_dirty,
-                    owner.tail_request_pools,
-                    owner.tail_host_blocks,
-                    owner.tail_confirmed,
-                    samples,
-                    1,
-                    page,
-                )
-                backend.check_step()
-                crc()
-                assert not bool(owner.tail_dirty.cpu().any()), "dirty bits survived successful PUT"
-                # Invalid eligible PUT must retain dirty state and poison the context.
-                owner.tail_dirty[0, 0, 0, 1] = 1
-                owner.tail_host_blocks[0, 1] = -1
-                backend.writeback_completed_blocks(
-                    owner.tail_tags,
-                    owner.tail_valid,
-                    owner.tail_dirty,
-                    owner.tail_request_pools,
-                    owner.tail_host_blocks,
-                    owner.tail_confirmed,
-                    samples,
-                    1,
-                    page,
-                )
-                try:
-                    backend.check_step()
-                except RuntimeError:
-                    pass
                 else:
-                    raise AssertionError("invalid PUT did not poison native context")
-                assert int(owner.tail_dirty[0, 0, 0, 1].cpu()) == 1
-                crc()
-                for tensor in local:
-                    tensor.view(torch.uint8).fill_(0xA5)
-                ready = backend.gather(name, plan, membership, *local, page)
-                assert int(ready[0, 0, 2084].cpu()) == -1
-                assert not bool(plan.block_table.cpu().any())
-                for tensor in local:
-                    assert bool((tensor.view(torch.uint8).cpu() == 0xA5).all())
-                print(
-                    json.dumps(
-                        dict(
-                            packed=packed,
-                            status="PASS",
-                            dynamic_gathers=gather_rounds,
-                            native_tail_get=True,
-                            accepted_put=True,
-                            sticky_error=True,
+                    backend.configure_writeback(1, page)
+                    state_shape = (2, 1, 1, 2)
+                    owner = SimpleNamespace(
+                        _get_offload_layer_id=lambda _: 0,
+                        topk_buffers_k=[local[0]],
+                        topk_buffers_v=[local[1]],
+                        tail_tags=torch.full(state_shape, -1, dtype=torch.int32, device="npu"),
+                        tail_valid=torch.zeros((*state_shape, page), dtype=torch.uint8, device="npu"),
+                        tail_dirty=torch.zeros(state_shape, dtype=torch.int32, device="npu"),
+                        tail_errors=torch.zeros((1, 1), dtype=torch.int32, device="npu"),
+                        tail_confirmed=torch.zeros(1, dtype=torch.int32, device="npu"),
+                        tail_origin=torch.full((1,), -1, dtype=torch.int32, device="npu"),
+                        tail_request_pools=torch.full((1,), -1, dtype=torch.int32, device="npu"),
+                        tail_host_blocks=torch.full((1, 2), -1, dtype=torch.int32, device="npu"),
+                        tail_addresses=torch.zeros((4, 1), dtype=torch.int64, device="npu"),
+                        offload_layer_names=[name],
+                        block_size=page,
+                    )
+                    meta = SimpleNamespace(
+                        req_ids_tensor=torch.tensor([1], dtype=torch.int32, device="npu"),
+                        seq_lens=torch.tensor([6], dtype=torch.int32, device="npu"),
+                        cum_query_lens=torch.tensor([1], dtype=torch.int32, device="npu"),
+                        block_table=table,
+                        num_decodes=1,
+                    )
+                    backend.prepare_tail_pages(name, meta, owner)
+                    backend.check_step()
+                    hot = stride - page
+                    for plane, (tensor, src, width) in enumerate(zip(local, source, widths)):
+                        if not width:
+                            continue
+                        got = tensor.view(-1, width).view(torch.uint8).cpu()
+                        want = src.view(-1, width).view(torch.uint8).cpu()
+                        assert torch.equal(got[hot], want[4]), "historical tail prefix GET failed"
+                        assert bool((got[hot + 1 : hot + page] == 0).all())
+                        tensor.view(torch.uint8).reshape(stride, -1)[hot : hot + page].fill_(31 + plane)
+                        owner.tail_valid[plane, 0, 0, 1].fill_(1)
+                        owner.tail_dirty[plane, 0, 0, 1] = 1
+                        owner.tail_tags[plane, 0, 0, 1] = 1
+                        begin = remote_offset[plane] + page * width * dtype.itemsize
+                        expected_remote[begin : begin + page * width * dtype.itemsize] = bytes([31 + plane]) * (
+                            page * width * dtype.itemsize
                         )
-                    ),
-                    flush=True,
-                )
+                    owner.tail_confirmed.fill_(7)
+                    # plan_writeback rejects an eligible dirty page whose host
+                    # block is unset (-53): parity slot 1 writes remote host
+                    # page 1, matching the expected_remote update below.
+                    owner.tail_host_blocks[0, 1] = 1
+                    samples = torch.tensor([[42]], dtype=torch.int64, device="npu")
+                    backend.writeback_completed_blocks(
+                        owner.tail_tags,
+                        owner.tail_valid,
+                        owner.tail_dirty,
+                        owner.tail_request_pools,
+                        owner.tail_host_blocks,
+                        owner.tail_confirmed,
+                        samples,
+                        1,
+                        page,
+                    )
+                    backend.check_step()
+                    crc()
+                    assert not bool(owner.tail_dirty.cpu().any()), "dirty bits survived successful PUT"
+                    # Invalid eligible PUT must retain dirty state and poison the context.
+                    owner.tail_dirty[0, 0, 0, 1] = 1
+                    owner.tail_host_blocks[0, 1] = -1
+                    backend.writeback_completed_blocks(
+                        owner.tail_tags,
+                        owner.tail_valid,
+                        owner.tail_dirty,
+                        owner.tail_request_pools,
+                        owner.tail_host_blocks,
+                        owner.tail_confirmed,
+                        samples,
+                        1,
+                        page,
+                    )
+                    try:
+                        backend.check_step()
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("invalid PUT did not poison native context")
+                    assert int(owner.tail_dirty[0, 0, 0, 1].cpu()) == 1
+                    crc()
+                    for tensor in local:
+                        tensor.view(torch.uint8).fill_(0xA5)
+                    ready = backend.gather(name, plan, membership, *local, page)
+                    assert int(ready[0, 0, 2084].cpu()) == -1
+                    assert not bool(plan.block_table.cpu().any())
+                    for tensor in local:
+                        assert bool((tensor.view(torch.uint8).cpu() == 0xA5).all())
+                    print(
+                        json.dumps(
+                            dict(
+                                packed=packed,
+                                status="PASS",
+                                dynamic_gathers=gather_rounds,
+                                native_tail_get=True,
+                                accepted_put=True,
+                                sticky_error=True,
+                            )
+                        ),
+                        flush=True,
+                    )
             finally:
                 backend.close()
+        if args.phase == "p":
+            # P-phase carry-over. The two write rounds leave the buffer in a
+            # mixed geometry (the last one is unpacked bf16, plus the tail
+            # writeback bytes) — a D round rebuilding its packed-mode source
+            # would mismatch. So BEFORE snapshotting, rewrite a known,
+            # deterministic packed-mode image: CLEAR + upload of the packed
+            # source. The mirror then equals what a fresh D round rebuilds
+            # bit-for-bit, and every gather assertion in the D round applies
+            # unchanged. Server saves ONLY the dirty pages of that image
+            # (space-checked server-side); the reply carries the dirty-page
+            # count — assert non-zero (P actually wrote).
+            assert command("CLEAR 1 0") == "OK"
+            dtype, widths = (torch.int8, (656, 0))
+            page, pages, stride = 4, 16, 4112
+            local = [torch.zeros((1, stride, 1, width), dtype=dtype, device="npu") for width in widths]
+            geometry = [torch.empty((pages, page, 1, width), dtype=dtype, device="meta") for width in widths]
+            source = []
+            offset = 0
+            for plane, width in enumerate(widths):
+                size = pages * page * width * dtype.itemsize
+                raw = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
+                source.append(raw.view(dtype).reshape(pages, page, 1, width).to("npu"))
+                offset += size
+            backend = NativeUrmaStorage(
+                ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1, native_config=config
+            )
+            try:
+                backend.upload_snapshot("model.layers.0", source[0], source[1])
+                backend.check_step()
+            finally:
+                backend.close()
+            reply = command("SNAPSHOT")
+            if not reply.startswith("OK "):
+                raise RuntimeError(f"P-phase snapshot failed: {reply}")
+            dirty = int(reply.split()[1])
+            assert dirty > 0, "P phase wrote nothing — snapshot would be empty"
+            print(
+                f"PASS P-phase snapshot saved ({dirty} dirty pages); "
+                "next: restart server with UMC_RESTORE_IMAGE=1 and run --phase d",
+                flush=True,
+            )
     finally:
         command("QUIT")
         control.close()
@@ -536,6 +625,13 @@ if __name__ == "__main__":
     parser.add_argument("--reciprocal", choices=("on", "off"), default="on",
                         help="RTP wire bootstrap: send the server a reciprocal IMPORT after "
                              "attach (default on; off reproduces the -55 single-sided baseline)")
+    parser.add_argument("--phase", choices=("full", "p", "d"), default="full",
+                        help="P/D split for the crash-chain workaround: 'p' runs the write "
+                             "phases then commands SNAPSHOT (server saves ONLY dirty pages "
+                             "to disk, space-checked) and exits; 'd' runs against the image "
+                             "a prior 'p' round saved (server restores it into the fresh "
+                             "buffer at startup via UMC_RESTORE_IMAGE, or the driver can "
+                             "send RESTORE itself); 'full' is the legacy unsplit flow")
     args = parser.parse_args()
     if not args.bootstrap and not args.endpoint:
         parser.error("--endpoint is required unless --bootstrap is set")

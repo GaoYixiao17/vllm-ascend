@@ -19,6 +19,8 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -282,6 +284,230 @@ static int drain_jfc(urma_jfc_t *jfc, int want_flush_done)
     }
     while (urma_poll_jfc(jfc, DRAIN_POLL_BATCH, cr) > 0) { /* final sweep */ }
     return flush_done;
+}
+/* ---- P-phase memory mirroring (state carry-over for D-only rounds) -------
+ * Why: a full P->D round on the ASU leaves the UB stack wedged (crash chain:
+ * teardown with in-flight WRs -> firmware TP_UNEXPECTED_OPCODE -> ELR ->
+ * skip-activate kills daemons; reboot-to-recover). P writes are precious —
+ * they are the only producer of a known remote memory image. So: after P,
+ * save ONLY the bytes P actually changed (dirty pages) into a snapshot file;
+ * a later D-only round starts a fresh server process and RESTOREs the file
+ * into its buffer before any client attaches. The dirty-page filter matters
+ * at scale: registered host memory is mostly untouched; storing it wholesale
+ * would waste disk and I/O time per round.
+ * Mechanics:
+ *  - The data plane is single-sided URMA: the NPU DMA-writes the registered
+ *    host memory through physical addresses and the server's CPU is fully
+ *    bypassed, so there is no write notification to hook — mprotect,
+ *    soft-dirty bits and friends are all MMU/fault-path semantics that
+ *    device DMA never triggers. Dirty tracking is therefore a post-hoc
+ *    memory FINGERPRINT: SNAPSHOT scans the buffer and saves every 4 KiB
+ *    page that differs from this protocol's clean 0xa5 baseline. cap is
+ *    host memory: a scan of 32 MiB takes single-digit ms; deployment
+ *    scale (GiB) still beats a reboot.
+ *  - File format (KVIO snapshot v1), all little-endian, 32-byte header:
+ *      u32 magic 'KVB1' | u32 version | u64 buffer_capacity |
+ *      u64 total_dirty_bytes | u32 page_count | u32 reserved |
+ *      then page_count entries: u64 offset | u32 len | u32 crc32 | len bytes
+ *    Entries are SNAP_PAGE-aligned; every entry is SNAP_PAGE-sized except
+ *    the tail page of a non-page-multiple cap, which stores its true
+ *    partial length ending exactly at cap.
+ *  - RESTORE validates magic/version/capacity and sane counts, then
+ *    per-entry wrap-safe bounds + CRC before applying. A snapshot from a
+ *    different buffer size is rejected: the file mirrors THIS export.
+ *  - Disk space is checked BEFORE the first byte is written (spec): the
+ *    exact need is header + page_count*(record + len); if a 64 MiB
+ *    reserve would not remain, the save is refused with a logged reason
+ *    instead of filling the disk mid-write.
+ *  - The save writes <dir>/kvio_p_image.bin.tmp and renames it into place,
+ *    so an interrupted save leaves the previous snapshot intact rather
+ *    than a corrupt half-file. The directory is the endpoint file's own
+ *    (writable by construction: the server already writes YAML there). */
+#define SNAP_MAGIC 0x3142564BU          /* "KVB1" */
+#define SNAP_VERSION 1U
+#define SNAP_PAGE 4096U
+#define SNAP_ENTRY_HDR 16U              /* per-page record: u64 off + u32 len + u32 crc */
+#define SNAP_RESERVE (64ULL << 20)      /* free bytes that must remain after the save */
+static uint32_t crc32_buf(const unsigned char *p, size_t n) {
+    /* Table-driven CRC32, zlib polynomial — the CRC command's verifier and
+     * the snapshot page checksums share this one implementation. */
+    uint32_t table[256];
+    for (unsigned i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (unsigned bit = 0; bit < 8; ++bit) c = (c >> 1) ^ ((c & 1) ? 0xedb88320U : 0);
+        table[i] = c;
+    }
+    uint32_t crc = 0xffffffffU;
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 255] ^ (crc >> 8);
+    return crc ^ 0xffffffffU;
+}
+static int snapshot_path(char *out, size_t outsz, const char *endpoint_path) {
+    /* <endpoint-dir>/kvio_p_image.bin — derived from the endpoint YAML the
+     * server already owns; no new path configuration surface. */
+    const char *slash = strrchr(endpoint_path, '/');
+    if (slash) snprintf(out, outsz, "%.*s/kvio_p_image.bin", (int)(slash - endpoint_path), endpoint_path);
+    else snprintf(out, outsz, "kvio_p_image.bin");
+    return 0;
+}
+/* Write the incremental snapshot of buf[0..cap): pass 1 fingerprints the
+ * buffer and counts dirty pages (exact byte total included), pass 2 writes
+ * them. Dirty detection is a post-hoc memory FINGERPRINT, by necessity: the
+ * data plane is single-sided URMA, the NPU DMA-writes registered memory
+ * directly through physical addresses, and the server's CPU is fully
+ * bypassed — no fault, no soft-dirty bit, no notification of any kind
+ * (mprotect/pagemap dirty tracking are all MMU semantics that device DMA
+ * never touches). The only reliable signal is comparison against the
+ * untouched baseline: this protocol's clean page is 0xa5 (memset at
+ * startup, and the CLEAR command re-establishes it), so any 4 KiB page
+ * that differs from a 0xa5 page was DMA-written. A written page that
+ * happens to equal 0xa5 exactly (4096 bytes all 0xa5) would be missed —
+ * probability 2^-32768 per page, accepted. *dirty_pages (optional)
+ * receives the count for the wire reply, so the caller never re-scans.
+ * Returns 0 on success. */
+static int save_snapshot(const unsigned char *buf, size_t cap,
+                         const char *endpoint_path, uint32_t *dirty_pages) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    snapshot_path(path, sizeof path, endpoint_path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    unsigned char clean[SNAP_PAGE];
+    memset(clean, 0xa5, sizeof clean);
+    atomic_thread_fence(memory_order_seq_cst);
+    /* ---- pass 1: fingerprint scan (count + exact byte total) ---- */
+    const size_t pages = (cap + SNAP_PAGE - 1) / SNAP_PAGE;
+    uint32_t dirty = 0;
+    uint64_t dirty_bytes = 0;
+    for (size_t p = 0; p < pages; ++p) {
+        const size_t off = p * SNAP_PAGE;
+        const size_t len = (p + 1 == pages) ? cap - off : (size_t)SNAP_PAGE;
+        if (memcmp(buf + off, clean, len) != 0) { dirty++; dirty_bytes += len; }
+    }
+    if (dirty_pages != NULL) *dirty_pages = dirty;
+    /* ---- disk space check BEFORE the first byte is written ----
+     * statvfs needs an existing path: the snapshot file may not exist yet
+     * (first round), but the endpoint YAML does, and both share the
+     * deployment directory — hence the same filesystem. */
+    const uint64_t need = 32U + (uint64_t)dirty * SNAP_ENTRY_HDR + dirty_bytes;
+    struct statvfs vfs;
+    if (statvfs(endpoint_path, &vfs) == 0) {
+        const uint64_t avail = (uint64_t)vfs.f_bavail * vfs.f_frsize;
+        if (avail < need + SNAP_RESERVE) {
+            tlog("SNAPSHOT refused: need %llu bytes + %llu reserve, only %llu "
+                 "free for %s", (unsigned long long)need,
+                 (unsigned long long)SNAP_RESERVE, (unsigned long long)avail, path);
+            return -1;
+        }
+    } else {
+        tlog("SNAPSHOT: statvfs(%s) failed (%s) — proceeding; ENOSPC would "
+             "fail the write itself", endpoint_path, strerror(errno));
+    }
+    /* ---- pass 2: write via tmp + rename, so an interrupted save leaves
+     * the previous snapshot intact instead of a corrupt half-file ---- */
+    FILE *f = fopen(tmp, "w");
+    if (!f) { tlog("SNAPSHOT: fopen(%s) failed: %s", tmp, strerror(errno)); return -1; }
+    const uint32_t h0[2] = {SNAP_MAGIC, SNAP_VERSION};
+    const uint64_t h1[2] = {(uint64_t)cap, dirty_bytes};
+    const uint32_t h2[2] = {dirty, 0};
+    if (fwrite(h0, sizeof h0, 1, f) != 1 ||
+        fwrite(h1, sizeof h1, 1, f) != 1 ||
+        fwrite(h2, sizeof h2, 1, f) != 1) goto write_err;
+    for (size_t p = 0; p < pages; ++p) {
+        const size_t off = p * SNAP_PAGE;
+        const size_t len = (p + 1 == pages) ? cap - off : (size_t)SNAP_PAGE;
+        if (memcmp(buf + off, clean, len) == 0) continue;
+        const uint64_t e_off = (uint64_t)off;
+        const uint32_t e_len = (uint32_t)len;   /* SNAP_PAGE; tail page: partial */
+        const uint32_t e_crc = crc32_buf(buf + off, len);
+        if (fwrite(&e_off, sizeof e_off, 1, f) != 1 ||
+            fwrite(&e_len, sizeof e_len, 1, f) != 1 ||
+            fwrite(&e_crc, sizeof e_crc, 1, f) != 1 ||
+            fwrite(buf + off, len, 1, f) != 1) goto write_err;
+    }
+    if (fclose(f) != 0) {
+        tlog("SNAPSHOT write failed: fclose: %s", strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        tlog("SNAPSHOT: rename(%s, %s) failed: %s", tmp, path, strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    tlog("SNAPSHOT saved: %s (%u/%zu dirty pages, %llu bytes of %zu)",
+         path, dirty, pages, (unsigned long long)need, cap);
+    return 0;
+write_err:
+    tlog("SNAPSHOT write failed: %s", strerror(errno));
+    fclose(f);
+    unlink(tmp);
+    return -1;
+}
+/* Restore buf[0..cap) from the snapshot: header validation (magic,
+ * version, capacity, sane counts), then per-entry wrap-safe bounds + CRC
+ * before the memcpy. A missing file is an explicit error: a D-only round
+ * without a prior P round is a caller mistake, never a silent blank
+ * buffer. Returns 0 on success. */
+static int load_snapshot(unsigned char *buf, size_t cap,
+                         const char *endpoint_path) {
+    char path[PATH_MAX];
+    snapshot_path(path, sizeof path, endpoint_path);
+    FILE *f = fopen(path, "r");
+    if (!f) { tlog("RESTORE: no snapshot at %s (%s) — run the P phase "
+                   "first or check the deployment dir", path, strerror(errno)); return -1; }
+    uint32_t h0[2]; uint64_t h1[2]; uint32_t h2[2];
+    if (fread(h0, sizeof h0, 1, f) != 1 || h0[0] != SNAP_MAGIC || h0[1] != SNAP_VERSION) {
+        tlog("RESTORE: %s is not a KVIO snapshot v1", path); fclose(f); return -1;
+    }
+    if (fread(h1, sizeof h1, 1, f) != 1 || h1[0] != (uint64_t)cap) {
+        tlog("RESTORE: snapshot capacity %llu != buffer %zu — different export "
+             "geometry, refusing", (unsigned long long)h1[0], cap);
+        fclose(f); return -1;
+    }
+    if (fread(h2, sizeof h2, 1, f) != 1) { fclose(f); return -1; }
+    const uint32_t count = h2[0];
+    const uint64_t dirty_bytes = h1[1];
+    const size_t pages = (cap + SNAP_PAGE - 1) / SNAP_PAGE;
+    if (count > pages || dirty_bytes > cap) {
+        tlog("RESTORE: insane header (pages=%u max %zu, bytes=%llu cap %zu)",
+             count, pages, (unsigned long long)dirty_bytes, cap);
+        fclose(f); return -1;
+    }
+    uint32_t applied = 0;
+    unsigned char page[SNAP_PAGE];
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t e_off; uint32_t e_len, e_crc;
+        if (fread(&e_off, sizeof e_off, 1, f) != 1 ||
+            fread(&e_len, sizeof e_len, 1, f) != 1 ||
+            fread(&e_crc, sizeof e_crc, 1, f) != 1) {
+            tlog("RESTORE: truncated entry header at %u/%u", i, count);
+            fclose(f); return -1;
+        }
+        /* Wrap-safe bounds (each side checked before any addition):
+         * page-aligned, in-buffer, SNAP_PAGE-sized except a tail page,
+         * which must end exactly at cap. */
+        if ((e_off % SNAP_PAGE) != 0 || e_len == 0 || e_len > SNAP_PAGE ||
+            e_off > cap || e_len > cap - e_off ||
+            (e_len != SNAP_PAGE && e_off + e_len != cap)) {
+            tlog("RESTORE: entry out of bounds (off=%llu len=%u)",
+                 (unsigned long long)e_off, e_len);
+            fclose(f); return -1;
+        }
+        if (fread(page, 1, e_len, f) != e_len) {
+            tlog("RESTORE: truncated page data at %u/%u", i, count);
+            fclose(f); return -1;
+        }
+        if (crc32_buf(page, e_len) != e_crc) {
+            tlog("RESTORE: CRC mismatch at off=%llu — snapshot corrupt",
+                 (unsigned long long)e_off);
+            fclose(f); return -1;
+        }
+        memcpy(buf + e_off, page, e_len);
+        applied++;
+    }
+    fclose(f);
+    atomic_thread_fence(memory_order_seq_cst);
+    tlog("RESTORE applied %u dirty pages (%llu bytes) from %s (capacity %zu)",
+         applied, (unsigned long long)dirty_bytes, path, cap);
+    return 0;
 }
 /* ---- Per-connection state (UB-G multi-client control plane) ---------------
  * One A5 host carries up to 16 NPUs; each NPU runs one worker with its own
@@ -1617,6 +1843,23 @@ int main(int argc, char **argv) {
     urma_jetty_t *jetty = urma_create_jetty(ctx, &jc); CHECK(jetty);
     unsigned char *buf = NULL;
     CHECK(posix_memalign((void **)&buf, 4096, cap) == 0); memset(buf, 0xa5, cap);
+    /* Startup image restore (P/D carry-over): a D-only round boots a fresh
+     * server process; UMC_RESTORE_IMAGE=1 applies the P-phase snapshot into
+     * the buffer BEFORE registration so the single-sided data plane sees the
+     * restored bytes from the first WQE. Default off: normal rounds and
+     * UB-C deployments never touch a snapshot. A present-but-bad file is a
+     * hard error (fail closed) — silently running D against a blank buffer
+     * wastes the round on garbage comparisons. */
+    {
+        const char *restore_env = getenv("UMC_RESTORE_IMAGE");
+        if (restore_env && *restore_env && strcmp(restore_env, "0") != 0) {
+            if (load_snapshot(buf, cap, argv[4]) != 0) {
+                tlog("UMC_RESTORE_IMAGE set but restore failed — refusing to "
+                     "serve a blank buffer; remove the env or fix the snapshot");
+                return 2;
+            }
+        }
+    }
     urma_seg_cfg_t sc = {.va = (uintptr_t)buf, .len = cap};
     sc.flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
     urma_target_seg_t *mr = urma_register_seg(ctx, &sc); CHECK(mr);
@@ -1923,17 +2166,11 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
              sp ? (int)(sp - line) : (int)strlen(line), line);
     }
     if (!strncmp(line, "CRC", 3)) {
-        /* Verification only; never used to move KV payload. */
-        uint32_t table[256];
-        for (unsigned i = 0; i < 256; ++i) {
-            uint32_t cc = i;
-            for (unsigned bit = 0; bit < 8; ++bit) cc = (cc >> 1) ^ ((cc & 1) ? 0xedb88320U : 0);
-            table[i] = cc;
-        }
+        /* Verification only; never used to move KV payload. Shares
+         * crc32_buf with the snapshot page checksums — one polynomial,
+         * one implementation. */
         atomic_thread_fence(memory_order_seq_cst);
-        uint32_t crc = 0xffffffffU;
-        for (size_t i = 0; i < cap; ++i) crc = table[(crc ^ buf[i]) & 255] ^ (crc >> 8);
-        ctrl_sendf("CRC %08x\n", crc ^ 0xffffffffU);
+        ctrl_sendf("CRC %08x\n", crc32_buf(buf, cap));
         return 1;
     }
     if (!strncmp(line, "QUIT", 4)) { ctrl_sendf("OK\n"); return 0; }
@@ -2081,10 +2318,28 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * the extended RTP import. Both ends use a fixed zero PSN so the
          * published and imported values cannot diverge. */
         const int fields = sscanf(line + 7, "%63s %u %u %u %llu", eid, &uasid, &id, &token, &client_tp);
-        if (c->peer || fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
+        if (fields < 4 || (rtp && (fields != 5 || client_tp == 0)) ||
             urma_str_to_eid(eid, &remote.jetty_id.eid) != 0) {
             ctrl_sendf("ERROR invalid IMPORT\n");
             return 1;
+        }
+        if (c->peer != NULL) {
+            /* Same-connection re-attach: the e2e driver runs several
+             * NativeUrmaStorage lifetimes over ONE control channel
+             * (packed/unpacked rounds, the P-phase image re-upload). Each
+             * attach destroys the previous client jetty (aiv_destroy)
+             * before this IMPORT arrives, so the old import is a stale TP
+             * toward a dead jetty. Swap semantics, matching the EID
+             * registry's P->D instance refresh: drain, unimport, latest
+             * wins. Without this, the second attach's IMPORT hits the
+             * one-import-per-connection guard and the driver dies at
+             * handshake. */
+            tlog("conn %d re-IMPORT: dropping previous peer import", c->fd);
+            drain_jfc(g_drain_jfc, 0);
+            if (urma_unimport_jetty(c->peer) != 0)
+                fprintf(stderr, "WARNING: previous peer unimport failed (stale TP)\n");
+            c->peer = NULL;
+            tp_cache_invalidate();
         }
         remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
         urma_token_t tok = {.token = token};
@@ -2113,6 +2368,36 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
             ctrl_sendf("OK %llu\n", (unsigned long long)client_tp);
         else
             ctrl_sendf("OK\n");
+        return 1;
+    }
+    if (!strncmp(line, "SNAPSHOT", 8) && (line[8] == '\0' || line[8] == '\n')) {
+        /* P-phase image capture: the e2e driver calls this after the P
+         * phase's writes (upload_snapshot/PUT) and before QUIT. Only dirty
+         * 4 KiB pages (bytes != untouched 0xa5 baseline) are stored; disk
+         * space is verified before the first byte is written. The reply
+         * carries the dirty-page count (single fingerprint scan inside
+         * save_snapshot — the handler never re-scans) so the client can
+         * assert P actually wrote something before declaring the phase
+         * done. */
+        uint32_t dirty = 0;
+        if (save_snapshot(buf, cap, endpoint_path, &dirty) != 0) {
+            ctrl_sendf("ERROR snapshot failed (disk space or write; see server log)\n");
+            return 1;
+        }
+        ctrl_sendf("OK %u\n", dirty);
+        return 1;
+    }
+    if (!strncmp(line, "RESTORE", 7) && (line[7] == '\0' || line[7] == '\n')) {
+        /* D-round state carry: a fresh server process applies the P-phase
+         * image into its buffer before any client attaches, then D-only
+         * rounds gather/GET against the restored image. Missing or
+         * mismatched snapshot is an explicit error — never silently blank. */
+        if (load_snapshot(buf, cap, endpoint_path) != 0) {
+            ctrl_sendf("ERROR restore failed (missing/corrupt/mismatch; see server log)\n");
+            return 1;
+        }
+        atomic_thread_fence(memory_order_seq_cst);
+        ctrl_sendf("OK\n");
         return 1;
     }
     if (sscanf(line, "%15s %u %u", op, &n, &seed) != 3 || n < 1 || n > MAX_IO) {

@@ -15,6 +15,12 @@
 #   KVIO_E2E_LIBRARY  libkvio_urma so   默认 ~/kvio-build/libkvio_urma.so
 #   KVIO_E2E_KERNEL   kernel.o          默认 ~/kvio-build/kernel.o
 #   KVIO_E2E_TRANSPORT  rtp|ctp         默认 rtp
+#   KVIO_E2E_PHASE      full|p|d        默认 full。P/D 分离冒烟(ASU 崩溃链规避):
+#                                      p = 跑全部写路径后向 server 发 SNAPSHOT
+#                                          (server 只存脏页,先查磁盘空间)再退出;
+#                                      d = 只跑读路径(gather/GET),server 侧镜像由
+#                                          启动时 UMC_RESTORE_IMAGE=1 或 RESTORE 命令
+#                                          从 p 轮文件复位。D 轮前需重启 server。
 #   KVIO_DEBUG_TP     置 1 时导出 KVIO_DEBUG_TP=1(调试期 TP 日志)
 set -euo pipefail
 
@@ -31,6 +37,8 @@ URMA_DEV="${KVIO_URMA_DEV:?need KVIO_URMA_DEV}"
 LIBRARY="${KVIO_E2E_LIBRARY:-$HOME/kvio-build/libkvio_urma.so}"
 KERNEL="${KVIO_E2E_KERNEL:-$HOME/kvio-build/kernel.o}"
 TRANSPORT="${KVIO_E2E_TRANSPORT:-rtp}"
+PHASE="${KVIO_E2E_PHASE:-full}"
+case "$PHASE" in full|p|d) ;; *) echo "KVIO_E2E_PHASE must be full|p|d, got '$PHASE'" >&2; exit 2;; esac
 
 # 1. 清残留:方括号技巧防 pkill 匹配到这条命令自己
 pkill -9 -f "[n]ative_backend_e2e" 2>/dev/null || true
@@ -50,6 +58,7 @@ exec python3 -u "$E2E_PY" \
     --port "$PORT" \
     --urma-device "$URMA_DEV" \
     --transport "$TRANSPORT" \
+    --phase "$PHASE" \
     --device "$NPU_ID" \
     --library "$LIBRARY" \
     --kernel "$KERNEL" \

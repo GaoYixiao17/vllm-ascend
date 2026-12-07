@@ -47,6 +47,28 @@ build_env.sh ──> package_server.sh ──> deploy_server.sh ──> run_e2e.
 | `KVIO_E2E_LIBRARY` / `KVIO_E2E_KERNEL` | 数据面 so/o 路径 | `~/kvio-build/libkvio_urma.so` |
 | `KVIO_WATCH_LOG` | crash 签名监控日志 | `/var/log/e2e_watch2.log` |
 | `KVIO_E2E_GATHERS` | stress_ladder 每级轮数覆盖 | `500` |
+| `KVIO_E2E_PHASE` | e2e P/D 分离冒烟:`full`(默认)/`p`(写+SNAPSHOT)/`d`(只读镜像) | `p` |
+| `UMC_RESTORE_IMAGE` | server 启动即从 `kvio_p_image.bin` 复位镜像(D 轮重启必备) | `1` |
+
+## P/D 分离冒烟(ASU 崩溃链规避,镜像复用法)
+
+一次性建联的问题:每轮完整 P→D 后再碰 ASU 就挂(崩的是 TP 拆链,复位重启才能恢复)。
+规避:把"写"攒起来复用——
+
+1. **P 轮**(`KVIO_E2E_PHASE=p`):跑全部写路径,收尾向 server 发 `SNAPSHOT`。
+   server 对注册内存做**指纹扫描**(单边 URMA 写绕过 server CPU,DMA 直写物理地址,
+   mprotect/soft-dirty 全部失效,只有事后比对 0xa5 基线这一条路),只把
+   与基线不同的 4 KiB 脏页落盘——32 MiB 里典型只有十几页。写文件前
+   `statvfs` 检查磁盘空间(留 64 MiB 余量,不足则拒绝并记日志),
+   经 `.tmp`+rename 原子落盘为部署目录下 `kvio_p_image.bin`。
+2. **重启 server**:`UMC_RESTORE_IMAGE=1` 启动,注册前把镜像载回 buffer
+   (失败即退出,绝不拿空白 buffer 静默跑 D)。
+3. **D 轮**(`KVIO_E2E_PHASE=d`):只跑读路径(45×gather/GET 默认,
+   `KVIO_E2E_GATHERS` 可加压),首个命令 `RESTORE` 复核镜像在位。
+
+P 轮收尾会先 `CLEAR`+重传一份 packed 几何基准再 SNAPSHOT,保证 D 轮重建的
+校验源与镜像逐字节一致。镜像文件带 magic/版本/容量头 + 每页 CRC32,容量
+不匹配或 CRC 坏 → 拒绝恢复。
 
 ## 开发注意(规格 §8 原文,全部实锤过的坑)
 
