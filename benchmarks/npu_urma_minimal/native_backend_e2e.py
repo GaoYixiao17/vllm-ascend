@@ -199,6 +199,18 @@ def run(args):
             raw.write((text + "\n").encode())
             return raw.readline().decode().strip()
 
+    # Protocol negotiation FIRST (review P1, 2026-12-07): HELLO 1 pledges
+    # the cooperative-teardown order this driver actually follows — quiesce
+    # before TEARDOWN, destroy only after TD_ACK. It is what allows the
+    # server to detach on QUIT/TEARDOWN without guessing which protocol the
+    # client speaks. An old server answers ERROR and the driver still works:
+    # its TEARDOWN then fails the ack check inside cooperative_close, which
+    # skips the destroy — the safe degradation, on a server whose conn_drop
+    # race we cannot fix anyway.
+    hello = command("HELLO 1")
+    if hello != "OK 1":
+        print(f"NOTE: server did not negotiate HELLO 1 ({hello!r})", flush=True)
+
     if args.bootstrap:
         # UB-G two-phase wire bootstrap. No endpoint file is copied: the
         # transport comes from the live server (TRANSPORT), the local jetty

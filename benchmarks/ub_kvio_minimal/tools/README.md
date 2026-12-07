@@ -32,7 +32,9 @@ build_env.sh ──> package_server.sh ──> deploy_server.sh ──> run_e2e.
 
 ### 拆除链握手独立冒烟(teardown_smoke.py)
 
-验证 2026-12-07 协同拆除握手,不跑 e2e 主干:
+验证 2026-12-07 协同拆除握手,不跑 e2e 主干。**每个 --rounds 周期都是完整
+连接**(自己的通道/attach),同一个 server 进程不重启——即规格书 8-NPU P/D
+场景(P/D 是两条连接)。建连即 `HELLO 1` 协商(review P1):
 
 ```bash
 # 容器内:
@@ -41,17 +43,26 @@ python benchmarks/npu_urma_minimal/teardown_smoke.py \
     --rounds 2          # 默认 --case data:先发一发真 PUT 再拆
 python benchmarks/npu_urma_minimal/teardown_smoke.py \
     --server <ip> --case idle --rounds 2   # 对照:纯建连零 WR
+python benchmarks/npu_urma_minimal/teardown_smoke.py \
+    --server <ip> --case legacy --rounds 2 # review P1 验收:反序对照
 ```
 
 - `--case data`:真实 PUT 后 TEARDOWN(拆的是**用过**的 TP);
 - `--case idle`:纯 attach 零 WR(拆从未过数据的 TP,退化路径对照);
-- `--rounds 2`:第二个周期即**同 server 进程二次建连**——缺陷二(僵尸态)
-  的裁定点,同时验证 TP 缓存主动失效后 NDESC 走全新查询;
-- PASS 判据:每周期 `TD_ACK` 到达 + client destroy 在 ACK 后 + detach 后
-  server 仍应答 CRC;输出 JSON `status: PASS/FAIL`;
-- **对照旧实现**:git checkout 旧 host_server.c 跑 `--case data` +
-  `--rounds 2` 复现原竞态(需配合 watch 日志确认签名),或直接比对 server
-  日志里 `peer detached` 标记——旧代码没有该行、退回 conn_drop unimport。
+- `--case legacy`:**不发 HELLO,走旧客户端顺序**——PUT →
+  `backend.close()`(先销毁本端 TP 对)→ QUIT。新 server 上 QUIT **不得**
+  触发 unimport(未协商连接只回 OK)——客户端判据:QUIT 答 OK+探活连接
+  CRC 应答;**server 侧判据(grep)**:legacy 周期的 connect 与 QUIT 之间
+  **无 `peer detached` 行**。这验证单端部署新 server 时旧客户端不会把偶发
+  竞态变成必现反序;
+- `--rounds 2` + 收尾探活:第二轮即**同 server 进程二次建连**——缺陷二
+  (僵尸态)裁定点 + TP 缓存主动失效后 NDESC 走全新查询 + legacy 泄漏路径
+  未卡死 server;
+- PASS 判据:每周期 `TD_ACK`(legacy 为 QUIT OK)→ client destroy 顺序标记
+  → detach 后 server 应答;输出 JSON `status: PASS/FAIL`;
+- **对照旧实现**:换旧 host_server.c 二进制跑 `--case data --rounds 2`
+  (旧二进制对 HELLO 回 ERROR unknown command → 冒烟直接 FAIL,即部署不同
+  版本的哨兵),或比对 server 日志 `peer detached` 标记分布。
 
 ## 环境变量总表(全部工具的参数面)
 

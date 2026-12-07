@@ -142,6 +142,14 @@ typedef struct ctrl_conn {
     urma_target_jetty_t *peer;  /* experimental IMPORT target (per connection) */
     time_t opened;              /* accept time, for the first-command reaper */
     int got_line;               /* at least one full command line received */
+    int coop;                   /* peer sent HELLO 1: honors the 2026-12-07
+                                 * cooperative-teardown protocol (quiesce →
+                                 * TEARDOWN → TD_ACK ordering). Gates the
+                                 * QUIT-branch detach: an OLD client's QUIT
+                                 * arrives AFTER it destroyed its TP pair
+                                 * (legacy order), so detaching on it would
+                                 * unimport a dead TP — the exact reverse
+                                 * order the fix exists to eliminate. */
 } ctrl_conn;
 static ctrl_conn g_conns[CTRL_MAX_CONNS];
 static ctrl_conn *g_cur;        /* connection whose command is being answered */
@@ -550,6 +558,7 @@ static ctrl_conn *conn_slot_new(int fd)
         g_conns[i].peer = NULL;
         g_conns[i].opened = time(NULL);
         g_conns[i].got_line = 0;
+        g_conns[i].coop = 0;
         return &g_conns[i];
     }
     return NULL;
@@ -586,6 +595,7 @@ static void conn_drop(ctrl_conn *c)
     c->eid_known = 0;
     c->tp_handle = 0;
     c->got_line = 0;
+    c->coop = 0;
 }
 
 /* ---- RaSocket provider discovery -----------------------------------------
@@ -2177,9 +2187,7 @@ static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
  * safe only when BOTH sides are quiesced. The client side is provably
  * quiet at TEARDOWN time — RM completion means remote ACK, so a returned
  * check_step implies zero WRs of this connection on the fabric — and the
- * client has declared it will not post more. The server side sweeps its
- * own JFC (bounded ~1s; waiting is SAFE here precisely because the client
- * is silent — unlike the old conn_drop race). Order red line:
+ * client has declared it will not post more. Order red line:
  *   server unimport (here) BEFORE client TP-pair destroy (after TD_ACK).
  * The reverse order — client destroys first, server unimports a dead TP —
  * is the hypothesized zombie state of defect 2 (urma_get_tp_list ret=-1
@@ -2189,7 +2197,14 @@ static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
 static void peer_detach(ctrl_conn *c)
 {
     if (c->peer == NULL) return;
-    drain_jfc(g_drain_jfc, 1);   /* bounded; safe: client declared silence */
+    /* P3 (review 2026-12-07): non-blocking sweep, not want_flush_done=1 —
+     * the shared jetty is NOT in ERROR here, so FLUSH_ERR_DONE cannot
+     * arrive and a blocking wait would burn its full idle budget on
+     * every TEARDOWN. Putting the jetty into ERROR is forbidden (it
+     * serves later connections). The RM-ACK contract already proved the
+     * fabric quiet; this pass only harvests completed CQEs so the
+     * unimport below does not collide with a server-side CQE read. */
+    drain_jfc(g_drain_jfc, 0);
     if (urma_unimport_jetty(c->peer) != 0)
         fprintf(stderr, "WARNING: peer unimport failed at detach (stale TP)\n");
     c->peer = NULL;
@@ -2238,21 +2253,53 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * ack recreates the crash chain from the other side. A client
          * that never sends this and just drops the connection leaves the
          * import resident (bounded leak, swept at process teardown) —
-         * conn_drop never unimports. */
+         * conn_drop never unimports. Protocol gate (review P1): only a
+         * connection that announced HELLO 1 may declare silence — a
+         * stray TEARDOWN from a half-upgraded client is an unknown
+         * ordering, refuse it and let the teardown sweep own the import. */
+        if (!c->coop) { ctrl_sendf("ERR NOTNEG\n"); return 1; }
         peer_detach(c);
         ctrl_sendf("TD_ACK\n");
         return 1;
     }
     if (!strncmp(line, "QUIT", 4)) {
-        /* Legacy-client path: QUIT doubles as a silence declaration for
-         * clients that quiesce then QUIT (perftest-style well-behaved
-         * flows). Detach BEFORE replying so the OK the client receives
-         * already implies "server import gone" — same ordering guarantee
-         * as TD_ACK. New clients arrive here with c->peer already NULL
-         * (their last lifetime ended with TEARDOWN). */
-        peer_detach(c);
+        /* QUIT detach is gated on the connection's HELLO negotiation
+         * (review P1, 2026-12-07): an OLD client's QUIT arrives AFTER it
+         * destroyed its TP pair — legacy order is close() then QUIT — so
+         * unimporting on that QUIT would do exactly what the fix exists
+         * to forbid (unimport toward a dead TP), turning the occasional
+         * race into a guaranteed one. A negotiated (coop) client's QUIT
+         * still runs the detach defensively: quiesced-then-QUIT is the
+         * well-behaved flow, and replying OK after the detach means the
+         * OK itself implies "server import gone". New clients normally
+         * arrive here with c->peer already NULL (their last lifetime
+         * ended with TEARDOWN). Legacy (or unannounced) connections get
+         * plain OK and their import goes through the process-teardown
+         * sweep — same bounded-leak policy as conn_drop. */
+        if (c->coop) peer_detach(c);
         ctrl_sendf("OK\n");
         return 0;
+    }
+    if (!strncmp(line, "HELLO", 5) && line[5] == ' ') {
+        /* Protocol version negotiation (review P1, 2026-12-07). A client
+         * that opens with HELLO 1 promises the cooperative-teardown
+         * order: quiesce locally (RM-ACK proof) before TEARDOWN, and
+         * never destroys its TP pair before TD_ACK/OK. That is the only
+         * signal the server can ever have — the old client's QUIT
+         * arrives after its TP pair is already dead, and nothing in the
+         * wire traffic distinguishes them at QUIT time. Only the client
+         * can vouch for its own ordering, so the pledge must come from
+         * the client, up front. Version 1 is the only protocol; a
+         * higher one from a future client degrades to legacy behavior
+         * (no detach on QUIT, TEARDOWN refused) — leak, not crash. */
+        unsigned ver = (unsigned)strtoul(line + 5, NULL, 10);
+        if (ver != 1) {
+            ctrl_sendf("ERR VER %u\n", ver);
+            return 1;
+        }
+        c->coop = 1;
+        ctrl_sendf("OK 1\n");
+        return 1;
     }
     if (!strncmp(line, "TRANSPORT", 9) && (line[9] == '\0' || line[9] == '\n')) {
         /* Wire-side transport query (ras_tcp native clients): the endpoint
