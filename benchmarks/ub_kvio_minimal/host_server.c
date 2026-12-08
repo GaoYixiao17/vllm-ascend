@@ -1735,14 +1735,17 @@ static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const 
     urma_tp_info_t list[MAX_TP_LIST];
     uint32_t cnt = MAX_TP_LIST;
     const int ret = urma_get_tp_list(ctx, &cfg, &cnt, list);
+    const int tp_errno = ret != 0 ? errno : 0; /* captured at the call: errno is the C1/C2 probe (EAGAIN = upstream 3c95275 semantics) */
     char local_hex[2 * 16 + 1] = {0}, peer_hex[2 * 16 + 1] = {0};
     eid_to_hex(local_hex, jetty->jetty_id.eid.raw);
     eid_to_hex(peer_hex, peer_eid->raw);
     if (ret != 0 || cnt == 0) {
-        tlog("TP query FAILED ret=%d cnt=%u local_eid=%s peer_eid=%s "
+        tlog("TP query FAILED ret=%d errno=%d(%s) cnt=%u local_eid=%s peer_eid=%s "
              "(EID-pair RTP TP quota is 4: leaked TPs from crashed runs must "
-             "be reaped, and the client's local jetty must exist first)",
-             ret, cnt, local_hex, peer_hex);
+             "be reaped, and the client's local jetty must exist first; "
+             "EAGAIN here means the kernel advises retry — see "
+             "UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md §4)",
+             ret, tp_errno, strerror(tp_errno), cnt, local_hex, peer_hex);
         return 0;
     }
     uint32_t pick = cnt - 1; /* newest last: stale TPs from abnormal exits are unreachable */
