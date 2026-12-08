@@ -298,9 +298,15 @@ def run(args):
         assert actual == expected, (actual, expected)
 
     def cooperative_close(backend, snapshot=False):
-        """Teardown-chain red line (2026-12-07 fix, defect 1): the client's
-        TP pair may be destroyed only AFTER the server removed its import;
-        the server may unimport only after this side is provably silent.
+        """Teardown-chain contract (2026-12-07 fix, defect 1; TD_ACK
+        semantics reworked 2026-12-08 after the defect-2 P0 verdict):
+        the client's TP pair may be destroyed only AFTER TD_ACK — which
+        now acks the silence and the connection-scoped release while the
+        server keeps its objects resident for EID reuse (the live process
+        never unimports: a live unimport kills in-process TP enumeration,
+        deterministically). The retired import is passive — server WRs
+        toward the peer exist only inside an active round, never after
+        TEARDOWN — so destroying after the ack stays safe.
         RM completion means remote ACK, so the round's last check_step
         already proved the fabric quiet — the synchronize below is
         belt-and-braces (the poisoned-context path's -53 was rejected at
@@ -616,10 +622,11 @@ def run(args):
                 flush=True,
             )
     finally:
-        # QUIT last, after every lifetime ended cooperatively (server-side
-        # import already gone via TEARDOWN). Guarded: a server that died
-        # mid-TEARDOWN would turn this QUIT into a timeout that masks the
-        # original exception.
+        # QUIT last, after every lifetime ended cooperatively (each ended
+        # with TD_ACK; server objects stay resident for EID reuse per the
+        # 2026-12-08 rework). Guarded: a server that died mid-TEARDOWN
+        # would turn this QUIT into a timeout that masks the original
+        # exception.
         try:
             command("QUIT")
         except Exception:

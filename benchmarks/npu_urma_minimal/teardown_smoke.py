@@ -82,11 +82,20 @@ def make_command_channel(args):
 
 
 def attach(args, config):
-    """One NativeUrmaStorage lifetime: wire bootstrap + (optional) one PUT."""
-    local = torch.zeros((1, 4112, 1, 656), dtype=torch.int8, device="npu")
-    geometry = torch.empty((16, 4, 1, 656), dtype=torch.int8, device="meta")
+    """One NativeUrmaStorage lifetime: wire bootstrap + (optional) one PUT.
+
+    Plane construction mirrors native_backend_e2e.py exactly: the storage
+    requires four MATCHING nonempty cache lists (local/value + host meta
+    geometry, one entry per layer — an empty value list is rejected at
+    construction, which is the signature-compat issue the machine-side
+    run flagged)."""
+    dtype, widths = (torch.int8, (656, 0))
+    page, pages, stride = 4, 16, 4112
+    local = [torch.zeros((1, stride, 1, width), dtype=dtype, device="npu") for width in widths]
+    geometry = [torch.empty((pages, page, 1, width), dtype=dtype, device="meta") for width in widths]
     backend = NativeUrmaStorage(
-        ["model.layers.0"], [local], [], [geometry], [], 1, native_config=config
+        ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1,
+        native_config=config,
     )
     if args.case in ("data", "legacy"):
         # One real PUT round (the same byte-ingress e2e uses): a WR actually
@@ -108,7 +117,7 @@ def cooperative_teardown(command, backend):
     if reply != "TD_ACK":
         print(f"FAIL: expected TD_ACK, got {reply!r}")
         return False
-    print("MARK: TD_ACK received (server import removed before client destroy)")
+    print("MARK: TD_ACK received (silence acked; server objects resident for reuse)")
     backend.close()
     print("MARK: client aiv_destroy done (after TD_ACK — safe order)")
     return True

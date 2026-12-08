@@ -566,29 +566,53 @@ static ctrl_conn *conn_slot_new(int fd)
     }
     return NULL;
 }
+/* ---- Residual peer imports (2026-12-08, defect-2 P0 verdict + dual-path) --
+ * Machine adjudication (4/4 devices, deterministic, zero-IO repro):
+ * urma_unimport_jetty in a LIVE process kills same-process urma_get_tp_list
+ * for that EID — ret=-1 on every later query, healing only by server
+ * restart. perftest never exercised this path (its unimport runs at process
+ * exit). The cooperative handshake fixed the ORDER (defect 1: no crash, TD_ACK
+ * clean), but the unimport itself is structurally poisonous to a resident
+ * server — the ordering hypothesis of defect 2 is falsified.
+ * Under the default policy (UMC_DETACH_POLICY=reuse) the live path NEVER
+ * unimports: retired handles go into this table, and the only
+ * urma_unimport_jetty runs at process teardown, after the modify→ERROR
+ * flush, where perftest's recipe provably applies. The unimport POLICY path
+ * (kept for the TP-quota adjudication — throughput wants 4 TPs per
+ * connection against a pair cap of 4) does not touch this table; overflow
+ * and failures leak to urma_delete_context — the same bounded-leak trade
+ * as every other residual here (a leak costs a slot, the crash chain
+ * costs the card). */
+#define RESIDUAL_IMPORT_MAX 64
+static urma_target_jetty_t *g_residual_imports[RESIDUAL_IMPORT_MAX];
+static int g_residual_import_cnt;
+static void residual_track(urma_target_jetty_t *handle) {
+    if (handle == NULL) return;
+    if (g_residual_import_cnt >= RESIDUAL_IMPORT_MAX) {
+        fprintf(stderr, "WARNING: residual import table full (%d); handle "
+                        "stays driver-resident until context destroy\n",
+                RESIDUAL_IMPORT_MAX);
+        return;
+    }
+    g_residual_imports[g_residual_import_cnt++] = handle;
+}
+
 /* ---- conn_drop: connection close, WITHOUT urma unimport ----------------
- * 2026-12-07 teardown-chain fix (KVIO/UB-G 拆除链修复规格书, defect 1):
- * the old conn_drop unimported c->peer here, triggered by TCP close — an
- * UNTRUSTED timing event. The two measured whole-card ELRs both fired at
- * this exact point: client WRs still on the fabric when the TP was pulled
- * from under them (firmware TP_UNEXPECTED_OPCODE → unconditional ELR).
- * The single-sided data plane means the server can neither see nor stop
- * in-flight client WRs, so conn_drop-time unimport is a race by
- * construction. New contract: unimport happens ONLY at explicit,
- * client-declared silence (TEARDOWN / QUIT handler → peer_detach) or at
- * process teardown (post-flush sweep). A client that dies without either
- * leaves its import resident — a bounded leak (TP reuse keeps 4 entries
- * per key, latest wins; context destroy reclaims the rest), never a
- * crash. Crash beats leak is the wrong trade here: a leak costs a slot,
- * a crash costs the card. */
+ * 2026-12-07 teardown-chain fix (defect 1): the old conn_drop unimported
+ * c->peer here, triggered by TCP close — an UNTRUSTED timing event; the two
+ * measured whole-card ELRs fired exactly there. 2026-12-08 defect-2 verdict
+ * sharpened the policy: NO unimport anywhere in the live process (it also
+ * kills in-process TP enumeration), so conn_drop retires the import to the
+ * residual table instead of leaving it in the slot (slot reuse would orphan
+ * it from the teardown sweep). A client that dies without TEARDOWN leaves
+ * the same bounded leak it always did — never a crash. */
 static void conn_drop(ctrl_conn *c)
 {
     if (c->fd < 0 && !c->eid_known) return;    /* free slot */
-    /* c->peer is deliberately NOT unimported and NOT cleared: the process
-     * teardown sweep (after the ERROR-flush) still needs the handle. A
-     * slot reused by accept_slot overwrites peer to NULL — that residual
-     * import then stays driver-resident until context destroy, same
-     * bounded-leak policy as above. */
+    if (c->peer) {
+        residual_track(c->peer);
+        c->peer = NULL;
+    }
     for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i)
         if (g_eid_registry[i].valid && g_eid_registry[i].owner == c)
             g_eid_registry[i].valid = 0;
@@ -2138,13 +2162,21 @@ teardown:
             tlog("teardown: no URMA_CR_WR_FLUSH_ERR_DONE seen within 1s, "
                  "drained best-effort");
     }
-    /* Residual-import sweep (2026-12-07): conn_drop no longer unimports,
-     * so crashed clients leave peer handles in the slots. The conn_drop
-     * loop above preserved them (it never touches c->peer). Now — after
+    /* Residual-import sweep (2026-12-07; sole unimport site since the
+     * 2026-12-08 P0 verdict): the live path never unimports — every
+     * retired handle (cooperative TEARDOWN/QUIT, re-IMPORT swap, crashed
+     * client in conn_drop) lands in g_residual_imports, and an actively
+     * serving connection may still hold one in its slot. Now — after
      * modify→ERROR flushed everything and the jetty is dying anyway —
-     * unimporting them is the safe point. Anything a reused slot already
-     * dropped stays driver-resident until urma_delete_context reclaims
-     * it; that residue is bounded (TP reuse, 4 entries per key). */
+     * unimporting them is the provably safe point, the only place
+     * perftest's recipe semantics hold. Table overflow and any failure
+     * here stay driver-resident until urma_delete_context reclaims them;
+     * that residue is bounded (TP reuse, 4 entries per key). */
+    for (int i = 0; i < g_residual_import_cnt; ++i) {
+        tlog("teardown: sweeping residual import %d/%d", i + 1, g_residual_import_cnt);
+        if (urma_unimport_jetty(g_residual_imports[i]) != 0)
+            fprintf(stderr, "WARNING: residual unimport failed on entry %d\n", i);
+    }
     for (int i = 0; i < CTRL_MAX_CONNS; ++i) {
         if (g_conns[i].peer != NULL) {
             tlog("teardown: sweeping residual import on slot %d", i);
@@ -2185,56 +2217,92 @@ static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
                (uint64_t)(uintptr_t)buf, cap, tp_handle);
 }
 
-/* ---- peer_detach: cooperative per-lifetime TP detach (2026-12-07) ---------
- * Contract (KVIO/UB-G 拆除链修复规格书 defect 1, distilled): unimport is
- * safe only when BOTH sides are quiesced. The client side is provably
- * quiet at TEARDOWN time — RM completion means remote ACK, so a returned
- * check_step implies zero WRs of this connection on the fabric — and the
- * client has declared it will not post more. Order red line:
- *   server unimport (here) BEFORE client TP-pair destroy (after TD_ACK).
- * The reverse order — client destroys first, server unimports a dead TP —
- * is the hypothesized zombie state of defect 2 (urma_get_tp_list ret=-1
- * that never heals). tp_cache_invalidate() runs up front, BEFORE the
- * driver can hand anyone a stale cached handle; the next NDESC walks a
- * fresh urma_get_tp_list query. */
+/* ---- peer_detach: cooperative per-lifetime release -----------------------
+ * DUAL-PATH (2026-12-08, user directive): one deployment needs ≥4 TPs per
+ * connection for throughput and the EID-pair quota is exactly 4 — one use
+ * consumes the whole budget, so TP recycling or reuse is a hard requirement,
+ * and which mechanism the driver actually honors is NOT machine-adjudicated
+ * yet. Both paths therefore live in the code, selected by UMC_DETACH_POLICY:
+ *
+ *   reuse (default): the live process NEVER unimports — the handle retires
+ *     to g_residual_imports (unimport runs once, at process teardown, after
+ *     the ERROR-flush), and the TP cache is KEPT so a re-announce of the
+ *     same EID reuses the live TP handle (every get_tp_list query allocates
+ *     a fresh TP; hcomm TpManager / perftest --tp_reuse semantics). Basis:
+ *     the 2026-12-08 P0 verdict (4/4 devices, deterministic, zero-IO repro)
+ *     — a live unimport kills same-process urma_get_tp_list for that EID,
+ *     ret=-1 forever, restart-only healing. If the cached handle ever goes
+ *     stale, the import fails, the handler evicts just the cache entry, and
+ *     the re-query self-heals BECAUSE the enumeration was never poisoned.
+ *
+ *   unimport: the 2026-12-07/1c84b97 behavior — TEARDOWN unimports after the
+ *     silence declaration and invalidates the TP cache. Basis: IF the driver
+ *     releases TP quota on unimport, per-connection recycling is the only
+ *     arithmetic that supports multi-TP throughput with reconnects; keep
+ *     this path for exactly that adjudication (run teardown_smoke --rounds 3
+ *     with urma_admin show tp monitoring). Known cost on the adjudicated
+ *     machines: same-process get_tp_list dies after it — that is the signal
+ *     to switch back, not a regression.
+ *
+ * TD_ACK semantics follow the path: reuse = silence acked + connection-
+ * scoped release + server objects resident for EID reuse (the retired
+ * import is passive — server WRs toward the peer exist only inside an
+ * active round, never after TEARDOWN, so destroying after the ack stays
+ * safe); unimport = import actually removed (client may destroy). In both
+ * paths the client destroys only AFTER the ack. */
+static int g_detach_unimport = -1;  /* -1 = env not read yet */
+static int detach_policy_is_unimport(void) {
+    if (g_detach_unimport < 0) {
+        const char *env = getenv("UMC_DETACH_POLICY");
+        g_detach_unimport = (env && strcmp(env, "unimport") == 0) ? 1 : 0;
+        if (env && *env && strcmp(env, "reuse") != 0 && !g_detach_unimport)
+            fprintf(stderr, "UMC_DETACH_POLICY=%s unknown (want reuse|unimport); "
+                            "using reuse\n", env);
+    }
+    return g_detach_unimport;
+}
+
 static int peer_detach(ctrl_conn *c)
 {
     if (c->peer == NULL) return 0;
-    /* P3 (review 2026-12-07): non-blocking sweep, not want_flush_done=1 —
-     * the shared jetty is NOT in ERROR here, so FLUSH_ERR_DONE cannot
-     * arrive and a blocking wait would burn its full idle budget on
-     * every TEARDOWN. Putting the jetty into ERROR is forbidden (it
-     * serves later connections). The RM-ACK contract already proved the
-     * fabric quiet; this pass only harvests completed CQEs so the
-     * unimport below does not collide with a server-side CQE read. */
+    /* Non-blocking CQE harvest (P3): the shared jetty is never put into
+     * ERROR here (it serves later connections), so a FLUSH_ERR_DONE wait
+     * would only burn its idle budget; the RM-ACK contract already proved
+     * the fabric quiet. */
     drain_jfc(g_drain_jfc, 0);
-    tp_cache_invalidate();
-    if (urma_unimport_jetty(c->peer) != 0) {
-        /* perftest contrast (2026-12-07 analysis): its unimport runs
-         * same-process, same-lifetime, so failure is immediately local.
-         * Ours is a CROSS-PROCESS promise — TD_ACK authorizes the client
-         * to destroy its TP pair. Acking after a failed unimport would
-         * hand it permission to build the reverse order (import toward a
-         * dead TP, the defect-2 entry) with our blessing. So: report
-         * failure, KEEP the handle (the process-teardown sweep retries
-         * it — dropping c->peer here would strand the residual where
-         * nothing can reach it), and let the caller answer ERR so the
-         * client falls into its already-existing not-acked path: skip
-         * the destroy, leak both sides to process exit. Leak, never a
-         * false ack. */
-        fprintf(stderr, "WARNING: peer unimport failed at detach (stale TP)\n");
-        return -1;
+    if (detach_policy_is_unimport()) {
+        tp_cache_invalidate();
+        if (urma_unimport_jetty(c->peer) != 0) {
+            /* TD_ACK is a cross-process promise: acking after a FAILED
+             * unimport would authorize the client to destroy its TP pair
+             * while our import still points at it. Report failure, KEEP
+             * the handle (the process-teardown sweep retries it), and let
+             * the caller answer ERR so the client falls into its existing
+             * not-acked path: skip the destroy, leak both sides. */
+            fprintf(stderr, "WARNING: peer unimport failed at detach (stale TP)\n");
+            return -1;
+        }
+        c->peer = NULL;
+        for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i)
+            if (g_eid_registry[i].valid && g_eid_registry[i].owner == c)
+                g_eid_registry[i].valid = 0;
+        c->tp_handle = 0;
+        c->eid_known = 0;
+        tlog("conn %d peer detached (unimport policy): import removed, "
+             "TP cache invalidated", c->fd);
+        return 0;
     }
+    residual_track(c->peer);   /* reuse policy: never unimport in a live process */
     c->peer = NULL;
-    /* Full per-connection protocol reset so the next attach on this
-     * connection (e2e runs several storage lifetimes per channel) walks
-     * the complete NDESC/IMPORT path with fresh TP lookups. */
+    /* Connection-scoped protocol reset so the next attach walks the full
+     * NDESC/IMPORT path; the TP cache above deliberately survives it. */
     for (size_t i = 0; i < sizeof g_eid_registry / sizeof g_eid_registry[0]; ++i)
         if (g_eid_registry[i].valid && g_eid_registry[i].owner == c)
             g_eid_registry[i].valid = 0;
     c->tp_handle = 0;
     c->eid_known = 0;
-    tlog("conn %d peer detached: import removed, TP cache invalidated", c->fd);
+    tlog("conn %d peer released (reuse policy): import retired to residual, "
+         "TP cache kept", c->fd);
     return 0;
 }
 
@@ -2276,11 +2344,13 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * stray TEARDOWN from a half-upgraded client is an unknown
          * ordering, refuse it and let the teardown sweep own the import. */
         if (!c->coop) { ctrl_sendf("ERR NOTNEG\n"); return 1; }
-        /* TD_ACK only for a real detach: a failed unimport must NOT ack —
-         * the client would take it as permission to destroy its TP pair
-         * while our import still points at it (false ack = authorized
-         * reverse order). ERR DETACH lands in the client's existing
-         * not-acked path: skip destroy, leak to process exit. */
+        /* reuse policy: TD_ACK = silence acked + connection-scoped release
+         * + server objects resident for EID reuse (the residual path cannot
+         * fail, only leak — the designed degradation). unimport policy:
+         * TD_ACK = import really removed; a failed unimport answers ERR
+         * DETACH instead so the client's existing not-acked path (skip the
+         * destroy, leak to process exit) takes over — never a false ack.
+         * Client destroys its TP pair only AFTER the ack in both paths. */
         if (peer_detach(c) == 0) ctrl_sendf("TD_ACK\n");
         else ctrl_sendf("ERR DETACH\n");
         return 1;
@@ -2299,13 +2369,8 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
          * ended with TEARDOWN). Legacy (or unannounced) connections get
          * plain OK and their import goes through the process-teardown
          * sweep — same bounded-leak policy as conn_drop. */
-        if (c->coop) {
-            /* Failure here does not change the OK reply semantics (the
-             * reply only means "channel closing"); the residual import
-             * stays reachable in c->peer for the teardown sweep. */
-            if (peer_detach(c) != 0)
-                tlog("conn %d QUIT detach failed; residual kept for teardown sweep", c->fd);
-        }
+        if (c->coop && peer_detach(c) != 0)
+            tlog("conn %d QUIT detach failed; residual kept for teardown sweep", c->fd);
         ctrl_sendf("OK\n");
         return 0;
     }
@@ -2486,16 +2551,23 @@ static int serve_line(ctrl_conn *c, char *line, urma_context_t *ctx,
              * attach destroys the previous client jetty (aiv_destroy)
              * before this IMPORT arrives, so the old import is a stale TP
              * toward a dead jetty. Swap semantics, matching the EID
-             * registry's P->D instance refresh: drain, unimport, latest
-             * wins. Without this, the second attach's IMPORT hits the
-             * one-import-per-connection guard and the driver dies at
-             * handshake. */
-            tlog("conn %d re-IMPORT: dropping previous peer import", c->fd);
+             * registry's P->D instance refresh: retire the stale import
+             * (reuse policy: residual table, TP cache kept — a re-announce
+             * reuses the live TP, and each get_tp_list query would allocate
+             * a fresh TP against the pair's 4 cap; unimport policy: the
+             * 1c84b97 behavior, invalidate the cache). Without this swap,
+             * the second attach's IMPORT hits the one-import-per-connection
+             * guard and the driver dies at handshake. */
+            tlog("conn %d re-IMPORT: retiring previous peer import", c->fd);
             drain_jfc(g_drain_jfc, 0);
-            if (urma_unimport_jetty(c->peer) != 0)
-                fprintf(stderr, "WARNING: previous peer unimport failed (stale TP)\n");
+            if (detach_policy_is_unimport()) {
+                if (urma_unimport_jetty(c->peer) != 0)
+                    fprintf(stderr, "WARNING: previous peer unimport failed (stale TP)\n");
+                tp_cache_invalidate();
+            } else {
+                residual_track(c->peer);
+            }
             c->peer = NULL;
-            tp_cache_invalidate();
         }
         remote.jetty_id.uasid = uasid; remote.jetty_id.id = id;
         urma_token_t tok = {.token = token};

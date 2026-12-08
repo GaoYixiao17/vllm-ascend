@@ -47,22 +47,29 @@ python benchmarks/npu_urma_minimal/teardown_smoke.py \
     --server <ip> --case legacy --rounds 2 # review P1 验收:反序对照
 ```
 
-- `--case data`:真实 PUT 后 TEARDOWN(拆的是**用过**的 TP);
-- `--case idle`:纯 attach 零 WR(拆从未过数据的 TP,退化路径对照);
+- `--case data`:真实 PUT 后 TEARDOWN(释放的是**用过**的 TP);
+- `--case idle`:纯 attach 零 WR(释放从未过数据的 TP,退化路径对照);
 - `--case legacy`:**不发 HELLO,走旧客户端顺序**——PUT →
   `backend.close()`(先销毁本端 TP 对)→ QUIT。新 server 上 QUIT **不得**
-  触发 unimport(未协商连接只回 OK)——客户端判据:QUIT 答 OK+探活连接
-  CRC 应答;**server 侧判据(grep)**:legacy 周期的 connect 与 QUIT 之间
-  **无 `peer detached` 行**。这验证单端部署新 server 时旧客户端不会把偶发
-  竞态变成必现反序;
-- `--rounds 2` + 收尾探活:第二轮即**同 server 进程二次建连**——缺陷二
-  (僵尸态)裁定点 + TP 缓存主动失效后 NDESC 走全新查询 + legacy 泄漏路径
-  未卡死 server;
+  触发任何释放动作(未协商连接只回 OK)——客户端判据:QUIT 答 OK+探活连接
+  CRC 应答。这验证单端部署新 server 时旧客户端不会把偶发竞态变成必现反序;
+- `--rounds 2`(建议 3)+ 收尾探活:第二轮起即**同 server 进程多次建连**
+  ——缺陷二裁定点:reuse 策略(live 零 unimport、TP 缓存保留)下重连
+  应命中缓存复用活 TP,NDESC 全 PASS(旧策略在此 100% `ret=-1`);
+- **双路径裁定**(吞吐单连接要 4 TP、pair 配额恰 4,回收 vs 复用必须机测
+  分辨):server 分别以 `UMC_DETACH_POLICY=reuse`(默认)与
+  `=unimport` 启动,各跑 `--rounds 3` + `urma_admin show tp` 逐轮监控——
+  reuse 全 PASS 且 TP 计数稳定 → 复用成立;unimport 轮间配额归还且第二轮
+  PASS → 逐连接回收可行(吞吐形态用此);unimport 第二轮即 `ERROR tp query
+  failed` → 回收不可行,锁死 reuse;
 - PASS 判据:每周期 `TD_ACK`(legacy 为 QUIT OK)→ client destroy 顺序标记
-  → detach 后 server 应答;输出 JSON `status: PASS/FAIL`;
-- **对照旧实现**:换旧 host_server.c 二进制跑 `--case data --rounds 2`
-  (旧二进制对 HELLO 回 ERROR unknown command → 冒烟直接 FAIL,即部署不同
-  版本的哨兵),或比对 server 日志 `peer detached` 标记分布。
+  → 释放后 server 应答;输出 JSON `status: PASS/FAIL`;
+- **对照旧实现**:旧二进制(≤1c84b97 的默认行为=今日的 unimport 路径)跑
+  `--rounds 2` 第二轮 NDESC 即 `ERROR tp query failed`(缺陷二原样复现);
+  更旧(≤463dc11 前)对 HELLO 回 ERROR unknown command → 冒烟直接 FAIL。
+  server 日志标记:reuse 每周期 `peer released (reuse policy)`,进程退出时
+  `sweeping residual import n/N`(唯一 unimport 点);unimport 每周期
+  `peer detached (unimport policy)`。
 
 ## 环境变量总表(全部工具的参数面)
 
@@ -84,6 +91,7 @@ python benchmarks/npu_urma_minimal/teardown_smoke.py \
 | `KVIO_E2E_GATHERS` | stress_ladder 每级轮数覆盖 | `500` |
 | `KVIO_E2E_PHASE` | e2e P/D 分离冒烟:`full`(默认)/`p`(写+SNAPSHOT)/`d`(只读镜像) | `p` |
 | `UMC_RESTORE_IMAGE` | server 启动即从 `kvio_p_image.bin` 复位镜像(D 轮重启必备) | `1` |
+| `UMC_DETACH_POLICY` | server 拆除策略双路径:`reuse`(默认,活进程零 unimport+TP 缓存复用)/`unimport`(TEARDOWN 逐连接回收,裁定 TP 配额归还用;机上已知会毒死同进程 TP 枚举,见设计笔记 12-08) | `reuse` |
 
 ## P/D 分离冒烟(ASU 崩溃链规避,镜像复用法)
 
