@@ -63,6 +63,9 @@ OFFLOAD_V_CACHE_CPU_INDEX = 3
 OFFLOAD_TOPK_BUFFER_K_INDEX = 4
 OFFLOAD_TOPK_BUFFER_V_INDEX = 5
 
+_COMPACT_READY_WIDTH = 2096
+_FULL_READY_WIDTH = 16400
+
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
 FSA_SELECTION_MEMBERSHIP_MAP_INT16_COUNT = 16376
@@ -228,6 +231,25 @@ def allocate_kv_offload_topk_profile_buffers(
                 torch.empty(workspace_bytes, dtype=torch.int8, device="npu"),
             )
         )
+        if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "kvio":
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import estimate_workspace_bytes
+
+            # Reserve fixed descriptors/ready/MR metadata during profiling.
+            # The remote segment itself is variable-sized and charged once
+            # per block by plan_sparse_kv_offload_memory, not allocated here.
+            # Fixed native SQ + two CQ rings, plus bounded ingress staging.
+            native_overhead = sparse_kv_offload_config.kvio_urma_aivs * 3 * (1 << 20)
+            native_overhead += 4096 * max(spec.head_size * spec.dtype.itemsize for spec in kv_cache_spec.values())
+            buffers.append(
+                (
+                    torch.empty(
+                        estimate_workspace_bytes(rows, num_offload_layers, pools) + native_overhead,
+                        dtype=torch.int8,
+                        device="npu",
+                    ),
+                    torch.empty(0, device="npu"),
+                )
+            )
         if getattr(
             sparse_kv_offload_config, "attention_backend", "sfa_offload"
         ) == "npu_fused_sparse_attention_overlap" and not getattr(sparse_kv_offload_config, "use_gather_sfa", False):
@@ -292,6 +314,8 @@ def _memfabric_offload():
 def empty_aligned_int8_cpu_tensors(
     sizes: list[int],
     alignment: int = _CPU_CACHE_ALIGNMENT,
+    *,
+    allocator: typing.Callable | None = None,
 ) -> list[torch.Tensor]:
     """
     Allocate multiple int8 tensors with specified sizes,
@@ -306,7 +330,8 @@ def empty_aligned_int8_cpu_tensors(
     """
     chunk_nums = [cdiv(size, alignment) for size in sizes]
     total_chunk_num = 1 + sum(chunk_nums)
-    raw_tensor = _memfabric_offload().empty([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
+    allocate = _memfabric_offload().empty if allocator is None else allocator
+    raw_tensor = allocate([total_chunk_num * alignment], dtype=torch.int8, pin_memory=True)
     base_addr = raw_tensor.data_ptr()
     if base_addr % alignment:
         base_addr = (base_addr // alignment + 1) * alignment
@@ -452,7 +477,12 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
     npu_kv_cache_allocate_func: typing.Callable,
     transfer_backend: str = "memfabric",
 ):
+    sparse_config = get_ascend_config().sparse_kv_offload_config
     if transfer_backend == "urma_fused":
+        k_tensor_cpu = torch.empty(k_tensor_size, dtype=torch.int8, device="meta")
+        v_tensor_cpu = torch.empty(v_tensor_size, dtype=torch.int8, device="meta")
+    elif tp_rank == 0 and sparse_config.transfer_backend == "kvio":
+        # Geometry only: real KV storage lives in the exported remote MR.
         k_tensor_cpu = torch.empty(k_tensor_size, dtype=torch.int8, device="meta")
         v_tensor_cpu = torch.empty(v_tensor_size, dtype=torch.int8, device="meta")
     elif tp_rank == 0:
@@ -632,6 +662,9 @@ class SparseKVOffloadManager:
         self.topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
         self.topk = sparse_kv_offload_config.topk
         self.lookup_backend = sparse_kv_offload_config.lookup_backend
+        self.native_storage = None
+        self.storage_backend = None
+        self.transfer_backend = getattr(sparse_kv_offload_config, "transfer_backend", "memfabric")
         self.indexshare_prefetch = None
         self.hidden_state_prefetch = None
         self.npu_width, self.npu_slot_count, self.npu_cache_stride = _npu_cache_geometry(
@@ -706,6 +739,11 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config.dram_size_per_dp_GB,
             kv_cache_config.num_blocks,
         )
+        if getattr(self, "transfer_backend", "memfabric") == "kvio":
+            if self.tp_size not in (1, 2, 4, 8):
+                raise ValueError("Remote KV storage supports TP sizes 1, 2, 4 or 8")
+            self.offload = None
+            return
         if getattr(sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
             self.offload = None
             return
@@ -894,6 +932,57 @@ class SparseKVOffloadManager:
             )
         return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
 
+    def _get_storage_backend(self):
+        if getattr(self, "storage_backend", None) is None:
+            from .storage_submission import create_backend
+
+            # Allocate stable workspace before Graph capture and backend registration.
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Storage backend must be initialized before Graph capture")
+            width = _COMPACT_READY_WIDTH if self.lookup_backend == "turbo_lookup" else _FULL_READY_WIDTH
+            ready = torch.empty(
+                (self.max_num_topk_rows, 1, width), dtype=torch.int16, device=self.topk_buffers_k[0].device
+            )
+            backend = create_backend(self)
+            self.storage_ready_plan = ready
+            self.storage_backend = backend
+        return self.storage_backend
+
+    def gather_kv(self, layer_name, plan, membership, *, consumer_plan=None, purpose="demand"):
+        backend = self._get_storage_backend()
+        ready = self.storage_ready_plan[: membership.shape[0]] if consumer_plan is None else consumer_plan
+        result = backend.gather_async(plan, layer_name, membership, ready, purpose=purpose)
+        return result.wait_on(torch_npu.npu.current_stream())
+
+    def gather_kv_async(self, layer_name, plan, membership, *, consumer_plan, purpose="demand"):
+        if consumer_plan is None:
+            raise ValueError("Async Gather requires a private consumer plan")
+        result = self._get_storage_backend().gather_async(plan, layer_name, membership, consumer_plan, purpose=purpose)
+        return result.ready_plan, result.completed
+
+    def _initialize_npu_prefetch(self) -> None:
+        self._get_storage_backend()
+        if self.sparse_kv_offload_config.prefetch_indexshare_kv:
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaIndexSharePrefetch
+
+            self.indexshare_prefetch = DsaIndexSharePrefetch(self)
+        if self.sparse_kv_offload_config.enable_prefetch_with_hidden_states:
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.dsa_prefetch import DsaHiddenStatePrefetch
+
+            self.hidden_state_prefetch = DsaHiddenStatePrefetch(self)
+            self.plan_backend.prediction_targets = frozenset(self.hidden_state_prefetch.targets)
+
+    def close_storage_backend(self) -> None:
+        """Drain device submissions before releasing registered storage views."""
+        backend = getattr(self, "storage_backend", None)
+        if backend is not None:
+            backend.close()
+        elif self.native_storage is not None:
+            self.native_storage.close(unlink=False)
+        if self.native_storage is not None:
+            self.k_caches_cpu.clear()
+            self.v_caches_cpu.clear()
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -987,6 +1076,61 @@ class SparseKVOffloadManager:
         self.gvas_k_bases: list[int] = []
         self.gvas_v_bases: list[int] = []
         self.cpu_block_lens: list[tuple[int, int]] = []
+        if getattr(self, "transfer_backend", "memfabric") == "kvio":
+            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.native_storage import NativeUrmaStorage
+
+            if self.tp_size > 1:
+                # Broadcast geometry, never a process-local Host pointer. Each
+                # rank registers its own resident HBM against the same remote layout.
+                layout = torch.empty((self.num_layers, 2, 4), dtype=torch.int64, device=device)
+                if self.tp_rank == 0:
+                    layout.copy_(
+                        torch.tensor(
+                            [[list(k.shape), list(v.shape)] for k, v in zip(self.k_caches_cpu, self.v_caches_cpu)],
+                            dtype=torch.int64,
+                            device=device,
+                        )
+                    )
+                self.tp_group.broadcast(layout, src=0)
+                if self.tp_rank != 0:
+                    shapes = layout.cpu().tolist()
+                    self.k_caches_cpu = [
+                        torch.empty(row[0], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_k)
+                    ]
+                    self.v_caches_cpu = [
+                        torch.empty(row[1], dtype=t.dtype, device="meta") for row, t in zip(shapes, self.topk_buffers_v)
+                    ]
+            self.native_storage = NativeUrmaStorage(
+                self.offload_layer_names,
+                self.topk_buffers_k,
+                self.topk_buffers_v,
+                self.k_caches_cpu,
+                self.v_caches_cpu,
+                self.max_num_topk_rows,
+                native_config=self.sparse_kv_offload_config,
+            )
+            self.kvio_stream = torch_npu.npu.Stream()
+            for layer_name in self.offload_layer_names:
+                remote_k, remote_v = self.native_storage.remote_caches(layer_name)
+                # Tail bookkeeping uses this rank's device address: TP1 HBM
+                # or the independently registered TP-shared Host mapping.
+                addresses = tuple(self.native_storage.remote_address(layer_name, plane) for plane in (0, 1))
+                self.gvas_k_bases.append(addresses[0])
+                self.gvas_v_bases.append(addresses[1])
+                self.cpu_block_lens.append(
+                    tuple(t.numel() * t.element_size() // self.kv_cache_config.num_blocks for t in (remote_k, remote_v))
+                )
+            logger.info(
+                "KVIO cold segment: %.3f GiB, storage=%s.",
+                self.native_storage.remote_pool_bytes / (1 << 30),
+                "remote URMA Host DRAM",
+            )
+            if self.lookup_backend in ("turbo_lookup", "fused_lookup_update"):
+                self._initialize_npu_lookup_states(device)
+                self._initialize_tail_pages(device)
+                self._initialize_npu_prefetch()
+                self._validate_npu_maintain_capability(device)
+            return
         if getattr(self.sparse_kv_offload_config, "transfer_backend", "memfabric") == "urma_fused":
             # Remote planes have byte offsets, never process-local Host VAs.
             self.gvas_k_bases = [0] * self.num_layers
@@ -1298,6 +1442,7 @@ class SparseKVOffloadManager:
             topk_buffers_v=self.topk_buffers_v,
             tp_rank=self.tp_rank,
             async_maintain=self.sparse_kv_offload_config.async_maintain,
+            kvio_miss_export=getattr(self, "transfer_backend", "memfabric") == "kvio",
             device=device,
         )
 
@@ -1319,6 +1464,8 @@ class SparseKVOffloadManager:
         )
         self.tail_visibility = torch.zeros(1, device=device)
         self.tail_writeback_done = None
+        if getattr(self, "native_storage", None) is not None:
+            self.native_storage.configure_writeback(self.npu_pool_capacity, self.block_size)
 
     def prepare_npu_tail_pages(self, layer_name, metadata) -> None:
         if getattr(self, "urma_storage", None) is not None:
@@ -1595,6 +1742,8 @@ class SparseKVOffloadManager:
         has_prefill: bool = False,
         capturing: bool = False,
     ) -> None:
+        if getattr(self, "native_storage", None) is not None:
+            raise RuntimeError("Native KVIO uses accepted tail-page writeback; local prefill is unsupported")
         # the has_prefill path (NPU paged cache -> CPU pool D2H) only exists
         # for single-node PD-colocate debug.
         if self.tp_rank != 0:
