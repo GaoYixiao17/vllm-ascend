@@ -125,8 +125,10 @@ def test_memfabric_preserves_fused_default():
 
 
 def test_gather_consumer_rejects_cpu_lookup():
+    # lookup_backend defaults to turbo_lookup at HEAD; pass cpu explicitly to
+    # pin the rejection the test was written against.
     with pytest.raises(ValueError, match="NPU Lookup"):
-        SparseKVOffloadConfig(attention_backend="gather_sfa")
+        SparseKVOffloadConfig(attention_backend="gather_sfa", lookup_backend="cpu")
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])

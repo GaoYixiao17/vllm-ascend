@@ -1490,8 +1490,17 @@ class SparseKVOffloadConfig:
 
     enabled: bool = False
     # Remote main KV uses fused Gather; mapped DRAM remains the default.
-    transfer_backend: Literal["memfabric", "urma_fused"] = "memfabric"
+    # "kvio" is the persistent native URMA transport (restored from 57b2dcf8a
+    # after the 11-20 squash dropped its schema; the serving side in
+    # sparse_kv_offload/kvio_urma.py still reads these fields directly).
+    transfer_backend: Literal["memfabric", "urma_fused", "kvio"] = "memfabric"
     urma_config: dict = dataclasses.field(default_factory=dict)
+    # Native A5 URMA: live token-none endpoint export and matching built artifacts.
+    kvio_urma_endpoint: str = ""
+    kvio_urma_library: str = ""
+    kvio_urma_kernel: str = ""
+    kvio_urma_device: str = "udmac0d1e2"
+    kvio_urma_aivs: int = 64
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "turbo_lookup"
     # Select the attention consumer independently of KV prefetch settings.
@@ -1512,11 +1521,30 @@ class SparseKVOffloadConfig:
 
     @property
     def use_gather_sfa(self) -> bool:
-        """Select independent Gather and resident-only SFA explicitly."""
-        return self.attention_backend == "gather_sfa"
+        """KVIO and dual prefetch consume KV through Gather + resident SFA."""
+        return self.transfer_backend == "kvio" or self.attention_backend == "gather_sfa"
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_mock(cls, values):
+        fields = getattr(values, "kwargs", values)
+        if isinstance(fields, dict) and "kvio_mock" in fields:
+            raise ValueError("kvio_mock was removed; KVIO requires a real URMA endpoint")
+        return values
 
     @model_validator(mode="after")
     def _validate_values(self):
+        if self.transfer_backend == "kvio":
+            if not all((self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)):
+                raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
+            if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
+                raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
+            if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:
+                raise ValueError("Native KVIO initially requires prefetch disabled")
+            if self.lookup_backend != "turbo_lookup":
+                raise ValueError("KVIO currently requires lookup_backend='turbo_lookup'")
+            if self.keep_device_kv_cache:
+                raise ValueError("KVIO is a remote-KV transport; keep_device_kv_cache must stay false")
         if self.transfer_backend == "urma_fused":
             if self.attention_backend != "gather_sfa" or self.lookup_backend != "turbo_lookup":
                 raise ValueError("urma_fused requires gather_sfa and turbo_lookup")
@@ -1571,6 +1599,21 @@ class SparseKVOffloadConfig:
                 )
         elif self.transfer_backend == "urma_fused" and not self.keep_device_kv_cache:
             raise ValueError("urma_fused without device main KV requires SFA snapshot replay")
+
+        if self.transfer_backend == "kvio":
+            if get_ascend_device_type() != AscendDeviceType.A5:
+                raise ValueError("Native KVIO currently requires A5")
+            if vllm_config.parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+                raise ValueError("Native KVIO supports TP 1/2/4/8 topologies")
+            speculative = vllm_config.speculative_config
+            if speculative is not None and (
+                speculative.num_speculative_tokens != 3
+                or getattr(speculative, "method", None) not in ("deepseek_mtp", "mtp")
+            ):
+                raise ValueError("Native KVIO supports only eager MTP3 speculation")
+            extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+            if extra.get("transfer_backend") != "kvio":
+                raise ValueError("Native KVIO requires a matching native KVIO P/D connector")
 
         if self.attention_backend == "sfa_offload_opt" and not self.use_gather_sfa:
             if get_ascend_device_type() != AscendDeviceType.A3:
