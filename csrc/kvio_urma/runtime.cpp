@@ -35,6 +35,18 @@ static void check_call(int rc, const char* call) {
     throw std::runtime_error(std::string(call) + " rc=" + std::to_string(rc));
 }
 #define URMA_CALL(x) check_call((x), #x)
+/* Teardown must never bail out mid-way: every URMA_CALL that throws out of
+ * close() skips RaCtxDeinit/RaDeinit, and each skipped deinit leaks one
+ * device-side HCCP ctx on the aicpu — ctxs accumulate until the device
+ * mailbox wedges with ENOMEM (see DEV_NOTES_20261208_NIGHT.md §4.6/§4.6.1:
+ * mbx stats ~1774 pending events, post -16 EBUSY, chip-reset-only healing).
+ * All close()-path steps therefore log and continue. */
+static void teardown_call(int rc, const char* call) {
+  if (rc)
+    std::fprintf(stderr, "Native URMA teardown step %s rc=%d (continuing)\n",
+                 call, rc);
+}
+#define TEARDOWN_CALL(x) teardown_call((x), #x)
 // Exported by libra.so but only declared in the source tree's hccp_async.h,
 // which CANN 9.1 shipped headers omit.
 extern "C" int RaGetAsyncReqResult(void *reqHandle, int *reqResult);
@@ -97,62 +109,62 @@ struct NativeContext {
   // No destructor calls ACL after worker teardown. Explicit close is required.
   void close() {
     closing = true;
-    URMA_CALL(aclrtSynchronizeDevice());
+    TEARDOWN_CALL(aclrtSynchronizeDevice());
     for (auto& q : queues)
       if (q.qp) {
-        URMA_CALL(RaCtxQpDestroy(q.qp));
+        TEARDOWN_CALL(RaCtxQpDestroy(q.qp));
         q.qp = nullptr;
       }
     if (allocation_registry) allocation_registry->close();
     if (remote_mem) {
-      URMA_CALL(RaCtxRmemUnimport(ctx, remote_mem));
+      TEARDOWN_CALL(RaCtxRmemUnimport(ctx, remote_mem));
       remote_mem = nullptr;
     }
     if (remote_qp) {
-      URMA_CALL(RaCtxQpUnimport(ctx, remote_qp));
+      TEARDOWN_CALL(RaCtxQpUnimport(ctx, remote_qp));
       remote_qp = nullptr;
     }
     for (auto& q : queues) {
       if (q.rcq) {
-        URMA_CALL(RaCtxCqDestroy(ctx, q.rcq));
+        TEARDOWN_CALL(RaCtxCqDestroy(ctx, q.rcq));
         q.rcq = nullptr;
       }
       if (q.cq) {
-        URMA_CALL(RaCtxCqDestroy(ctx, q.cq));
+        TEARDOWN_CALL(RaCtxCqDestroy(ctx, q.cq));
         q.cq = nullptr;
       }
     }
     if (bin) {
-      URMA_CALL(rtDevBinaryUnRegister(bin));
+      TEARDOWN_CALL(rtDevBinaryUnRegister(bin));
       bin = nullptr;
     }
     for (auto& arg : args)
       if (arg) {
-        URMA_CALL(aclrtFree(arg));
+        TEARDOWN_CALL(aclrtFree(arg));
         arg = nullptr;
       }
     if (region_memory) {
-      URMA_CALL(aclrtFree(region_memory));
+      TEARDOWN_CALL(aclrtFree(region_memory));
       region_memory = nullptr;
     }
     if (queue_memory) {
-      URMA_CALL(aclrtFree(queue_memory));
+      TEARDOWN_CALL(aclrtFree(queue_memory));
       queue_memory = nullptr;
     }
     if (token) {
-      URMA_CALL(RaCtxTokenIdFree(ctx, token));
+      TEARDOWN_CALL(RaCtxTokenIdFree(ctx, token));
       token = nullptr;
     }
     if (ctx) {
-      URMA_CALL(RaCtxDeinit(ctx));
+      TEARDOWN_CALL(RaCtxDeinit(ctx));
       ctx = nullptr;
     }
     if (initialized) {
-      URMA_CALL(RaDeinit(&init));
+      TEARDOWN_CALL(RaDeinit(&init));
       initialized = false;
     }
     if (tsd) {
-      URMA_CALL(TsdProcessClose(device, child));
+      TEARDOWN_CALL(TsdProcessClose(device, child));
       tsd = false;
     }
   }

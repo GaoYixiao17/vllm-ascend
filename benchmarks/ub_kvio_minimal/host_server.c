@@ -2209,10 +2209,26 @@ teardown:
             g_conns[i].peer = NULL;
         }
     }
-    CHECK(urma_unregister_seg(mr) == 0); free(buf);
-    CHECK(urma_delete_jetty(jetty) == 0); CHECK(urma_delete_jfr(rq) == 0);
-    CHECK(urma_delete_jfc(cq) == 0); CHECK(urma_delete_context(ctx) == 0);
-    CHECK(urma_uninit() == 0); return 0;
+    /* Best-effort final teardown (2026-12-09): a CHECK here exit(2)s and
+     * skips every later step — one failing unregister_seg used to take
+     * delete_jetty/jfr/jfc, delete_context and urma_uninit down with it,
+     * exactly the mid-way bail-out that strands driver-side TP/ctx state
+     * (server-side analogue of the client HCCP ctx burn, see
+     * DEV_NOTES_20261208_NIGHT.md §4.6/§4.6.1). Log each failure, unwind. */
+    if (urma_unregister_seg(mr) != 0)
+        tlog("teardown: unregister_seg failed, continuing");
+    free(buf);
+    if (urma_delete_jetty(jetty) != 0)
+        tlog("teardown: delete_jetty failed, continuing");
+    if (urma_delete_jfr(rq) != 0)
+        tlog("teardown: delete_jfr failed, continuing");
+    if (urma_delete_jfc(cq) != 0)
+        tlog("teardown: delete_jfc failed, continuing");
+    if (urma_delete_context(ctx) != 0)
+        tlog("teardown: delete_context failed, continuing");
+    if (urma_uninit() != 0)
+        tlog("teardown: urma_uninit failed, continuing");
+    return 0;
 }
 
 /* The full data-plane descriptor answer, built from the exporter's setup
