@@ -17,6 +17,17 @@ constexpr uint32_t kCqShift = 12;  // log2(kRingDepth): CQE phase = bit2 ^ ci bi
 // 4096 stays at half the device limit on purpose.
 constexpr uint32_t kSqDepth = 4096;
 constexpr uint32_t kSqShift = 12;  // log2(kSqDepth)
+/* fix13 (SQ ring is 16384 basic blocks, not kSqDepth WQEs): NIDS-authoritative
+ * (ub_v2_resource.cpp:1862-1875, aiv_conn.cpp:77-78) — a QpCreate with
+ * sqDepth=4096 / sqebbNum=4096 gives the device an SQ ring of
+ * qpDepth * UDMA_MAX_SQE_BB_NUM(4) = 16384 basic blocks. WQE #4097 (one
+ * basic block each) goes to base-block slot 4096 in the SAME owner phase;
+ * wrapping the slot at 4096 with an owner flip is NIDS' documented
+ * "历史 4096 墙" mistake (ub_v2_resource.cpp:1871), and on this stack it earned
+ * WQE #4096 a deterministic LOCAL_ACCESS_ERR CQE (0x02020002, entryIdx=4096)
+ * even though the live slot-0 SQE was fully valid. */
+constexpr uint32_t kSqBbDepth = kSqDepth * 4;
+constexpr uint32_t kSqBbShift = 14;  // log2(kSqBbDepth)
 constexpr uint32_t kMaxWindow = 64;
 /* hcomm UbConnLite reference semantics (CANN pkg_inc ub_conn_lite.h): the
  * producer/consumer indices are u16 counters. sqeBbIdx in the SQE carries the

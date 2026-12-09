@@ -33,13 +33,13 @@ struct GatherWqeFields {
 };
 GATHER_INLINE GatherWqeFields gather_wqe_fields(const GatherPlaneView& plane, uint64_t slot, uint64_t source,
                                                 uint32_t sequence) {
-  /* Match the transfer<Logical> fix: sqeBbIdx carries the full 16-bit PI
-   * (hcomm u16 counter; never rewound at the SQ ring), while the owner bit
-   * flips per physical SQ ring wrap. The fused gather's old mod-4096 PI was
-   * the true source of the G>=15 -67072 (REM_UNSUPPORTED_REQ) at per-lane
-   * produced==kSqDepth: the rewound sqeBbIdx read as PI regression. */
+  /* fix13: sqeBbIdx carries the full 16-bit PI (hcomm u16 counter; never
+   * rewound at the SQ ring), while the owner bit flips once per 16384
+   * basic-block ring (kSqBbDepth = kSqDepth*4, NIDS ub_v2_resource.cpp:1871
+   * "历史 4096 墙根因": one basic block per WQE here, so the phase boundary
+   * is bit kSqBbShift, never bit 16 and never the 4096 wrap). */
   return {plane.local + slot * plane.width, plane.remote + source * plane.width,
-          (sequence & kPiMask) | (1u << 29) | ((1u ^ ((sequence >> 16) & 1u)) << 31), plane.width};
+          (sequence & kPiMask) | (1u << 29) | ((1u ^ ((sequence >> kSqBbShift) & 1u)) << 31), plane.width};
 }
 #undef GATHER_INLINE
 }  // namespace native_urma

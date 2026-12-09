@@ -137,14 +137,32 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       // fix5 (owner per 2^16 PI ring) still hit -67072 at G12; the hardware
       // indexes the SQ slot mod sqDepth and may key the slot owner on the
       // physical wrap rather than the 2^16 PI wrap.
-      /* fix8 probe: r4=0x06000002 re-read per umdk map[HW][SUB] (NIDS
-       * 0804/UB_CQE_LOC_ACCESS_ERR_ANALYSIS.md §1.3): main status 0x06 + sub
-       * 0x00 = UDMA_JETTY_WORK_REQUEST_FLUSH (WR flush), NOT the URMA enum 6
-       * REM_UNSUPPORTED_REQ_ERR. The hardware flushed some WQEs right after
-       * the SQ second ring starts — a classic invalid-WQE flush. fix6 flips
-       * owner at every 4096 ring; probe owner held constant across the wrap
-       * to test whether the flip itself is what the hardware rejects. */
-      r.owner = 1;
+      /* fix10: owner flips per physical SQ ring, NIDS-authoritative
+       * (udma_ops_real_impl.hpp: owner = (curHead & depth) == 0 ? 1 : 0).
+       * Verified against the actually-deployed kernel (12-10: the e2e loads
+       * the CONTAINER's ~/kvio-build, not the host's — every prior fix6/7/8
+       * A/B run silently executed the stale fix5 binary): with owner held
+       * constant (=1, fix8) the first second-ring WQE (#4096, slot 0) gets a
+       * LOCAL_ACCESS_ERR CQE (r4=0x02020002, entryIdx=4096) — the slot-reuse
+       * polarity check fails. errorSuspend=0 (fix9) kept the error from
+       * cascading into a WR flush, so the drain itself now completes across
+       * the wrap (produced=consumed=retired=4213). */
+      /* fix13: the SQ ring is kSqBbDepth = kSqDepth*4 = 16384 basic blocks
+       * (NIDS ub_v2_resource.cpp:1871 "历史 4096 墙根因" — with QpCreate
+       * sqDepth=4096 the 4097th WQE belongs at base-block slot 4096 in the
+       * SAME owner phase). fix10's per-4096 flip made WQE #4096 rewind to
+       * slot 0 with a flipped owner and take LOCAL_ACCESS_ERR. */
+      r.owner = (produced & kSqBbDepth) == 0 ? 1 : 0;
+      /* fix12: sqeBbIdx = the untruncated 16-bit PI (hcomm UbConnLite
+       * reference, CANN pkg_inc ub_conn_lite.h: the producer index is a u16
+       * counter and sqeBbIdx carries it; owner flips once per full 2^16 PI
+       * ring). This contradicts NIDS' AIV path (hard-coded 0) — but with
+       * sqeBbIdx=0 deployed, WQE #4096 (first second-SQ-ring WQE, slot 0)
+       * deterministically returns LOCAL_ACCESS_ERR (v4 snapshot: the live
+       * slot-0 WQE is fully valid), so the hardware DOES look at this field
+       * at the wrap. 16-bit PI never rewinds before 65536, so this matches
+       * the pre-wrap behavior for every WQE tested so far. */
+      r.pi = produced & kPiMask;
       const Wqe w = encode(r);
       // Stage contiguous SQEs in UB and publish once per window.
       for (unsigned k = 0; k < 16; ++k)
@@ -159,8 +177,10 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
     }
     if (!posted) break;
     PipeBarrier<PIPE_ALL>();
-    const uint32_t first = (produced - posted) & (kSqDepth - 1);
-    const uint32_t head = posted < kSqDepth - first ? posted : kSqDepth - first;
+    // fix13: SQ slots are indexed modulo kSqBbDepth (16384 basic blocks), not
+    // kSqDepth — see the fix13 note above the owner computation.
+    const uint32_t first = (produced - posted) & (kSqBbDepth - 1);
+    const uint32_t head = posted < kSqBbDepth - first ? posted : kSqBbDepth - first;
     GlobalTensor<uint32_t> sq;
     sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(q->sq + uint64_t(first) * 64), head * 16);
     DataCopy(sq, sqe, head * 16);
@@ -170,21 +190,13 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
     }
     // SQ writes must finish before the producer doorbell is visible.
     PipeBarrier<PIPE_ALL>();
-    /* Diagnostic archive (12-10): once the SQ enters its second ring, copy
-     * each posted window's SQEs (64B each) into p->offsets (host-readable
-     * after the round; offsets/lengths are consumed before launch) and each
-     * drained batch of CQEs into p->lengths, capped at 512 entries each. */
-    if (produced > kSqDepth && p->read) {
-      const uint32_t rel = (produced - posted - kSqDepth) >> 4;
-      auto asq = reinterpret_cast<__gm__ uint32_t*>(p->offsets);
-      q->reserved[6] |= (1u << 28);  // archived-flag probe
-      if (rel < 32) {
-        GlobalTensor<uint32_t> dst;
-        dst.SetGlobalBuffer(asq + uint64_t(rel) * 256, posted * 16);
-        DataCopy(dst, sqe, posted * 16);
-        PipeBarrier<PIPE_ALL>();
-      }
-    }
+    /* fix11 (12-10): the 12-10 diagnostic archive mirrored SQEs/CQEs into
+     * p->offsets/p->lengths — on the physical path those arrays are the live
+     * descriptor inputs, so the archive was removed. Re-testing without it
+     * reproduced the SAME LOCAL_ACCESS_ERR at WQE #4096, so the archive was
+     * NOT the root cause (superseded by fix13: the 4096 slot wrap + owner
+     * flip itself); the removal stays because the archive genuinely could
+     * poison live descriptors. r4/r5/r6 counter latches stay. */
     /* fix7 (NIDS cross-check): NIDS' AIV-direct path (NIDS include/device/
      * udma_ops_real_impl.hpp:326) rings the SQ doorbell with the FULL 32-bit
      * curHead, never a 16-bit mask — the hardware PI is the unmasked value. */
@@ -205,34 +217,40 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
           reinterpret_cast<__gm__ uint32_t*>(q->cq + uint64_t(first) * 64), fetch * 16);
       DataCopy(cqe, cq, fetch * 16);
       PipeBarrier<PIPE_ALL>();
-      if (produced > kSqDepth && p->read) {
-        const uint32_t wrel = (consumed >> 4) - (kSqDepth >> 4);
-        auto acq = reinterpret_cast<__gm__ uint32_t*>(p->lengths);
-        if (wrel < 32) {
-          GlobalTensor<uint32_t> dst;
-          dst.SetGlobalBuffer(acq + uint64_t(wrel) * 256, fetch * 16);
-          DataCopy(dst, cqe, fetch * 16);
-          PipeBarrier<PIPE_ALL>();
-        }
-      }
       uint32_t ready = 0;
       for (; ready < fetch; ++ready) {
         const uint32_t dw0 = cqe.GetValue(ready * 16);
         if (!complete(dw0, consumed & kPiMask, kCqShift)) break;
         if (status(dw0) || substatus(dw0)) {
-          /* Diagnostic probe v2 (12-10): do NOT poison on status CQEs. r4
-           * keeps the last status dw0; r5 low16 latches the FIRST flush
-           * consumer position (count proved variable: 5 with aivs=1, 15 with
-           * 8 lanes — position matters more than count), r5 high16 keeps the
-           * CQE word1 upper half, r6 keeps the LAST status consumer. */
+          /* Diagnostic probe v4 (12-10): on the FIRST CQE error, hard-stop
+           * this launch and snapshot the full 16-word error CQE plus the
+           * LIVE 16 words of the SQ slot the hardware fingered (CQE DW1
+           * entryIdx = the WQE's 16-bit bb counter; slot = entryIdx &
+           * (kSqDepth-1)). Written into p->offsets as 40 uint32 words:
+           * [0..15] CQE, [16..31] SQ slot, [32] entryIdx, [33] produced,
+           * [34] consumed, [35] posted-window first WQE. Descriptor
+           * consumption ends here (early return), so reusing the offsets
+           * array as the snapshot target is safe. */
+          const uint32_t w1 = cqe.GetValue(ready * 16 + 1);
           q->reserved[4] = dw0;
-          // r5 = FULL CQE word1 of the FIRST flush: low16 = entryIdx (the
-          // hardware-written WQE sequence — NIDS diag notes entryIdx is the
-          // 16-bit WQE bb count, the authoritative identity of the flushed
-          // WQE), high16 = localNumL (firmware global counter).
-          if (!(q->reserved[5] & 0xffffu) || !q->reserved[5])
-            q->reserved[5] = cqe.GetValue(ready * 16 + 1);
+          q->reserved[5] = w1;
           q->reserved[6] = 0x05000000 | consumed;
+          auto snap = reinterpret_cast<__gm__ uint32_t*>(p->offsets);
+          for (unsigned k = 0; k < 16; ++k)
+            st_dev(cqe.GetValue(ready * 16 + k), snap + k, 0);
+          auto wqgm = reinterpret_cast<__gm__ uint32_t*>(
+              q->sq + uint64_t(w1 & (kSqBbDepth - 1)) * 64);
+          for (unsigned k = 0; k < 16; ++k)
+            st_dev(ld_dev(wqgm + k, 0), snap + 16 + k, 0);
+          st_dev(w1, snap + 32, 0);
+          st_dev(produced, snap + 33, 0);
+          st_dev(consumed, snap + 34, 0);
+          st_dev(produced - posted, snap + 35, 0);
+          q->sequence = produced;
+          q->reserved[kCqConsumer] = consumed;
+          q->reserved[kSqRetired] = produced;
+          flush(reinterpret_cast<__gm__ uint32_t*>(q));
+          return;
         }
         // Retire the consumed CQE's phase bit before the slot can be
         // re-consumed. The hardware phase repeats every 2*kRingDepth

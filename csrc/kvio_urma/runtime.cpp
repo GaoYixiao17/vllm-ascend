@@ -261,8 +261,13 @@ struct NativeContext {
     qa.ub.tokenValue = 4242;
     qa.ub.rnrRetry = 7;
     qa.ub.flag.bs.shareJfr = 1;
-    qa.ub.jfsFlag.bs.errorSuspend = 1;
-    qa.ub.jfsFlag.bs.outorderComp = 0;
+    /* fix9 (SQ-4096-wrap flush): NIDS production AIV stack sets
+     * jfsFlag.value=2 -> outorderComp=1, errorSuspend=0 (ub_v2_resource.cpp:1791).
+     * errorSuspend=1 makes the firmware suspend the JFS and flush every
+     * in-flight WQE (CQE status 0x06 WR_FLUSH) once any error condition trips
+     * at the wrap; error-continue keeps the remaining WQEs executing. */
+    qa.ub.jfsFlag.bs.errorSuspend = 0;
+    qa.ub.jfsFlag.bs.outorderComp = 1;
     qa.ub.extMode.sqebbNum = kSqDepth;
     qa.ub.priority = select_priority(MAX_PRIORITY_CNT, kind, [&](unsigned i) {
       return kind == TransportKind::kRtp ? caps.ub.priorityInfo[i].tpType.bs.rtp
@@ -879,6 +884,25 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
                      q.reserved[kQueueError], q.reserved[kPendingCq],
                      q.reserved[4], q.reserved[5], q.reserved[6]);
         if (read == 1 && !lane && p.offsets && p.lengths) {
+          /* v4 error snapshot (12-10): when the kernel stopped on a CQE error
+           * it stored [0..15]=error CQE words, [16..31]=live SQ slot words,
+           * [32]=entryIdx, [33]=produced, [34]=consumed, [35]=window first
+           * WQE into p->offsets. Print it before the (now inert) archive. */
+          if (q.reserved[4]) {
+            std::vector<uint32_t> snap(48);
+            URMA_CALL(aclrtMemcpy(snap.data(), snap.size() * 4,
+                                  reinterpret_cast<void*>(p.offsets), snap.size() * 4,
+                                  ACL_MEMCPY_DEVICE_TO_HOST));
+            std::fprintf(stderr, "KVIO_ERR_SNAP cqe:");
+            for (unsigned i = 0; i < 16; ++i)
+              std::fprintf(stderr, " %08x", snap[i]);
+            std::fprintf(stderr, "\nKVIO_ERR_SNAP sqe:");
+            for (unsigned i = 0; i < 16; ++i)
+              std::fprintf(stderr, " %08x", snap[16 + i]);
+            std::fprintf(stderr,
+                         "\nKVIO_ERR_SNAP entry=%u produced=%u consumed=%u win_first=%u\n",
+                         snap[32], snap[33], snap[34], snap[35]);
+          }
           std::fprintf(stderr, "KVIO_ARCHIVE addr offsets=%llx lengths=%llx\n",
                        (unsigned long long)p.offsets, (unsigned long long)p.lengths);
           /* Diagnostic archive dump (12-10): once the SQ wraps to its second

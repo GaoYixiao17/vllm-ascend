@@ -186,8 +186,10 @@ class UrmaGather {
       const uint32_t i = checkpoint_index(ordinal, pending, p->completion_interval);
       sqe.SetValue(i * 16, sqe.GetValue(i * 16) | flags);
     }
-    const uint32_t first = produced & (kSqDepth - 1);
-    const uint32_t head = pending < kSqDepth - first ? pending : kSqDepth - first;
+    // fix13: SQ slots are indexed modulo the 16384-basic-block ring
+    // (kSqBbDepth = kSqDepth*4), not mod kSqDepth — see transport.hpp.
+    const uint32_t first = produced & (kSqBbDepth - 1);
+    const uint32_t head = pending < kSqBbDepth - first ? pending : kSqBbDepth - first;
     GlobalTensor<uint32_t> gm;
     gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(q->sq + uint64_t(first) * 64), head * 16);
     PipeBarrier<PIPE_ALL>();
@@ -200,7 +202,10 @@ class UrmaGather {
     produced += pending;
     cqPending += signals;
     pending = 0;
-    st_dev(produced & kPiMask, reinterpret_cast<__gm__ uint32_t*>(q->sq_db), 0);
+    // fix13: ring the SQ doorbell with the FULL 32-bit curHead (NIDS
+    // udma_ops_real_impl.hpp:326), never a 16-bit mask — the hardware PI is
+    // the unmasked value and the 16-bit mask rewound it every 65536.
+    st_dev(produced, reinterpret_cast<__gm__ uint32_t*>(q->sq_db), 0);
     Save();
   }
 
