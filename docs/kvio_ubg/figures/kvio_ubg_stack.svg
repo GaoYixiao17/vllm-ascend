@@ -1,92 +1,89 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="980" viewBox="0 0 1280 980" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1100" viewBox="0 0 1500 1100" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
     </marker>
-    <marker id="arrowB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1a5fb4"/>
-    </marker>
-    <marker id="arrowG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#1e8e3e"/>
     </marker>
+    <marker id="arB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1a5fb4"/>
+    </marker>
   </defs>
-  <rect x="0" y="0" width="1280" height="980" fill="#ffffff"/>
-  <text x="640" y="30" text-anchor="middle" font-size="22" font-weight="bold" fill="#111">KVIO UB-G — NPU → ASU 直通单跳(对比 MFlashKV 的两跳中转)</text>
-  <text x="640" y="52" text-anchor="middle" font-size="13" fill="#666">数据面: NPU/HBM 由 UB-G 直接单边读写 ASU 远端段, 无本地 DRAM 中转 · CPU 零参与</text>
+  <rect x="0" y="0" width="1500" height="1100" fill="#ffffff"/>
+  <text x="750" y="34" text-anchor="middle" font-size="24" font-weight="bold" fill="#111">KVIO UB-G — NPU/HBM → ASU 一跳直通 · 数据流图</text>
+  <text x="750" y="60" text-anchor="middle" font-size="14" fill="#666">读路径: 单边 URMA 直达, 无本地 DRAM 中转 · CPU 零参与(对比 MFlashKV 两跳)</text>
 
-  <!-- ============ 层 1: NPU 侧 ============ -->
-  <rect x="30" y="78" width="1220" height="270" rx="10" fill="#eef4fb" stroke="#4a7ab5" stroke-width="1.6"/>
-  <text x="46" y="100" font-size="15" font-weight="bold" fill="#2c5f8a">NPU 侧 (AIV · 传输与缓存一致性全在设备码)</text>
+  <!-- ============ 泳道标题 ============ -->
+  <rect x="70" y="82" width="400" height="26" rx="5" fill="#eef4fb" stroke="#4a7ab5"/>
+  <text x="270" y="100" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#2c5f8a">NPU 侧 (发起)</text>
+  <rect x="520" y="82" width="320" height="26" rx="5" fill="#eafaf1" stroke="#1e8e3e"/>
+  <text x="680" y="100" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#14522a">UB-G 传输</text>
+  <rect x="890" y="82" width="400" height="26" rx="5" fill="#fdf0f0" stroke="#b54a4a"/>
+  <text x="1090" y="100" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#8a2c2c">ASU (远端)</text>
 
-  <rect x="56" y="114" width="1180" height="110" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
-  <text x="646" y="138" text-anchor="middle" font-size="14" font-weight="bold" fill="#1a3d5c">UB-G 直通引擎 (AIV, NPU/HBM)</text>
-  <text x="646" y="160" text-anchor="middle" font-size="11.5" fill="#333">手写 UDMA WQE 单边读写 · st_dev 敲门铃 · 轮询 CQ checkpoint · 有序 fenced</text>
-  <text x="646" y="180" text-anchor="middle" font-size="11.5" fill="#333">缓存一致性: DataCopy/barrier + flush (设备码管理, CPU 不碰数据)</text>
-  <text x="646" y="200" text-anchor="middle" font-size="11" fill="#888">跨主机单边 URMA — 与 MFlashKV 的 AIV 驱动 UDMA 是同一原语, 对端不同</text>
-  <text x="646" y="216" text-anchor="middle" font-size="11" fill="#888">错误族: 粘滞错误位 + 失败批次不下发 (不会把坏数据当成功)</text>
+  <!-- ============ 行1 实体 ============ -->
+  <rect x="70" y="120" width="400" height="100" rx="10" fill="#ffffff" stroke="#4a7ab5" stroke-width="2"/>
+  <text x="270" y="152" text-anchor="middle" font-size="15" font-weight="bold" fill="#1a3d5c">AIV 核 (UB-G 直通引擎)</text>
+  <text x="270" y="174" text-anchor="middle" font-size="11.5" fill="#333">手写 UDMA WQE · st_dev 敲门铃</text>
+  <text x="270" y="194" text-anchor="middle" font-size="11" fill="#555">缓存一致性由设备码管理</text>
+  <rect x="520" y="120" width="320" height="100" rx="10" fill="#ffffff" stroke="#1e8e3e" stroke-width="2"/>
+  <text x="680" y="152" text-anchor="middle" font-size="15" font-weight="bold" fill="#14522a">跨主机 URMA 链路</text>
+  <text x="680" y="174" text-anchor="middle" font-size="11.5" fill="#333">单边 READ / WRITE</text>
+  <text x="680" y="194" text-anchor="middle" font-size="11" fill="#555">地址/密钥来自 DESC 握手</text>
+  <rect x="890" y="120" width="400" height="100" rx="10" fill="#ffffff" stroke="#b54a4a" stroke-width="2"/>
+  <text x="1090" y="152" text-anchor="middle" font-size="15" font-weight="bold" fill="#5c1a1a">ASU 远端段</text>
+  <text x="1090" y="174" text-anchor="middle" font-size="11.5" fill="#333">URMA 注册段, AIV 直接读写</text>
+  <text x="1090" y="194" text-anchor="middle" font-size="11" fill="#555">(内存/介质形态不标注)</text>
 
-  <rect x="56" y="240" width="1180" height="94" rx="8" fill="#fdf6e3" stroke="#b58900" stroke-dasharray="5,3"/>
-  <text x="70" y="262" font-size="12.5" font-weight="bold" fill="#7a6000">本端队列 (NPU/HBM):</text>
-  <text x="70" y="284" font-size="11.5" fill="#444">SQ/CQ/门铃 + 挂起/退役计数 + 错误位 (粘滞) · checkpoint 间隔可配</text>
-  <text x="70" y="306" font-size="11.5" fill="#444">WQE 指向 ASU 远端段地址 — 地址由握手 DESC 行线上带来, 无本地配置文件</text>
+  <!-- ============ 行2 实体 ============ -->
+  <rect x="70" y="290" width="400" height="100" rx="10" fill="#fdf6e3" stroke="#b58900" stroke-width="2"/>
+  <text x="270" y="318" text-anchor="middle" font-size="14" font-weight="bold" fill="#7a6000">本端队列 (NPU/HBM)</text>
+  <text x="270" y="340" text-anchor="middle" font-size="11.5" fill="#333">SQ · CQ · 门铃 · 挂起/退役计数</text>
+  <text x="270" y="360" text-anchor="middle" font-size="11" fill="#555">checkpoint 间隔可配 · 错误位粘滞</text>
+  <rect x="520" y="290" width="320" height="100" rx="10" fill="#ffffff" stroke="#888" stroke-width="2"/>
+  <text x="680" y="318" text-anchor="middle" font-size="14" font-weight="bold" fill="#444">WQE 指向</text>
+  <text x="680" y="340" text-anchor="middle" font-size="11.5" fill="#333">16 字: control + 远端地址</text>
+  <text x="680" y="360" text-anchor="middle" font-size="11" fill="#555">+ 长度 + 本地地址</text>
 
-  <!-- ============ 层 2: NPU 侧 CPU 控制面 ============ -->
-  <rect x="30" y="368" width="1220" height="110" rx="10" fill="#f0f7f0" stroke="#3a7d44" stroke-width="1.6"/>
-  <text x="46" y="390" font-size="15" font-weight="bold" fill="#2c5f2c">NPU 侧 CPU (仅控制面, 不碰数据)</text>
-  <rect x="56" y="402" width="1180" height="66" rx="8" fill="#ffffff" stroke="#3a7d44"/>
-  <text x="646" y="424" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#1f3d1f">建链/握手/拆链 (runtime 控制面)</text>
-  <text x="646" y="444" text-anchor="middle" font-size="11.5" fill="#333">HELLO 协商 → NDESC 自报 → DESC 收远端地址/密钥 → IMPORT → 数据面 → TEARDOWN → TD_ACK</text>
-  <text x="646" y="460" text-anchor="middle" font-size="11" fill="#555">协作拆链红线: 收到 ACK 才销毁 · 失败不硬拆 · 中途不撤退</text>
+  <!-- ============ 箭头: 读请求下发 ============ -->
+  <path d="M 270 220 L 270 290" stroke="#1a5fb4" stroke-width="2.6" fill="none" marker-end="url(#arB)"/>
+  <rect x="80" y="246" width="380" height="26" rx="6" fill="#eef4fb" stroke="#1a5fb4"/>
+  <text x="270" y="264" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1a5fb4">① 组读 WQE (K/V 远端地址) → 写本端 SQ</text>
+  <path d="M 470 340 L 520 340" stroke="#1a5fb4" stroke-width="2.6" fill="none" marker-end="url(#arB)"/>
+  <rect x="400" y="356" width="150" height="26" rx="6" fill="#eef4fb" stroke="#1a5fb4"/>
+  <text x="475" y="374" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1a5fb4">② st_dev 敲门铃</text>
+  <path d="M 840 170 L 890 170" stroke="#1e8e3e" stroke-width="3" fill="none" marker-end="url(#arG)"/>
+  <rect x="812" y="186" width="170" height="26" rx="6" fill="#eafaf1" stroke="#1e8e3e"/>
+  <text x="897" y="204" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#14522a">③ 单边 READ 直达</text>
 
-  <!-- ============ 层 3: ASU ============ -->
-  <rect x="30" y="498" width="1220" height="150" rx="10" fill="#fdf0f0" stroke="#b54a4a" stroke-width="1.6"/>
-  <text x="46" y="520" font-size="15" font-weight="bold" fill="#8a2c2c">ASU (远端, 跨主机)</text>
-  <rect x="56" y="532" width="580" height="104" rx="8" fill="#ffffff" stroke="#b54a4a"/>
-  <text x="346" y="554" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#5c1a1a">控制面 (host_server)</text>
-  <text x="346" y="574" text-anchor="middle" font-size="11.5" fill="#333">HELLO 1 · NDESC · DESC (eid/jetty/qp_key/mem_key/addr/cap)</text>
-  <text x="346" y="594" text-anchor="middle" font-size="11.5" fill="#333">TEARDOWN → TD_ACK / ERR (不假 ack)</text>
-  <text x="346" y="614" text-anchor="middle" font-size="11" fill="#555">TP 查询与缓存 · P-image 快照</text>
-  <rect x="656" y="532" width="580" height="104" rx="8" fill="#ffffff" stroke="#b54a4a"/>
-  <text x="946" y="554" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#5c1a1a">数据面 (URMA 注册段)</text>
-  <text x="946" y="576" text-anchor="middle" font-size="11.5" fill="#333">AIV 单边 READ/WRITE 直达远端段</text>
-  <text x="946" y="596" text-anchor="middle" font-size="11.5" fill="#333">ASU 侧 CPU 全旁路 (DMA 直达)</text>
-  <text x="946" y="616" text-anchor="middle" font-size="11" fill="#555">(具体内存/介质形态不标注)</text>
+  <!-- ============ 箭头: 完成/数据上行 ============ -->
+  <path d="M 1090 220 L 1090 290 L 470 290 L 470 260" stroke="#1e8e3e" stroke-width="3" fill="none" marker-end="url(#arG)"/>
+  <rect x="700" y="240" width="340" height="26" rx="6" fill="#eafaf1" stroke="#1e8e3e"/>
+  <text x="870" y="258" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#14522a">④ 数据直达 NPU/HBM (无中间拷贝)</text>
+  <path d="M 270 390 L 270 440" stroke="#444" stroke-width="2.2" fill="none" marker-end="url(#ar)"/>
+  <rect x="120" y="414" width="300" height="26" rx="6" fill="#f5f5f5" stroke="#444"/>
+  <text x="270" y="432" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#444">⑤ AIV 轮询 CQ checkpoint · 核对</text>
 
-  <!-- ============ 一跳直通条 ============ -->
-  <rect x="30" y="668" width="1220" height="150" rx="10" fill="#eafaf1" stroke="#1e8e3e" stroke-width="1.6"/>
-  <text x="46" y="690" font-size="14" font-weight="bold" fill="#14522a">数据面一跳直通 (读路径):</text>
-  <rect x="56" y="706" width="340" height="96" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
-  <text x="226" y="728" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#1a3d5c">NPU / HBM</text>
-  <text x="226" y="748" text-anchor="middle" font-size="11" fill="#333">UB-G 直通引擎发起</text>
-  <text x="226" y="766" text-anchor="middle" font-size="10.5" fill="#555">(AIV 在设备码里发单边 WQE)</text>
-  <text x="226" y="786" text-anchor="middle" font-size="10.5" fill="#555">无本地 DRAM 中转</text>
-  <path d="M 396 754 L 474 754" stroke="#1e8e3e" stroke-width="2.6" fill="none" marker-end="url(#arrowG)"/>
-  <text x="435" y="742" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#1e8e3e">跳1 = 全程</text>
-  <rect x="476" y="706" width="360" height="96" rx="8" fill="#ffffff" stroke="#1e8e3e"/>
-  <text x="656" y="728" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#14522a">UB-G 单边 URMA</text>
-  <text x="656" y="748" text-anchor="middle" font-size="11" fill="#333">跨主机 · 单边 READ/WRITE</text>
-  <text x="656" y="766" text-anchor="middle" font-size="10.5" fill="#555">CPU 零参与 · 无中间拷贝</text>
-  <text x="656" y="786" text-anchor="middle" font-size="10.5" fill="#555">地址来自 DESC 线上握手</text>
-  <path d="M 836 754 L 914 754" stroke="#1e8e3e" stroke-width="2.6" fill="none" marker-end="url(#arrowG)"/>
-  <text x="875" y="742" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#1e8e3e">直达</text>
-  <rect x="916" y="706" width="320" height="96" rx="8" fill="#ffffff" stroke="#b54a4a"/>
-  <text x="1076" y="728" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#5c1a1a">ASU (远端段)</text>
-  <text x="1076" y="748" text-anchor="middle" font-size="11" fill="#333">URMA 注册段, AIV 直接读写</text>
-  <text x="1076" y="766" text-anchor="middle" font-size="10.5" fill="#555">(不标注内存/介质形态)</text>
-  <text x="1076" y="786" text-anchor="middle" font-size="10.5" fill="#555">无第二跳</text>
+  <!-- ============ 一跳直通条 (箭头式, 非独立框) ============ -->
+  <path d="M 270 470 L 270 540 L 1090 540 L 1090 500" stroke="#1e8e3e" stroke-width="3.4" fill="none" marker-end="url(#arG)"/>
+  <rect x="520" y="512" width="480" height="34" rx="7" fill="#eafaf1" stroke="#1e8e3e"/>
+  <text x="760" y="533" text-anchor="middle" font-size="13" font-weight="bold" fill="#14522a">全程一跳: NPU/HBM → ASU, 无本地 DRAM 中转</text>
 
-  <!-- 数据流/控制流箭头 -->
-  <path d="M 646 224 L 646 368" stroke="#1a5fb4" stroke-width="2.4" fill="none" marker-end="url(#arrowB)"/>
-  <text x="656" y="300" font-size="11.5" fill="#1a5fb4">控制面/参数装载</text>
+  <!-- ============ 行3: 控制面 (握手) ============ -->
+  <rect x="70" y="600" width="1240" height="110" rx="10" fill="#f5f5f5" stroke="#ccc"/>
+  <text x="90" y="626" font-size="13" font-weight="bold" fill="#333">控制面 (握手, 与数据面正交):</text>
+  <rect x="90" y="640" width="1180" height="56" rx="8" fill="#ffffff" stroke="#aaa"/>
+  <text x="680" y="662" text-anchor="middle" font-size="12" fill="#333">HELLO 协商 → NDESC 自报 EID → DESC 收地址/密钥 → IMPORT → 数据面 → TEARDOWN → TD_ACK</text>
+  <text x="680" y="684" text-anchor="middle" font-size="11" fill="#555">协作拆链红线: 收到 ACK 才销毁 · 失败不硬拆 · 中途不撤退 (对照 MFlashKV kProcessExitRequired)</text>
 
-  <path d="M 226 352 L 226 400 L 1076 400 L 1076 498" stroke="#1e8e3e" stroke-width="2.4" fill="none" marker-end="url(#arrowG)"/>
-  <text x="620" y="452" font-size="11.5" fill="#1e8e3e">数据面: AIV 单边直达 ASU (跨主机 URMA)</text>
+  <!-- ============ 底部说明 ============ -->
+  <rect x="70" y="740" width="1240" height="130" rx="10" fill="#fafafa" stroke="#ccc"/>
+  <text x="90" y="768" font-size="13" font-weight="bold" fill="#333">要点</text>
+  <text x="90" y="792" font-size="12" fill="#333">· 数据面: AIV 在设备码里手写 WQE 单边 READ ASU 远端段, 数据直达 NPU/HBM — 一跳, 无 DRAM 中转</text>
+  <text x="90" y="816" font-size="12" fill="#333">· 完成: AIV 轮询 CQ checkpoint, 失败批次不下发 (粘滞错误位), ready 下毒防误用</text>
+  <text x="90" y="840" font-size="12" fill="#333">· 对比 MFlashKV: 他们 NVMe →(跳1 DMA)→ CPU DRAM 数据槽 →(跳2 UDMA READ)→ NPU, 两跳; 我们一跳直达</text>
+  <text x="90" y="864" font-size="12" fill="#333">· 地址/密钥全部由 DESC 握手线上携带, 无需本地配置文件 (endpoint yaml 只是快照/桥接)</text>
 
-  <path d="M 346 636 L 346 668" stroke="#2c3e50" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-  <text x="356" y="656" font-size="11" fill="#2c3e50">握手/控制线 (TCP / RaSocket)</text>
-
-  <text x="640" y="850" text-anchor="middle" font-size="12" fill="#444">对比 MFlashKV: 他们 NVMe →(跳1: NVMe DMA)→ CPU DRAM 数据槽 →(跳2: AIV UDMA READ)→ NPU, 两跳;</text>
-  <text x="640" y="874" text-anchor="middle" font-size="12" fill="#444">我们 NPU/HBM →(UB-G 单边 URMA)→ ASU 远端段, 一跳直通, 无本地 DRAM 中转。</text>
-  <text x="640" y="898" text-anchor="middle" font-size="12" fill="#444">地址/密钥全部由 DESC 握手线上携带, 无需本地配置文件 (endpoint yaml 只是快照/桥接)。</text>
-  <text x="640" y="922" text-anchor="middle" font-size="12" fill="#444">错误处理: 粘滞错误位 + 失败批次不下发; 协作拆链 (TD_ACK) 保证不销毁未确认的对端。</text>
+  <text x="750" y="920" text-anchor="middle" font-size="13" fill="#888">错误族: 配置 · 窗口 · 卡死 · 序号 · 远端错 (粘滞) — 全部由设备码捕获, 不污染上行</text>
 </svg>
