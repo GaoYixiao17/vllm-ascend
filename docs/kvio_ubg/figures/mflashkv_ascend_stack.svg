@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="860" viewBox="0 0 1280 860" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/>
+    </marker>
+    <marker id="arrowR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c0392b"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="860" fill="#ffffff"/>
+  <text x="640" y="30" text-anchor="middle" font-size="22" font-weight="bold" fill="#111">MFlashKV Ascend — AIV 驱动本地 NVMe 队列 · 协议栈与数据流</text>
+  <text x="640" y="52" text-anchor="middle" font-size="13" fill="#666">MiniMax-AI/MFlashKV @ d9abc9d · 对端 = Linux 内核模块接管的本机 NVMe 控制器</text>
+
+  <!-- ============ 层 1: AIV 设备侧 ============ -->
+  <rect x="30" y="78" width="1220" height="268" rx="10" fill="#eef4fb" stroke="#4a7ab5" stroke-width="1.6"/>
+  <text x="46" y="100" font-size="15" font-weight="bold" fill="#2c5f8a">AIV 设备侧 (Ascend 950 · bisheng 编译 · __aicore__)</text>
+
+  <!-- 三个内核 -->
+  <rect x="56" y="116" width="300" height="110" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
+  <text x="206" y="140" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a3d5c">udma_submit_kernel</text>
+  <text x="206" y="160" text-anchor="middle" font-size="11.5" fill="#333">protocol::submit → publish</text>
+  <text x="206" y="176" text-anchor="middle" font-size="11" fill="#555">queue_protocol.hpp:130-144 / 25-63</text>
+  <text x="206" y="196" text-anchor="middle" font-size="11" fill="#555">填 NVMe Command → 先传写载荷</text>
+  <text x="206" y="212" text-anchor="middle" font-size="11" fill="#555">→ 写 SQ → 读回排序 → 敲门铃</text>
+
+  <rect x="376" y="116" width="300" height="110" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
+  <text x="526" y="140" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a3d5c">udma_finish_kernel</text>
+  <text x="526" y="160" text-anchor="middle" font-size="11.5" fill="#333">protocol::finish → retire</text>
+  <text x="526" y="176" text-anchor="middle" font-size="11" fill="#555">queue_protocol.hpp:147-160 / 66-127</text>
+  <text x="526" y="196" text-anchor="middle" font-size="11" fill="#555">读 CQ 前缀 → phase/qid/slot 校验</text>
+  <text x="526" y="212" text-anchor="middle" font-size="11" fill="#555">→ 收 ready 页 → 补波 → CQ 门铃</text>
+
+  <rect x="696" y="116" width="540" height="110" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
+  <text x="966" y="140" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1a3d5c">UdmaTransfers — 传输驱动 (queue_udma.cpp:11-111)</text>
+  <text x="966" y="162" text-anchor="middle" font-size="11.5" fill="#333">手写 64B WQE · 8 字: dw0 flags / dw1 op(3写 6读) / dw2 tpn / tid / eid×2 / token / 远端地址 / 长度 / 本地地址</text>
+  <text x="966" y="182" text-anchor="middle" font-size="11.5" fill="#333">st_dev 敲 SQ/CQ 门铃 · 轮询 CQE 相位位 ((word&gt;&gt;2)&amp;1) · retry≤1e6</text>
+  <text x="966" y="202" text-anchor="middle" font-size="11.5" fill="#333">dcci_cachelines 写前清 · dcci_entire_cache 批量读后丢弃 (queue_udma.cpp:64/93-96)</text>
+  <text x="966" y="222" text-anchor="middle" font-size="11" fill="#888">"一个 AIV 独占一条链路 publication→retirement" (queue_udma.cpp:10)</text>
+
+  <!-- AIV 内部: 本端队列 -->
+  <rect x="56" y="244" width="1180" height="88" rx="8" fill="#fdf6e3" stroke="#b58900" stroke-dasharray="5,3"/>
+  <text x="70" y="266" font-size="12.5" font-weight="bold" fill="#7a6000">本端 UDMA 队列 (NPU GM):</text>
+  <text x="70" y="288" font-size="11.5" fill="#444">SQ 64B×depth · CQ 64B×depth · SQ 门铃 · CQ 门铃 · 头/尾指针 (udma.hpp UdmaOwnedQueue)</text>
+  <text x="70" y="310" font-size="11.5" fill="#444">WQE 目标: 远端段 = NVMe SQ 环 / CQ 环 / BAR 门铃 / 数据槽 (全部是 URMA 注册段)</text>
+
+  <!-- ============ 层 2: CPU 用户态 ============ -->
+  <rect x="30" y="368" width="1220" height="120" rx="10" fill="#f0f7f0" stroke="#3a7d44" stroke-width="1.6"/>
+  <text x="46" y="390" font-size="15" font-weight="bold" fill="#2c5f2c">CPU 用户态 (ACLSHMEM 双 rank · 仅控制面,不碰数据)</text>
+  <rect x="56" y="402" width="560" height="76" rx="8" fill="#ffffff" stroke="#3a7d44"/>
+  <text x="336" y="424" text-anchor="middle" font-size="13" font-weight="bold" fill="#1f3d1f">open_link (link.cc:214-247)</text>
+  <text x="336" y="444" text-anchor="middle" font-size="11.5" fill="#333">open_cpu: urma ctx/jfc/jfr/jetty (CTP)</text>
+  <text x="336" y="462" text-anchor="middle" font-size="11.5" fill="#333">open_npu: RaCtxInit/CqCreate/QpCreate (CONN_RM)</text>
+  <rect x="636" y="402" width="600" height="76" rx="8" fill="#ffffff" stroke="#3a7d44"/>
+  <text x="936" y="424" text-anchor="middle" font-size="13" font-weight="bold" fill="#1f3d1f">import_target (link.cc:146-197)</text>
+  <text x="936" y="444" text-anchor="middle" font-size="11.5" fill="#333">RaGetTpInfoListAsync(CTP) + urma_get_tp_list(CTP)</text>
+  <text x="936" y="462" text-anchor="middle" font-size="11.5" fill="#333">RaCtxQpImport(显式 tpHandle+peerTpHandle) → tpn</text>
+
+  <!-- ============ 层 3: SSD 主机内核 ============ -->
+  <rect x="30" y="510" width="1220" height="176" rx="10" fill="#fdf0f0" stroke="#b54a4a" stroke-width="1.6"/>
+  <text x="46" y="532" font-size="15" font-weight="bold" fill="#8a2c2c">SSD 主机 Linux 内核 (mflashkv_target.ko — 接管 NVMe 控制器)</text>
+  <rect x="56" y="544" width="700" height="128" rx="8" fill="#ffffff" stroke="#b54a4a"/>
+  <text x="406" y="566" text-anchor="middle" font-size="13" font-weight="bold" fill="#5c1a1a">transport_prepare (transport_urma.h:49-87)</text>
+  <text x="406" y="586" text-anchor="middle" font-size="11.5" fill="#333">解绑原生 nvme 驱动 → 建 I/O 队列对 → 每队列注册 5 段:</text>
+  <text x="406" y="606" text-anchor="middle" font-size="11.5" fill="#333">SQ(读写) · CQ(只读) · SQDB · CQDB (BAR 门铃页粒度对齐,逻辑 4B) · DATA 槽</text>
+  <text x="406" y="626" text-anchor="middle" font-size="11.5" fill="#333">ubcore_register_seg: non_pin + token_policy=PLAIN_TEXT + 随机 token (capability)</text>
+  <text x="406" y="646" text-anchor="middle" font-size="11.5" fill="#555">ioctl MFLASHKV_URMA_PREPARE → 回填 mflashkv_urma_endpoint → endpoint 文件 (含密钥)</text>
+  <rect x="776" y="544" width="460" height="128" rx="8" fill="#ffffff" stroke="#b54a4a"/>
+  <text x="1006" y="566" text-anchor="middle" font-size="13" font-weight="bold" fill="#5c1a1a">NVMe 控制器</text>
+  <text x="1006" y="588" text-anchor="middle" font-size="11.5" fill="#333">SQ 环 · CQ 环 · BAR 门铃</text>
+  <text x="1006" y="608" text-anchor="middle" font-size="11.5" fill="#333">数据槽 (每 4KiB 一块)</text>
+  <text x="1006" y="628" text-anchor="middle" font-size="11" fill="#555">AIV 说 NVMe 协议,CPU 零代理</text>
+  <text x="1006" y="648" text-anchor="middle" font-size="11" fill="#555">(mflashkv_target.c: "No CPU per-I/O proxy")</text>
+
+  <!-- ============ 箭头: 数据面 ============ -->
+  <path d="M 966 226 L 966 368" stroke="#c0392b" stroke-width="2.4" fill="none" marker-end="url(#arrowR)"/>
+  <text x="976" y="300" font-size="11.5" fill="#c0392b">host: 端点图像 aclrtMemcpy H2D (link.cc:239)</text>
+
+  <path d="M 526 270 L 526 340 L 110 340 L 110 366" stroke="#c0392b" stroke-width="2.4" fill="none" marker-end="url(#arrowR)"/>
+  <text x="270" y="334" font-size="11.5" fill="#c0392b">设备数据流 (单边 URMA)</text>
+
+  <path d="M 406 672 L 406 706 L 1006 706 L 1006 672" stroke="#2c3e50" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+  <text x="700" y="700" text-anchor="middle" font-size="11.5" fill="#333">命令/门铃/数据 (SQ 写 + BAR 门铃 + 数据槽 DMA)</text>
+
+  <!-- bootstrap 文件流 -->
+  <path d="M 336 478 L 336 508" stroke="#8a6d1a" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
+  <text x="345" y="500" font-size="11" fill="#8a6d1a">endpoint 文件 (ioctl 导出)</text>
+
+  <text x="640" y="760" text-anchor="middle" font-size="12" fill="#444">bootstrap: target_ctl prepare-urma → endpoint 文件 → 拷贝给 NPU 侧 → initialize_udma_link 校验装载</text>
+  <text x="640" y="782" text-anchor="middle" font-size="12" fill="#444">完成语义: 最后一个 WQE 带 completion (1&lt;&lt;5), 成功 checkpoint 整组退役 (queue_udma.cpp:35)</text>
+  <text x="640" y="804" text-anchor="middle" font-size="12" fill="#444">错误: 任何传输失败 → l-&gt;fault=1 粘滞, 后续 submit 直接 TransportError (queue_protocol.hpp:119-126)</text>
+  <text x="640" y="826" text-anchor="middle" font-size="12" fill="#444">teardown: close_link 失败 → 保活到进程退出 (kProcessExitRequired, link.cc:259-266); 复用队列须 stop+重新 prepare (README)</text>
+</svg>
