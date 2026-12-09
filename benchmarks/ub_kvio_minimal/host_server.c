@@ -1733,21 +1733,63 @@ static uint64_t lookup_tp(urma_context_t *ctx, const urma_jetty_t *jetty, const 
     cfg.local_eid = jetty->jetty_id.eid;
     cfg.peer_eid = *peer_eid;
     urma_tp_info_t list[MAX_TP_LIST];
-    uint32_t cnt = MAX_TP_LIST;
-    const int ret = urma_get_tp_list(ctx, &cfg, &cnt, list);
-    const int tp_errno = ret != 0 ? errno : 0; /* captured at the call: errno is the C1/C2 probe (EAGAIN = upstream 3c95275 semantics) */
+    /* ENOMEM retry: after an unimport the kernel deactivates the UB device
+     * (netif stop) and re-activates it asynchronously 0.05-0.91s later via a
+     * work-queue (dmesg: ubase deactivate → udma_ctrlq_get_tpid_list:636
+     * ret=-22 → uburma_cmd_get_tp_list:5017 wraps it into ENOMEM). A same-
+     * connection re-query landing inside that window fails deterministically;
+     * the failed query allocates nothing on the driver side, so retrying until
+     * the device is re-activated is safe and converts the race into a bounded
+     * wait. See TP泄漏_实验记录_20261209.md §9.5. UMC_TP_QUERY_RETRIES /
+     * UMC_TP_QUERY_RETRY_MS tune the loop (defaults 10 × 500ms). */
+    unsigned tp_retries = 10;
+    const char *r_env = getenv("UMC_TP_QUERY_RETRIES");
+    if (r_env && *r_env) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long v = strtoul(r_env, &end, 0);
+        if (errno == 0 && end && *end == '\0') tp_retries = (unsigned)v;
+    }
+    useconds_t tp_retry_us = 500 * 1000;
+    const char *ms_env = getenv("UMC_TP_QUERY_RETRY_MS");
+    if (ms_env && *ms_env) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long v = strtoul(ms_env, &end, 0);
+        if (errno == 0 && end && *end == '\0') tp_retry_us = (useconds_t)(v * 1000);
+    }
+    int ret = 0, tp_errno = 0;
+    uint32_t cnt = 0;
+    unsigned attempt;
+    for (attempt = 1; attempt <= (tp_retries ? tp_retries : 1); ++attempt) {
+        cnt = MAX_TP_LIST;
+        ret = urma_get_tp_list(ctx, &cfg, &cnt, list);
+        tp_errno = ret != 0 ? errno : 0; /* captured at the call: errno is the C1/C2 probe (EAGAIN = upstream 3c95275 semantics) */
+        if (ret == 0 && cnt > 0)
+            break;
+        if (ret != 0 && tp_errno == ENOMEM && attempt < tp_retries) {
+            tlog("TP query ENOMEM attempt %u/%u, retrying in %u ms "
+                 "(same-connection post-unimport: awaiting async ubase re-activate)",
+                 attempt, tp_retries, (unsigned)(tp_retry_us / 1000));
+            usleep(tp_retry_us);
+            continue;
+        }
+        break;
+    }
     char local_hex[2 * 16 + 1] = {0}, peer_hex[2 * 16 + 1] = {0};
     eid_to_hex(local_hex, jetty->jetty_id.eid.raw);
     eid_to_hex(peer_hex, peer_eid->raw);
     if (ret != 0 || cnt == 0) {
-        tlog("TP query FAILED ret=%d errno=%d(%s) cnt=%u local_eid=%s peer_eid=%s "
+        tlog("TP query FAILED ret=%d errno=%d(%s) cnt=%u attempts=%u local_eid=%s peer_eid=%s "
              "(EID-pair RTP TP quota is 4: leaked TPs from crashed runs must "
              "be reaped, and the client's local jetty must exist first; "
              "EAGAIN here means the kernel advises retry — see "
              "UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md §4)",
-             ret, tp_errno, strerror(tp_errno), cnt, local_hex, peer_hex);
+             ret, tp_errno, strerror(tp_errno), cnt, attempt - 1, local_hex, peer_hex);
         return 0;
     }
+    if (attempt > 1)
+        tlog("TP query recovered on attempt %u/%u (deactivate window passed)", attempt, tp_retries);
     uint32_t pick = cnt - 1; /* newest last: stale TPs from abnormal exits are unreachable */
     const char *idx_env = getenv("UMC_TP_INDEX");
     if (idx_env && *idx_env) {
