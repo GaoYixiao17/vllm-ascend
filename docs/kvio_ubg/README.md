@@ -1,0 +1,33 @@
+# KVIO UB-G 驱动侧问题分析档案(docs/kvio_ubg/)
+
+> 归档日期:2026-12-13。本目录集中存放"UB-G 联调过程中产出的驱动侧/上游侧
+> 分析文档",从 `benchmarks/ub_kvio_minimal/` 迁入并改名(该目录今后只保留
+> 工具链自身的活文档:README/RUNBOOK/DESIGN_NOTES/状态日志/夜记)。
+> **当前有效结论以各文档头部的"状态更新"为准**——多处结论在 2026-12-09~
+> 13 被机器侧新证据改写过,旧定性已就地标注,不删历史。
+
+## 文档索引(按"拿去用"的优先级)
+
+| 文档 | 是什么 | 什么时候用 |
+|---|---|---|
+| **ASU4_TP_LEAK_DOSSIER.md** | ASU4 内核 TP 对象泄漏的根因定案 + 对质战卡 + 升级诉求 + 行为验收探针。表项泄漏(E2-E6)为铁证;ENOMEM 的配额成分为未证推定(12-13 重定性,§8.6) | **给驱动/ASU 团队提升级诉求、验收升级效果** |
+| DEFECT2_GET_TP_LIST_POISONING.md | 缺陷二(unimport 后同进程 get_tp_list 毒化)的上游证据链、C1/C2/C3 候选模型、errno/dmesg 判别决策树、升级实验规则。头部有 12-13 状态更新(deactivate 窗口机制、反例实测) | 机理档案;诊断"unimport 后查询失败"类问题时先读头部更新 |
+| URMA_UPSTREAM_ISSUE_SURVEY.md | openEuler UB 生态(urma/ubase/ubcore)上游 issue/commit 调查:12 个 issue 的版本/时间线表、**issue 状态不可信/commit 历史为准的方法论**(§2.5)、版本落点规则(§2.8)、share-TP 线已回退的警示 | 查上游修复状态、评估版本落点、给提单找先例 |
+| FIX_TICKET_1208_DISPOSITION.md | 12-08 机器侧修复单两项(dsa_kv_gather 签名断档恢复、host_server 编译错)的处置留痕与复验命令 | 修复单闭环追溯 |
+
+## 历史改名对照
+
+| 旧名(benchmarks/ub_kvio_minimal/) | 新名(本目录) |
+|---|---|
+| UBG_UPSTREAM_ISSUE_SURVEY.md | URMA_UPSTREAM_ISSUE_SURVEY.md |
+| UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md | DEFECT2_GET_TP_LIST_POISONING.md |
+| UBG_ASU4_TP_LEAK_ROOT_CAUSE_AND_UPGRADE_ASK.md | ASU4_TP_LEAK_DOSSIER.md |
+| UBG_FIX_TICKET_1208_DISPOSITION.md | FIX_TICKET_1208_DISPOSITION.md |
+
+## 结论时效速查(截至 2026-12-13 晚)
+
+- **TP 表项泄漏**(unimport 不减引用/进程退出无回收/仅 BMC 下电清):**铁证**,升级 DevPkg ≥社区 2026-07-20 解决(验收:杀 server 后 `urma_admin` tp 计数归零)。
+- **ENOMEM=配额满**:已降级为**未证推定**——seg-2 的 ENOMEM 实为 unimport 后设备 deactivate 窗口的 -22 包装(9334fea dmesg);同进程多轮全绿反例已实测。
+- **reuse 路径 -55**:两轮翻案——真因是 jfs priority 槽位错配(494b5a4 修),残留部分是 e2e 杀 client 形态下的死配对语义,非独立缺陷。
+- **share-TP/get_tp_list 复用线**:上游 2026-11-24 整体回退,当前 HEAD 不存在——提诉求别写这个。
+- **NPU 侧 mailbox 死锁**(ubase 000b):独立缺陷,同班车(7a135468/#9008),与 TP 泄漏合并进升级诉求。

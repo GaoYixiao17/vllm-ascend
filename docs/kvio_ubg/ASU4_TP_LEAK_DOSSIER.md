@@ -3,7 +3,7 @@
 - **日期**:2026-12-13
 - **对象**:ASU4 整机 TP 残留问题(实验档案《URMA TP 泄漏实验记录(ASU4 侧内核 TP 对象不回收)》2026-12-09)
 - **结论属性**:根因已定位到上游开源代码的具体提交分界线,证据全部可复查(社区 openEuler OLK-6.6 分支)
-- **配套文档**:`UBG_UPSTREAM_ISSUE_SURVEY.md`(版本落点规则)、`UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md`(缺陷二分析)
+- **配套文档**:`URMA_UPSTREAM_ISSUE_SURVEY.md`(版本落点规则)、`DEFECT2_GET_TP_LIST_POISONING.md`(缺陷二分析)——同目录 `docs/kvio_ubg/`(2026-12-13 归档)
 
 ---
 
@@ -13,7 +13,7 @@
 |---|---|
 | **什么软件** | ASU4 上 URMA 内核驱动族(ubcore/uburma/udma/ubase 等 8 个模块),随 **HSSUV1_DevPkg** 私有驱动包交付,`asic_spu_start.sh` 拉起 |
 | **什么版本** | ubase 模块版本 **2026.01.16**(`/sys/module/ubase/version`);内核 `6.6.0-72.0.0.76.h21510.1361.eulerosv2r15.aarch64`(EulerOS vendor 内核) |
-| **具体问题** | RM+RTP 模式下 `urma_get_tp_list` 每次调用**分配**新 TP(设计如此);但 ASU4 这版驱动的 TP 释放路径全部缺失——unimport 不减引用、进程退出无回收钩子、用户态无销毁 API——**TP 对象只生不死**,EID 对配额 4 耗尽后建联 ENOMEM(errno=12),唯一清零手段是整机 BMC 上下电 |
+| **具体问题** | RM+RTP 模式下 `urma_get_tp_list` 每次调用**分配**新 TP(设计如此);但 ASU4 这版驱动的 TP 释放路径全部缺失——unimport 不减引用、进程退出无回收钩子、用户态无销毁 API——**TP 对象只生不死**,表项持续累积(E2-E6 铁证)。另:unimport 触发设备 deactivate 窗口(0.05~0.91s),窗口内 TP 查询被包装成 ENOMEM(9334fea 修,应用侧重试自愈)。**配额 4 耗尽的业务影响为未证推定**(12-13 实测反例:同进程多轮全绿),严重性按"表项泄漏卫生项 + 窗口竞态已修"计 |
 | **残留到底是什么** | ASU4 本端**内核** ubcore 层 tpid_list 节点 + tpid 对象(含 alloced 状态)+ 关联 vtpn 结构,**以及芯片侧 TP 硬件资源**(tpn_start 256/512/768/1024 编号段)。不属于任何用户进程,client 侧重启、server 进程重启都不清 |
 | **哪里的代码证明会残留** | 上游修复提交的 message 原文自证:`572dc109`"urma: free tpid by uobj — resolves the issue where the **leak of tpid**. To fix it, **add tpid uobj**"(老代码没有 uobj→进程退出无回收);`98f18ac5`"resolves the issue where the ubcore user will **not dec vtpn use cnt by uburma_import_ex**"(老代码 unimport 不减引用)。**修复提交描述的正是你们栈的行为** |
 | **什么分支修了** | 社区 openEuler 内核 **OLK-6.6 分支**(atomgit.com/openeuler/kernel)。修复系列 2026-06~07 落地,关键提交见 §5 |
@@ -54,7 +54,7 @@
 
 | 编号 | 现象 | 一句话含义 |
 |---|---|---|
-| E1 | soak 每轮 seg-1 全 PASS、seg-2 固定挂 NDESC TP 查询 ENOMEM(errno=12);server 日志 `TP query FAILED ret=-1 errno=12(Cannot allocate memory)` | 配额 4 满,第 5 次分配被拒 |
+| E1 | soak 每轮 seg-1 全 PASS、seg-2 固定挂 NDESC TP 查询 ENOMEM(errno=12);server 日志 `TP query FAILED ret=-1 errno=12(Cannot allocate memory)` | **ENOMEM 双成分(2026-12-13 重定性)**:①deactivate 窗口——unimport 同步停用 UB 设备,内核 work-queue 0.05~0.91s 后异步 re-activate,窗口内 `udma_ctrlq_get_tpid_list` ret=-22 被 `uburma_cmd_get_tp_list:5017` 包装成 ENOMEM(9334fea dmesg 证据,6/6);②配额耗尽(机制推定,该成分从未被直接观测)。seg-1 永远绿/seg-2 永远挂的节拍本身是窗口型失败的特征(seg-2 查询紧跟 seg-1 unimport,落在停用窗内)。**配额阻塞的业务影响降级为"未证"——同进程连跑多轮全绿的反例已实测** |
 | E2 | `urma_admin show dev udma1 tp` NPU 对块 tp_cnt 1→4 全天只涨不跌 | TP 只生不死 |
 | E3 | server 进程(pid 18368)退出、换新进程,残留 4 个原样 | 泄漏在内核,不挂进程生命周期 |
 | E4 | host46 整机重启,ASU4 残留不变,首轮 e2e 仍 seg-2 ENOMEM | 单侧内核对象,对端无关 |
@@ -195,8 +195,11 @@ pkill -f host_server; sleep 3
 urma_admin show dev udma1 tp        # ★ NPU 对 tp_cnt 归零/条目消失 = 修复到位
                                     # ★ 原样残留 = DevPkg 没刷进修复,打回
 
-# 判据 2(加分):同进程多连接不耗配额
-#   server 不重启连跑 3 轮 e2e(6 次建联)全部 PASS(老栈第 2 轮 seg-2 必挂)
+# 判据 2(加分,防重试掩盖):同进程多连接不耗配额
+#   server 不重启连跑 3 轮 e2e(6 次建联)全部 PASS。
+#   ⚠ 9334fea 之后 host_server 对 ENOMEM 自重试 10×500ms,窗口型失败被
+#   吃掉,seg-2 PASS 不再能证明配额没耗尽——本判据必须同时看 tp_cnt:
+urma_admin show dev udma1 tp        # 跑完后 tp_cnt 仍 ≤ 原值 = 真不耗;涨了 = 没修
 
 # 判据 3(NPU 侧旁证):
 #   device OS dmesg 不再出现 "incomplete mailbox events" /
@@ -210,7 +213,8 @@ ls /sys/module/ubase/parameters/del_jfs_wait_ae_timeout 2>/dev/null && echo OK
 
 | 判据 1 | 判据 2 | 结论 |
 |---|---|---|
-| 归零 | PASS | 修复到位,可切长驻部署 |
+| 归零 | PASS 且 tp_cnt 不涨 | 修复到位,可切长驻部署 |
+| 归零 | PASS 但 tp_cnt 上涨 | 释放已修但仍有泄漏路径 → 要求补齐 #9466 全家 |
 | 归零 | seg-2 仍挂 | TP 释放已修但重试语义未到 → 要求 ≥2026-10-13 |
 | 残留 | — | DevPkg 未含 #9466 系列,**升级无效,打回** |
 
@@ -220,15 +224,16 @@ ls /sys/module/ubase/parameters/del_jfs_wait_ae_timeout 2>/dev/null && echo OK
 
 1. **ASU4 驱动与社区代码的逐行一致性未直接 diff**(DevPkg 源码不在手)。版本判定依据:ubase 2026.01.16 版本串 + 现象签名与修复提交描述的缺陷行为逐条吻合(E1~E6 ↔ `572dc109`/`98f18ac5` message)。**§7 行为探针是最终裁判**,不依赖源码一致性假设。
 2. **每对配额 4 的常量座位未钉死到某一行**:`max_tp_cnt` 是固件侧 8bit 字段(`udma_ctrlq_tp.h:178`),组级另有 32(`ubcore_types.h:104`);"4"为现网观测值(E1 tp_cnt 封顶 4 + 第 5 次 ENOMEM)。对质时说"每对配额实测 4",不说"代码里写死 4"。
-3. **E3(进程退出不清)与实验档案 §7"每轮重启 server 稳定 10+ 轮"存在表面张力**:合理解释是配额按活跃引用计、表项是僵尸陈列,但老栈引用语义无法远程确证。`tp_leak_validation_1209.sh`(实验档案待补项,约 25 分钟)是判别器——升级前跑一次,把"重启 server 进程是否腾配额"钉死,顺带补齐本文档证据链。
+3. **E3(进程退出不清)与实验档案 §7"每轮重启 server 稳定 10+ 轮"存在表面张力**:合理解释是配额按活跃引用计、表项是僵尸陈列,但老栈引用语义无法远程确证。`tp_leak_validation_1209.sh`(实验档案待补项,约 25 分钟)是判别器——升级前跑一次,把"重启 server 进程是否腾配额"钉死,顺带补齐本文档证据链。**12-13 新增判别目标**:同进程(不重启 server)在配额起点 tp_cnt=X 时连跑 N 轮 e2e,若全绿且 tp_cnt 封顶 4 不再涨 → 配额成分证伪,泄漏纯卫生项;若某轮起挂 → 记录临界轮数,配额成分坐实。
 4. **server 侧日志 `cnt=128`** 的语义(全设备表容量/返回计数)未过度解读,原样记录。
 5. NPU 侧 mailbox 死锁(`ubase 000b`,12-10 报障)与 TP 泄漏是**同班车两个独立缺陷**,都指向"驱动 2026.01.16 太老",升级诉求合并提出(§6),但根因分析各自独立(mailbox 侧分析见对话记录,`ubase_cmd.c:1038-1048` AE 超时不清 buff 的不对称是死锁点,`7a135468`+`#9008` 是对应修复)。
+6. **ENOMEM 的配额成分从未被直接观测(2026-12-13 重定性,本文最重要的边界)**:9334fea 的 dmesg 证据证明 seg-2 的 ENOMEM 是 unimport 后设备 deactivate 窗口的 -22 包装(`udma_ctrlq_get_tpid_list` → `uburma_cmd_get_tp_list:5017`),与配额无关;"配额满 → 分配被拒"这一成分是机制推定,且**同进程多轮连跑全绿的反例已被实测**(2026-12-13,策略/轮数待补记)。因此:表项泄漏(E2/E3/E4/E6)是铁证,配额阻塞的业务影响是未证推定。对质时严格区分这两级证据强度——**若对方只证伪"配额会满",不伤本 dossier 的泄漏主线**。9334fea 的 ENOMEM 重试(10×500ms)会吃掉窗口型失败,使 seg-2 PASS 失去配额观测力,验收必须回到判据 1(tp 计数)。
 
 ---
 
 ## 9. 附:reuse 路径(-55)的重新定性(防守用,别被带偏)
 
-实验档案 E7 把"reuse 第 ≥2 连接数据面 -55(硬件静默丢 WQE)"列为对照缺陷。**重新定性:这不是独立驱动缺陷,是同一配对语义在 e2e 测试形态下的必然结果**——e2e 每轮杀 client,client QUIT 销毁对端 TP,server reuse 缓存的 TP 变死配对(与 E5 pin 死 handle 现象同族,一个 IMPORT 响亮地挂、一个数据面安静地死)。vllm 生产形态(client 常驻)不触发。**结论:双路径策略裁决推迟到升级后栈上重测**;升级前部署维持 unimport+每轮重启 server(实验档案 §7,10+ 轮实证)。
+实验档案 E7 把"reuse 第 ≥2 连接数据面 -55(硬件静默丢 WQE)"列为对照缺陷。**两轮重定性(12-09/12-13):①`494b5a4` 证实 -55 的真因是 jfs priority 槽位错配**(server 硬编码 slot0=SL0/CTP,RTP 资源在 slot2+,`UMC_JFS_PRIORITY` 修正后 P/D 数据面 12-09 07:22 首次全绿)——不是复用本身;②槽位修正后,残留的"第 ≥2 连接 -55"属死配对语义(e2e 每轮杀 client,client QUIT 销毁对端 TP,server reuse 缓存的 TP 成死配对,与 E5 pin 同族)。vllm 生产形态(client 常驻)不触发。**结论:双路径策略裁决推迟到升级后栈上重测**;升级前部署维持 unimport+每轮重启 server(实验档案 §7,10+ 轮实证),reuse + priority 修正后多轮全绿的实测数据正在收集(见 §8.6)。
 
 ---
 
@@ -241,5 +246,5 @@ ls /sys/module/ubase/parameters/del_jfs_wait_ae_timeout 2>/dev/null && echo OK
 | 提交史(验证用 URL) | `atomgit.com/api/v5/repos/openeuler/kernel/commits?path=drivers/ub/urma/ubcore/ubcore_tp.c&ref=OLK-6.6` |
 | urma_admin 无 TP 删除命令(源码 grep) | `openeuler-umdk/src/urma/tools/urma_admin/`(TP 仅 show) |
 | urma_api.h TP API 面(无销毁) | 实验档案 §5 + `openeuler-umdk/src/urma/` |
-| 版本落点规则/方法论 | `UBG_UPSTREAM_ISSUE_SURVEY.md` §2.5 / §2.8 |
+| 版本落点规则/方法论 | `URMA_UPSTREAM_ISSUE_SURVEY.md` §2.5 / §2.8 |
 | e2e 复现命令 | 实验档案 §2(本文不重复) |

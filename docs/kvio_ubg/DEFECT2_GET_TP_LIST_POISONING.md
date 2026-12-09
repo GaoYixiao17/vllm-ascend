@@ -1,6 +1,24 @@
 # 缺陷二根因分析:上游证据链与诊断决策树
 
-日期:2026-12-13。依据:UBG_UPSTREAM_ISSUE_SURVEY.md(同日 commit
+> **⚠ 2026-12-13 状态更新(重要,读本文前先看)**:
+> 1. **机器侧证据改写了问题定性**:9334fea 的 dmesg 证据(unimport → ubase
+>    同步 deactivate 设备 → work-queue 0.05~0.91s 后 re-activate → 窗口内
+>    TP 查询 `udma_ctrlq_get_tpid_list` ret=-22 → 包装成 ENOMEM)说明
+>    "unimport 后查询失败"存在**已观测的窗口机制**;ASU4 上"永久 ret=-1"
+>    与"窗口失败"的边界尚待判别(老栈 re-activate 是否亚秒级未知)。
+>    本文的 C1/C2/C3 候选模型仍成立,但 C1 的实证形态已从"假说"升级为
+>    "同族机制已被 dmesg 观测,仅时长未定"。
+> 2. **同进程多轮连跑全绿的反例(12-13 实测)**:在有 9334fea ENOMEM
+>    重试(10×500ms)的 host_server 上,unimport 策略同进程多轮 e2e
+>    不再复现 seg-2 必挂——窗口型失败被应用侧吸收。原始 P0 复现(无重试、
+>    零 IO probe)不受影响。
+> 3. 相关文档已归档改名:本文 = 原 UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md;
+>    上游调查 = URMA_UPSTREAM_ISSUE_SURVEY.md;ASU4 泄漏对质文档 =
+>    ASU4_TP_LEAK_DOSSIER.md(均在 docs/kvio_ubg/)。
+> 4. 本文档保留原始分析框架(证据链、决策树、升级实验规则),作为
+>    机理档案;**当前状态与验收以 ASU4_TP_LEAK_DOSSIER 为准**。
+
+日期:2026-12-13。依据:URMA_UPSTREAM_ISSUE_SURVEY.md(同日 commit
 历史二次核实版)中的上游事实。本文只做一件事——把"缺陷二"放进上游
 证据链,给出可执行的诊断路径。上游事实已逐笔核实(commit 为准),
 本文的推断部分全部标注【推断】。
@@ -150,5 +168,5 @@ F1 的修复语义是"回 EAGAIN 劝重试"。这意味着:
 ## 9. 引用
 
 事实细节、检索方法、全部链接见
-[UBG_UPSTREAM_ISSUE_SURVEY.md](UBG_UPSTREAM_ISSUE_SURVEY.md)(本仓同目录)。
+[URMA_UPSTREAM_ISSUE_SURVEY.md](URMA_UPSTREAM_ISSUE_SURVEY.md)(docs/kvio_ubg/,已归档改名)。
 本机缺陷二原始裁决见用户侧 P0 分析文档与 UBG_DESIGN_NOTES.md 12-08 条目。

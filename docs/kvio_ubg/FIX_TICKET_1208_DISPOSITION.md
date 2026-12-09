@@ -155,7 +155,7 @@ bash benchmarks/ub_kvio_minimal/build_e2e.sh --stage server
 # 建议追加(结合根因分析文档 §4)
 # 复验通过后顺手采基线:
 uname -r && rpm -qa | grep -E 'kernel|umdk' > /tmp/kvio_stack_baseline.txt
-#   → 喂给 UBG_DEFECT2_ROOT_CAUSE_ANALYSIS.md §5 决策树切分诊断路径
+#   → 喂给 docs/kvio_ubg/DEFECT2_GET_TP_LIST_POISONING.md §5 决策树切分诊断路径
 ```
 
 ## 6. 遗留与风险
