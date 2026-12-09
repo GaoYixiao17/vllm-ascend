@@ -160,8 +160,23 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
         if (!complete(dw0, consumed, 14)) break;
         if (status(dw0) || substatus(dw0))
           *error = -int32_t(0x10000 + (status(dw0) << 8) + substatus(dw0));
+        // Retire the consumed CQE's phase bit before the slot can be
+        // re-consumed. The hardware phase repeats every 2*kRingDepth
+        // completions, so an unmodified two-ring-old CQE left in this slot
+        // validates as fresh and is consumed early (seen at produced 0x8000:
+        // -67072/-55 after the second CQ wrap). Writing the flipped dw0 back
+        // parks the slot as invalid for its next read; the one-ring wrap is
+        // still safe because the hardware overwrites the slot for completion
+        // ci+kRingDepth before software can poll it (inflight < kRingDepth).
+        cqe.SetValue(ready * 16, dw0 ^ (1u << 2));
         ++consumed;
         ++completed;
+      }
+      if (ready) {
+        // Publish the retired phases back to GM before the slots are polled
+        // again in a later window.
+        DataCopy(cq, cqe, ready * 16);
+        PipeBarrier<PIPE_ALL>();
       }
       probe_head = ready == 0;
       if (ready) idle_polls = 0;
