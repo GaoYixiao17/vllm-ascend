@@ -15,6 +15,7 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from uuid import uuid4
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -274,6 +275,7 @@ class SFAPDRD2HScheduler:
         # when the request finishes (vLLM owns the blocks themselves).
         self._request_trackers: dict[str, tuple[list[int], list[int]]] = {}
         self._snapshot_requests: dict[str, tuple[str, int, bool]] = {}
+        self._kvio_allocations: dict[str, tuple[str, int]] = {}
         self._snapshot_mode = bool((vllm_config.kv_transfer_config.kv_connector_extra_config or {}).get("snapshot_dir"))
         # req_ids awaiting their first build_connector_meta seed (so the worker
         # can build request_map for get_finished even while async-waiting KV).
@@ -351,6 +353,10 @@ class SFAPDRD2HScheduler:
             remote_dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
             remote_cached_tokens=request.num_computed_tokens,
         )
+        if self._uses_kvio():
+            generation = uuid4().hex
+            self._kvio_allocations[request.request_id] = (generation, len(request.prompt_token_ids))
+            kv_transfer_params["kvio_generation"] = generation
         # Allocation is complete once the rendezvous request is submitted.
         # Keep the vLLM remote-prefill state independent of the legacy proxy's
         # HTTP result; old proxies return 500 for extra prompt-list children
@@ -378,18 +384,31 @@ class SFAPDRD2HScheduler:
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = SfaPDConsumerMetadata()
+        if self._uses_kvio():
+            meta.finished_req_ids.update(getattr(scheduler_output, "finished_req_ids", ()))
         for req_id in list(self._reqs_need_recv):
             tracker = self._request_trackers.get(req_id)
             if tracker is None:
                 continue
             main_block_ids, indexer_block_ids = tracker
             snapshot = self._snapshot_requests.pop(req_id, None)
-            if snapshot is None:
-                meta.add_request(req_id, main_block_ids, indexer_block_ids)
-            else:
+            kvio_alloc = self._kvio_allocations.get(req_id)
+            if snapshot is not None:
                 meta.add_request(req_id, main_block_ids, indexer_block_ids, *snapshot)
+            elif kvio_alloc is not None:
+                generation, num_tokens = kvio_alloc
+                meta.add_request(
+                    req_id, main_block_ids, indexer_block_ids, kvio_generation=generation, num_tokens=num_tokens
+                )
+            else:
+                meta.add_request(req_id, main_block_ids, indexer_block_ids)
         self._reqs_need_recv.clear()
         return meta
+
+    def _uses_kvio(self) -> bool:
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        extra = getattr(transfer, "kv_connector_extra_config", {}) or {}
+        return extra.get("transfer_backend", "memfabric") == "kvio"
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
         return self.request_finished_all_groups(request, (block_ids,))
@@ -402,6 +421,7 @@ class SFAPDRD2HScheduler:
         # vLLM owns the block lifecycle; the connector only drops its lookup.
         self._request_trackers.pop(request.request_id, None)
         self._snapshot_requests.pop(request.request_id, None)
+        self._kvio_allocations.pop(request.request_id, None)
         self._reqs_need_recv.discard(request.request_id)
         with self._metaserver_lock:
             self._cancelled_metaserver_requests.add(request.request_id)
