@@ -113,6 +113,21 @@ sequenceDiagram
 5. 头部推进到 depth 即 `phase ^= 1`(NVMe 相位翻转);
 6. 全部完成才敲 CQ 门铃;`done != count` → fault。
 
+### 2.5 数据面是"两跳",不是直通(读路径)
+
+**默认 DRAM-backed 形态下,一笔读是两跳,但 CPU 全程零参与**(`figures/mflashkv_ascend_stack.svg` 底部两跳条):
+
+```
+跳1  NVMe 控制器 --(自己的 DMA)--> CPU DRAM 数据槽 (URMA_DATA 段, transport_urma.h:70-74 注册)
+跳2  AIV --(UDMA WQE 单边 READ, read_pages queue_udma.cpp:79-98)--> NPU HBM (请求本地地址)
+```
+
+- 第一跳:NVMe 控制器 DMA 写 DRAM 数据槽——**控制器自己的 DMA 引擎**,与 CPU/网络无关;
+- 第二跳:AIV 发 UDMA 单边读,把 ready 槽批量拉回 NPU——**AIV 自己敲门铃自己搬,CPU 不代理**;
+- 数据槽是"中转站":NVMe DMA 写进来,AIV 读走,二者节奏由 CQ 完成位解耦(§4)。
+
+**HBM 变体才是直通**:`target_hbm.c` 用 `cuMemGetHandleForAddressRange` 把 GPU 显存 export 成 DMA-BUF 交给内核模块(`hbm=1`),数据槽直接落在 GPU HBM,NVMe 控制器 DMA 直达——单跳。但该变体挂在 verbs/CUDA 侧(README §"Verbs target with HBM"),**Ascend 侧目前只有 DRAM-backed 两跳路径**。
+
 ---
 
 ## 3. KVIO UB-G B 栈协议栈流程

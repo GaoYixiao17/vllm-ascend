@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="860" viewBox="0 0 1280 860" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="980" viewBox="0 0 1280 980" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/>
@@ -7,7 +7,7 @@
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#c0392b"/>
     </marker>
   </defs>
-  <rect x="0" y="0" width="1280" height="860" fill="#ffffff"/>
+  <rect x="0" y="0" width="1280" height="980" fill="#ffffff"/>
   <text x="640" y="30" text-anchor="middle" font-size="22" font-weight="bold" fill="#111">MFlashKV Ascend — AIV 驱动本地 NVMe 队列 · 协议栈与数据流</text>
   <text x="640" y="52" text-anchor="middle" font-size="13" fill="#666">MiniMax-AI/MFlashKV @ d9abc9d · 对端 = Linux 内核模块接管的本机 NVMe 控制器</text>
 
@@ -81,12 +81,41 @@
   <path d="M 406 672 L 406 706 L 1006 706 L 1006 672" stroke="#2c3e50" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
   <text x="700" y="700" text-anchor="middle" font-size="11.5" fill="#333">命令/门铃/数据 (SQ 写 + BAR 门铃 + 数据槽 DMA)</text>
 
+  <!-- ============ 两跳数据路径 (读) ============ -->
+  <rect x="30" y="700" width="1220" height="150" rx="10" fill="#f4f1fb" stroke="#7a5cb5" stroke-width="1.6"/>
+  <text x="46" y="722" font-size="14" font-weight="bold" fill="#4a2c8a">数据面两跳 (读路径, CPU 零参与):</text>
+  <!-- 跳 1: NVMe -> DRAM 数据槽 -->
+  <rect x="56" y="738" width="300" height="96" rx="8" fill="#ffffff" stroke="#b54a4a"/>
+  <text x="206" y="760" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#5c1a1a">NVMe 控制器</text>
+  <text x="206" y="780" text-anchor="middle" font-size="11" fill="#333">SSD 介质 ↔ 数据槽 DMA</text>
+  <text x="206" y="798" text-anchor="middle" font-size="10.5" fill="#555">(控制器自己的 DMA 引擎)</text>
+  <text x="206" y="818" text-anchor="middle" font-size="10.5" fill="#555">第一跳: 介质 → DRAM</text>
+  <!-- 跳 1 箭头 -->
+  <path d="M 356 786 L 414 786" stroke="#c0392b" stroke-width="2.6" fill="none" marker-end="url(#arrowR)"/>
+  <text x="385" y="774" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#c0392b">跳1</text>
+  <!-- DRAM 数据槽 -->
+  <rect x="416" y="738" width="360" height="96" rx="8" fill="#ffffff" stroke="#7a5cb5"/>
+  <text x="596" y="760" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#4a2c8a">CPU DRAM 数据槽 (URMA_DATA 段)</text>
+  <text x="596" y="780" text-anchor="middle" font-size="11" fill="#333">target 注册: ubcore_register_seg (transport_urma.h:70-74)</text>
+  <text x="596" y="798" text-anchor="middle" font-size="11" fill="#333">每 4KiB 一块, 每 QID 一池</text>
+  <text x="596" y="818" text-anchor="middle" font-size="10.5" fill="#888">中转站: NVMe DMA 写进来, AIV 读走</text>
+  <!-- 跳 2 箭头 -->
+  <path d="M 776 786 L 834 786" stroke="#c0392b" stroke-width="2.6" fill="none" marker-end="url(#arrowR)"/>
+  <text x="805" y="774" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#c0392b">跳2</text>
+  <!-- NPU HBM -->
+  <rect x="836" y="738" width="400" height="96" rx="8" fill="#ffffff" stroke="#4a7ab5"/>
+  <text x="1036" y="760" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#1a3d5c">NPU HBM (请求本地地址)</text>
+  <text x="1036" y="780" text-anchor="middle" font-size="11" fill="#333">AIV 发 UDMA 单边 READ 拉回</text>
+  <text x="1036" y="798" text-anchor="middle" font-size="11" fill="#333">read_pages: 批量 ready 槽 (queue_udma.cpp:79-98)</text>
+  <text x="1036" y="818" text-anchor="middle" font-size="10.5" fill="#555">第二跳: DRAM → NPU, CPU 不搬</text>
+
   <!-- bootstrap 文件流 -->
   <path d="M 336 478 L 336 508" stroke="#8a6d1a" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
   <text x="345" y="500" font-size="11" fill="#8a6d1a">endpoint 文件 (ioctl 导出)</text>
 
-  <text x="640" y="760" text-anchor="middle" font-size="12" fill="#444">bootstrap: target_ctl prepare-urma → endpoint 文件 → 拷贝给 NPU 侧 → initialize_udma_link 校验装载</text>
-  <text x="640" y="782" text-anchor="middle" font-size="12" fill="#444">完成语义: 最后一个 WQE 带 completion (1&lt;&lt;5), 成功 checkpoint 整组退役 (queue_udma.cpp:35)</text>
-  <text x="640" y="804" text-anchor="middle" font-size="12" fill="#444">错误: 任何传输失败 → l-&gt;fault=1 粘滞, 后续 submit 直接 TransportError (queue_protocol.hpp:119-126)</text>
-  <text x="640" y="826" text-anchor="middle" font-size="12" fill="#444">teardown: close_link 失败 → 保活到进程退出 (kProcessExitRequired, link.cc:259-266); 复用队列须 stop+重新 prepare (README)</text>
+  <text x="640" y="876" text-anchor="middle" font-size="12" fill="#444">bootstrap: target_ctl prepare-urma → endpoint 文件 → 拷贝给 NPU 侧 → initialize_udma_link 校验装载</text>
+  <text x="640" y="898" text-anchor="middle" font-size="12" fill="#444">完成语义: 最后一个 WQE 带 completion (1&lt;&lt;5), 成功 checkpoint 整组退役 (queue_udma.cpp:35)</text>
+  <text x="640" y="920" text-anchor="middle" font-size="12" fill="#444">错误: 任何传输失败 → l-&gt;fault=1 粘滞, 后续 submit 直接 TransportError (queue_protocol.hpp:119-126)</text>
+  <text x="640" y="942" text-anchor="middle" font-size="12" fill="#444">teardown: close_link 失败 → 保活到进程退出 (kProcessExitRequired, link.cc:259-266); 复用队列须 stop+重新 prepare (README)</text>
+  <text x="640" y="964" text-anchor="middle" font-size="11.5" fill="#7a5cb5">两跳形态: NVMe →(跳1: NVMe DMA)→ CPU DRAM 数据槽 →(跳2: AIV UDMA 单边 READ)→ NPU HBM。HBM 变体(hbm=1, CUDA 侧)为直通单跳。</text>
 </svg>
