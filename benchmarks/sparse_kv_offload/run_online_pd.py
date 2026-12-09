@@ -348,6 +348,8 @@ def server_arguments(options, role):
             enable_prefetch_with_hidden_states=getattr(options, "hidden_state_prefetch", False),
             prefetch_top_k=getattr(options, "prefetch_top_k", 2048),
         )
+        if getattr(options, "kvio_urma_device", ""):
+            offload["kvio_urma_device"] = options.kvio_urma_device
     args = [
         sys.executable,
         "-m",
@@ -1170,6 +1172,11 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     for field in ("endpoint", "library", "kernel"):
         parser.add_argument("--kvio-urma-" + field, default="")
+    parser.add_argument(
+        "--kvio-urma-device",
+        default="",
+        help="URMA device for the NPU side of the fabric (empty keeps the config default)",
+    )
     options = parser.parse_args()
     if not options.prepare_only and not all(
         (options.kvio_urma_endpoint, options.kvio_urma_library, options.kvio_urma_kernel)
