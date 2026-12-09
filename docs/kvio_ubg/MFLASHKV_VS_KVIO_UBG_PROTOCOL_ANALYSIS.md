@@ -8,7 +8,12 @@
 >   数据面 = **AIV 手写 WQE 单边读写远端注册段**,对端为跨主机 host_server 守护进程。
 >
 > 两张协议栈流程图(代码流程级):MFlashKV 见 §2,我方见 §3;预取/overlap 专项分析
-> 见 §4。真实图像版见 `figures/`(SVG,浏览器/GitHub 直接渲染;PNG 版同目录)。
+> 见 §4。真实图像版见 `figures/`(SVG 矢量版,浏览器/GitHub 直接渲染;PNG 位图版同目录,
+> 由 `figures/draw_png.py` 用 PIL 生成,仓库内可直接预览):
+>
+> - [`figures/mflashkv_ascend_stack.svg`](figures/mflashkv_ascend_stack.svg) / [`.png`](figures/mflashkv_ascend_stack.png)
+> - [`figures/kvio_ubg_stack.svg`](figures/kvio_ubg_stack.svg) / [`.png`](figures/kvio_ubg_stack.png)
+> - [`figures/mflashkv_prefetch_overlap.svg`](figures/mflashkv_prefetch_overlap.svg) / [`.png`](figures/mflashkv_prefetch_overlap.png)
 
 ---
 
