@@ -297,7 +297,7 @@ def run(args):
         expected = f"CRC {zlib.crc32(expected_remote):08x}"
         assert actual == expected, (actual, expected)
 
-    def cooperative_close(backend, snapshot=False):
+    def cooperative_close(backend, snapshot=False, expect_poisoned=False):
         """Teardown-chain contract (2026-12-07 fix, defect 1; TD_ACK
         semantics reworked 2026-12-08 after the defect-2 P0 verdict):
         the client's TP pair may be destroyed only AFTER TD_ACK — which
@@ -340,8 +340,21 @@ def run(args):
                 flush=True,
             )
             return
-        backend.close()
+        try:
+            backend.close()
+        except RuntimeError as error:
+            # The write path deliberately poisons the context (sticky-error
+            # test: invalid PUT retained + gather returns -1 with guards
+            # intact). close() then re-raises after a successful teardown by
+            # production design — for the e2e that poison is the PASS
+            # criterion (sticky_error=True in the JSON), so swallow only
+            # that specific re-raise and let the run exit 0. Any other
+            # error from close is real and propagates.
+            if not expect_poisoned or "unknown in-flight ownership" not in str(error):
+                raise
+            print("PASS sticky-error close: poisoned context torn down cleanly", flush=True)
 
+    sticky_reported = False
     try:
         if args.phase == "d":
             # D-only round: the server (or its launcher with
@@ -579,8 +592,9 @@ def run(args):
                         ),
                         flush=True,
                     )
+                    sticky_reported = True
             finally:
-                cooperative_close(backend)
+                cooperative_close(backend, expect_poisoned=sticky_reported)
         if args.phase == "p":
             # P-phase carry-over. The two write rounds leave the buffer in a
             # mixed geometry (the last one is unpacked bf16, plus the tail
