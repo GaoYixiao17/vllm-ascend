@@ -1,0 +1,237 @@
+elements:
+  - elementId: "e1-text"
+    elementType: text
+    bounds: [28, 10, 700, 14]
+    content:
+      text: "MFlashKV (MiniMax) · 预取与 overlap 分析"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e2-title"
+    elementType: text
+    bounds: [28, 26, 904, 30]
+    content:
+      text: "CQ-first + ready 位图分组取页 — SSD 完成节奏与网卡传输节奏解耦"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 20
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e3-text"
+    elementType: text
+    bounds: [28, 52, 904, 14]
+    content:
+      text: "CUDA 侧 finish_wave<Pipelined> (batch.cuh) · Ascend 侧对应: read_pages 整波批量 (queue_udma.cpp:79-98) · 我方对应: 整窗口 gather + 独立 wait 内核"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e4-shape"
+    elementType: shape
+    bounds: [28, 70, 296, 16]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e5-text"
+    elementType: text
+    bounds: [34, 72, 284, 13]
+    content:
+      text: "finish_wave<Pipelined> (warp 协同)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e6-shape"
+    elementType: shape
+    bounds: [344, 70, 276, 16]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e7-text"
+    elementType: text
+    bounds: [350, 72, 264, 13]
+    content:
+      text: "RDMA NIC (RoCEv2 RC)"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e8-shape"
+    elementType: shape
+    bounds: [640, 70, 292, 16]
+    shapeName: rect
+    fill: "8f8d86"
+  - elementId: "e9-text"
+    elementType: text
+    bounds: [646, 72, 280, 13]
+    content:
+      text: "远端 target (NVMe 控制器)"
+      textColor: "F0EAE0"
+      backgroundFill: "8f8d86"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e10-shape"
+    elementType: shape
+    bounds: [28, 98, 296, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e11-text"
+    elementType: text
+    bounds: [36, 104, 280, 30]
+    content:
+      text: "① enqueue: 读远端 CQ 前缀\\\\ncq_only 模式 (batch.cuh:203-209)"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e12-shape"
+    elementType: shape
+    bounds: [344, 98, 276, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e13-text"
+    elementType: text
+    bounds: [352, 104, 260, 30]
+    content:
+      text: "READ CQ 段 (n×16B)\\\\nremote.memory.cq, head*16"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e14-shape"
+    elementType: shape
+    bounds: [640, 98, 292, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e15-text"
+    elementType: text
+    bounds: [648, 104, 276, 30]
+    content:
+      text: "(异步完成, 不受控)\\\\nSSD 还在处理未完成请求"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e16-shape"
+    elementType: shape
+    bounds: [28, 156, 296, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e17-text"
+    elementType: text
+    bounds: [36, 162, 280, 30]
+    content:
+      text: "② consume_cq (warp 并行)\\\\n校验 phase/qid/去重位图"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e18-shape"
+    elementType: shape
+    bounds: [28, 214, 400, 48]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e19-text"
+    elementType: text
+    bounds: [36, 220, 384, 38]
+    content:
+      text: "③ fetch_ready: 就绪即取 (核心预取)\\\\n扫描 ready 位图 → 连续就绪槽按 kReadSge 分组, 按 WQEBB 预算立即发数据 READ (batch.cuh:148-185)"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e20-shape"
+    elementType: shape
+    bounds: [640, 214, 292, 48]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e21-text"
+    elementType: text
+    bounds: [648, 220, 276, 38]
+    content:
+      text: "NVMe 完成节奏解耦\\\\n已就绪的页不等整波 · 未就绪留原地下轮再取"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e22-shape"
+    elementType: shape
+    bounds: [344, 280, 276, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e23-text"
+    elementType: text
+    bounds: [352, 286, 260, 30]
+    content:
+      text: "④ READ 数据槽 (逐组 scatter)\\\\n本地地址/lkey 独立自由组合"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e24-shape"
+    elementType: shape
+    bounds: [28, 338, 400, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e25-text"
+    elementType: text
+    bounds: [36, 344, 384, 30]
+    content:
+      text: "⑤ 循环: 下一轮 CQ 前缀 → 新就绪组, 直到本波全完成 → 敲 CQ 门铃 → 下一波 publish (超时 deadline_ns → TransportError)"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e26-shape"
+    elementType: shape
+    bounds: [28, 396, 904, 96]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e27-text"
+    elementType: text
+    bounds: [40, 404, 880, 80]
+    content:
+      text: "预取思想对照\\\\n· MFlashKV CUDA (batch.cuh): CQ-first + ready 位图分组取页 → SSD 完成节奏与网卡传输节奏解耦, warp 按槽自由组合 (每条 SGL 独立地址/lkey)\\\\n· MFlashKV Ascend (queue_udma.cpp:79-98): read_pages 把本波 ready 槽一次性批量拉回 — 整波粒度\\\\n· KVIO UB-G (urma_transport.h): 整窗口 gather + 独立 wait 内核 checkpoint 核对 — 若做稀疏命中, 可借鉴\\\\\\\"就绪前缀分批回读\\\\\\\"\\\\n· 共同点: 先 CQ 后数据、按就绪度分批、设备侧波次调度、有界等待 (deadline / idle 上限)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e28-text"
+    elementType: text
+    bounds: [884, 508, 48, 14]
+    content:
+      text: "p3/3"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"

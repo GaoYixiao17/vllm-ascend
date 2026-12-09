@@ -1,0 +1,9 @@
+version: v2
+size: [960, 540]
+template:
+  id: dsh-engineering-blueprint
+  name: Engineering Blueprint
+pages:
+  - pages/01-mflashkv-flow.page
+  - pages/02-kvio-ubg-flow.page
+  - pages/03-prefetch-overlap.page

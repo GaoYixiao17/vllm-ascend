@@ -11,7 +11,7 @@
 | 文档 | 是什么 | 什么时候用 |
 |---|---|---|
 | **ASU4_TP_LEAK_DOSSIER.md** | ASU4 内核 TP 对象泄漏的根因定案 + 对质战卡 + 升级诉求 + 行为验收探针。表项泄漏(E2-E6)为铁证;ENOMEM 的配额成分为未证推定(12-13 重定性,§8.6) | **给驱动/ASU 团队提升级诉求、验收升级效果** |
-| **MFLASHKV_VS_KVIO_UBG_PROTOCOL_ANALYSIS.md** | 外部参照 MiniMax-AI/MFlashKV(HEAD d9abc9d)与 KVIO UB-G B 栈的协议栈流程对照:双方分层/数据流 mermaid+ASCII 图、AIV 手写 WQE 传输驱动、预取与 overlap 专项分析(CQ-first + ready 位图分组取页)、可落地建议。真实图像版见 `figures/*.svg` | 架构评审、向外部解释我方方案、预取优化设计参考 |
+| **MFLASHKV_VS_KVIO_UBG_PROTOCOL_ANALYSIS.md** | 外部参照 MiniMax-AI/MFlashKV(HEAD d9abc9d)与 KVIO UB-G B 栈的协议栈流程对照:双方分层/数据流 mermaid+ASCII 图、AIV 手写 WQE 传输驱动、预取与 overlap 专项分析(CQ-first + ready 位图分组取页)、可落地建议。真实图像版见 `figures/*.svg|*.png`;**可编辑 PPTX 版**(原生形状,可拖拽修改)见 `figures/kvio-protocol-flow.pptx`,源工程在 `figures/kvio-flow-pptd/`(PPTD v2,改 `.page` 后 `pptd_check`/`pptd_render` 重新出片) | 架构评审、向外部解释我方方案、预取优化设计参考、**需要二次改图时用 PPTX** |
 | DEFECT2_GET_TP_LIST_POISONING.md | 缺陷二(unimport 后同进程 get_tp_list 毒化)的上游证据链、C1/C2/C3 候选模型、errno/dmesg 判别决策树、升级实验规则。头部有 12-13 状态更新(deactivate 窗口机制、反例实测) | 机理档案;诊断"unimport 后查询失败"类问题时先读头部更新 |
 | URMA_UPSTREAM_ISSUE_SURVEY.md | openEuler UB 生态(urma/ubase/ubcore)上游 issue/commit 调查:12 个 issue 的版本/时间线表、**issue 状态不可信/commit 历史为准的方法论**(§2.5)、版本落点规则(§2.8)、share-TP 线已回退的警示 | 查上游修复状态、评估版本落点、给提单找先例 |
 | FIX_TICKET_1208_DISPOSITION.md | 12-08 机器侧修复单两项(dsa_kv_gather 签名断档恢复、host_server 编译错)的处置留痕与复验命令 | 修复单闭环追溯 |

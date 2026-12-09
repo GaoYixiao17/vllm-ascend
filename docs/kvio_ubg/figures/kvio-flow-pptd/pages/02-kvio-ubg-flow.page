@@ -1,0 +1,302 @@
+elements:
+  - elementId: "e1-text"
+    elementType: text
+    bounds: [28, 10, 700, 14]
+    content:
+      text: "KVIO UB-G (vllm-ascend) · 协议数据流 · 读路径"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e2-title"
+    elementType: text
+    bounds: [28, 26, 904, 30]
+    content:
+      text: "NPU/HBM → ASU 一跳直通 — 无本地 DRAM 中转"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 20
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e3-text"
+    elementType: text
+    bounds: [28, 52, 904, 14]
+    content:
+      text: "单边 URMA 直达 · CPU 零参与 · 对比 MFlashKV: 他们两跳 (NVMe DMA→DRAM 数据槽→UDMA READ→NPU), 我们一跳"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e4-shape"
+    elementType: shape
+    bounds: [28, 68, 300, 16]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e5-text"
+    elementType: text
+    bounds: [34, 70, 288, 13]
+    content:
+      text: "NPU 侧 (发起)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e6-shape"
+    elementType: shape
+    bounds: [360, 68, 220, 16]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e7-text"
+    elementType: text
+    bounds: [366, 70, 208, 13]
+    content:
+      text: "UB-G 传输 (跨主机)"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e8-shape"
+    elementType: shape
+    bounds: [620, 68, 312, 16]
+    shapeName: rect
+    fill: "8f8d86"
+  - elementId: "e9-text"
+    elementType: text
+    bounds: [626, 70, 300, 13]
+    content:
+      text: "ASU (远端, 跨主机)"
+      textColor: "F0EAE0"
+      backgroundFill: "8f8d86"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e10-shape"
+    elementType: shape
+    bounds: [28, 86, 300, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e11-text"
+    elementType: text
+    bounds: [36, 92, 284, 30]
+    content:
+      text: "AIV 核 (UB-G 直通引擎)\\\\n手写 UDMA WQE · st_dev 敲门铃"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e12-shape"
+    elementType: shape
+    bounds: [360, 86, 220, 40]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e13-text"
+    elementType: text
+    bounds: [368, 92, 204, 30]
+    content:
+      text: "跨主机 URMA 链路\\\\n单边 READ / WRITE"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e14-shape"
+    elementType: shape
+    bounds: [620, 86, 312, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e15-text"
+    elementType: text
+    bounds: [628, 92, 296, 30]
+    content:
+      text: "ASU 远端段\\\\nURMA 注册段, AIV 直接读写 (内存/介质形态不标注)"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e16-shape"
+    elementType: shape
+    bounds: [28, 152, 300, 44]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e17-text"
+    elementType: text
+    bounds: [36, 158, 284, 34]
+    content:
+      text: "本端队列 (NPU/HBM)\\\\nSQ · CQ · 门铃 · 挂起/退役计数 · checkpoint 可配"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e18-shape"
+    elementType: shape
+    bounds: [360, 152, 220, 44]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e19-text"
+    elementType: text
+    bounds: [368, 158, 204, 34]
+    content:
+      text: "WQE 指向\\\\n16 字: control + 远端地址 + 长度 + 本地地址"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e20-text"
+    elementType: text
+    bounds: [36, 128, 240, 20]
+    content:
+      text: "① 组读 WQE (K/V 远端地址) → 写本端 SQ"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e21-text"
+    elementType: text
+    bounds: [382, 130, 120, 16]
+    content:
+      text: "② st_dev 敲门铃"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e22-text"
+    elementType: text
+    bounds: [604, 86, 110, 16]
+    content:
+      text: "③ 单边 READ 直达"
+      textColor: "B5392A"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e23-text"
+    elementType: text
+    bounds: [300, 158, 170, 28]
+    content:
+      text: "④ 数据直达 NPU/HBM (无中间拷贝)"
+      textColor: "B5392A"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e24-text"
+    elementType: text
+    bounds: [36, 200, 240, 14]
+    content:
+      text: "⑤ AIV 轮询 CQ checkpoint · 核对 (失败批次不下发)"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e25-shape"
+    elementType: shape
+    bounds: [28, 244, 0, 60]
+    shapeName: line
+    fill: "B5392A"
+  - elementId: "e26-shape"
+    elementType: shape
+    bounds: [28, 304, 732, 0]
+    shapeName: line
+    fill: "B5392A"
+  - elementId: "e27-shape"
+    elementType: shape
+    bounds: [760, 304, 0, 40]
+    shapeName: line
+    fill: "B5392A"
+  - elementId: "e28-shape"
+    elementType: shape
+    bounds: [720, 280, 120, 24]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e29-text"
+    elementType: text
+    bounds: [600, 280, 280, 34]
+    content:
+      text: "全程一跳: NPU/HBM → ASU,\n无本地 DRAM 中转"
+      textColor: "B5392A"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e30-shape"
+    elementType: shape
+    bounds: [28, 340, 904, 62]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e31-text"
+    elementType: text
+    bounds: [40, 348, 880, 48]
+    content:
+      text: "控制面 (握手, 与数据面正交)\\\\nHELLO 协商 → NDESC 自报 EID → DESC 收地址/密钥 → IMPORT → 数据面 → TEARDOWN → TD_ACK\\\\n协作拆链红线: 收到 ACK 才销毁 · 失败不硬拆 · 中途不撤退 (对照 MFlashKV kProcessExitRequired)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e32-shape"
+    elementType: shape
+    bounds: [28, 418, 904, 74]
+    shapeName: rect
+    fill: "ead7cc"
+  - elementId: "e33-text"
+    elementType: text
+    bounds: [40, 426, 880, 60]
+    content:
+      text: "要点\\\\n· 数据面: AIV 手写 WQE 单边 READ ASU 远端段, 数据直达 NPU/HBM — 一跳, 无 DRAM 中转\\\\n· 完成: AIV 轮询 CQ checkpoint; 错误粘滞, 失败批次不下发, ready 下毒防误用\\\\n· 地址/密钥全部由 DESC 握手线上携带, 无需本地配置文件 (endpoint yaml 只是快照/桥接)"
+      textColor: "252824"
+      backgroundFill: "ead7cc"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e34-text"
+    elementType: text
+    bounds: [28, 510, 760, 12]
+    content:
+      text: "错误族: 配置 · 窗口 · 卡死 · 序号 · 远端错 (粘滞) — 全部由设备码捕获, 不污染上行"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 8
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e35-text"
+    elementType: text
+    bounds: [884, 508, 48, 14]
+    content:
+      text: "p2/3"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"

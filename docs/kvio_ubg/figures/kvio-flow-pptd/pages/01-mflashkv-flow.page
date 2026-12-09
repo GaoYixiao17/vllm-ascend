@@ -1,0 +1,363 @@
+elements:
+  - elementId: "e1-text"
+    elementType: text
+    bounds: [28, 10, 700, 14]
+    content:
+      text: "MFlashKV (MiniMax) · 协议数据流 · 读路径"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e2-title"
+    elementType: text
+    bounds: [28, 26, 904, 30]
+    content:
+      text: "AIV 驱动本地 NVMe 队列 — 命令下行 + 数据两跳"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 20
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e3-text"
+    elementType: text
+    bounds: [28, 52, 904, 14]
+    content:
+      text: "CPU 全程零参与 · 跳1 = NVMe 控制器 DMA 介质→DRAM 数据槽 · 跳2 = AIV UDMA 单边 READ 数据槽→NPU HBM"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e4-shape"
+    elementType: shape
+    bounds: [28, 68, 250, 16]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e5-text"
+    elementType: text
+    bounds: [34, 70, 238, 13]
+    content:
+      text: "NPU 侧 (发起)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e6-shape"
+    elementType: shape
+    bounds: [360, 68, 250, 16]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e7-text"
+    elementType: text
+    bounds: [366, 70, 238, 13]
+    content:
+      text: "远端导出 (URMA 段 · target 内核)"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e8-shape"
+    elementType: shape
+    bounds: [665, 68, 267, 16]
+    shapeName: rect
+    fill: "8f8d86"
+  - elementId: "e9-text"
+    elementType: text
+    bounds: [671, 70, 255, 13]
+    content:
+      text: "NVMe 硬件 / 数据终点"
+      textColor: "F0EAE0"
+      backgroundFill: "8f8d86"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e10-shape"
+    elementType: shape
+    bounds: [28, 86, 250, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e11-text"
+    elementType: text
+    bounds: [36, 92, 234, 30]
+    content:
+      text: "AIV 核\\\\nudma_submit / udma_finish 内核"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e12-shape"
+    elementType: shape
+    bounds: [360, 86, 250, 40]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e13-text"
+    elementType: text
+    bounds: [368, 92, 234, 30]
+    content:
+      text: "NVMe SQ 环\\\\n提交队列 (URMA 段, 读写) · 64B/槽"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e14-shape"
+    elementType: shape
+    bounds: [665, 86, 267, 40]
+    shapeName: rect
+    fill: "F0EAE0"
+  - elementId: "e15-text"
+    elementType: text
+    bounds: [673, 92, 251, 30]
+    content:
+      text: "NVMe 控制器\\\\n消费 SQ 命令 · 执行 · 写 CQ"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e16-shape"
+    elementType: shape
+    bounds: [28, 152, 250, 44]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e17-text"
+    elementType: text
+    bounds: [36, 158, 234, 34]
+    content:
+      text: "本端 UDMA 队列 (NPU GM)\\\\nSQ · CQ · SQ门铃 · CQ门铃 · 头/尾"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e18-shape"
+    elementType: shape
+    bounds: [360, 152, 250, 44]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e19-text"
+    elementType: text
+    bounds: [368, 158, 234, 34]
+    content:
+      text: "NVMe CQ 环\\\\n完成队列 (URMA 段, 只读) · phase 位"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e20-shape"
+    elementType: shape
+    bounds: [665, 152, 267, 44]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e21-text"
+    elementType: text
+    bounds: [673, 158, 251, 34]
+    content:
+      text: "SSD 介质\\\\nNAND 闪存 · 4KiB 块 (控制器 DMA)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e22-shape"
+    elementType: shape
+    bounds: [360, 220, 250, 32]
+    shapeName: rect
+    fill: "B5392A"
+  - elementId: "e23-text"
+    elementType: text
+    bounds: [368, 226, 234, 22]
+    content:
+      text: "NVMe BAR 门铃 (URMA 段 · 页对齐 · 逻辑 4B)"
+      textColor: "F0EAE0"
+      backgroundFill: "B5392A"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e24-shape"
+    elementType: shape
+    bounds: [360, 282, 250, 44]
+    shapeName: rect
+    fill: "ead7cc"
+  - elementId: "e25-text"
+    elementType: text
+    bounds: [368, 288, 234, 34]
+    content:
+      text: "CPU DRAM 数据槽\\\\nURMA_DATA 段 · 每 4KiB 一块"
+      textColor: "252824"
+      backgroundFill: "ead7cc"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e26-shape"
+    elementType: shape
+    bounds: [665, 282, 267, 44]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e27-text"
+    elementType: text
+    bounds: [673, 288, 251, 34]
+    content:
+      text: "NPU HBM\\\\n请求本地地址 (最终落点) · read_pages"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e28-text"
+    elementType: text
+    bounds: [36, 128, 234, 20]
+    content:
+      text: "① 填 NVMe Command → 组 UDMA WQE"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e29-text"
+    elementType: text
+    bounds: [306, 130, 70, 34]
+    content:
+      text: "② UDMA\\\\n单边写\\\\n命令入 SQ"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e30-text"
+    elementType: text
+    bounds: [618, 86, 90, 16]
+    content:
+      text: "③ 敲 NVMe 门铃"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e31-text"
+    elementType: text
+    bounds: [806, 130, 120, 16]
+    content:
+      text: "④ 消费命令 · 执行"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e32-text"
+    elementType: text
+    bounds: [690, 140, 110, 14]
+    content:
+      text: "⑤ 写完成入 CQ"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e33-text"
+    elementType: text
+    bounds: [290, 176, 130, 14]
+    content:
+      text: "⑥ AIV 轮询 CQ phase 位"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e34-text"
+    elementType: text
+    bounds: [36, 198, 340, 28]
+    content:
+      text: "⑦ 敲 CQ 门铃 · 整组退役 (最后 WQE 带 completion)"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e35-text"
+    elementType: text
+    bounds: [648, 306, 240, 16]
+    content:
+      text: "跳1 · NVMe 控制器 DMA: 介质 → DRAM 数据槽"
+      textColor: "B5392A"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e36-text"
+    elementType: text
+    bounds: [620, 328, 330, 30]
+    content:
+      text: "跳2 · AIV UDMA 单边 READ: 数据槽 → NPU HBM (read_pages)"
+      textColor: "B5392A"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "bold"
+      textAlign: "left"
+  - elementId: "e37-shape"
+    elementType: shape
+    bounds: [28, 400, 904, 84]
+    shapeName: rect
+    fill: "E7E0D4"
+  - elementId: "e38-text"
+    elementType: text
+    bounds: [40, 410, 880, 68]
+    content:
+      text: "要点\\\\n· 命令路径 ①-④: AIV 在设备码里手写 UDMA WQE, 单边把 NVMe 命令写进远端 SQ 环并敲 BAR 门铃, 控制器消费 — CPU 零代理\\\\n· 完成路径 ⑤-⑦: 控制器写 CQ 环 → AIV 轮询 phase 位 → 敲 CQ 门铃整组退役\\\\n· 数据两跳: 跳1 = NVMe DMA 介质→DRAM 数据槽; 跳2 = AIV UDMA 单边 READ 数据槽→NPU HBM (HBM 变体 hbm=1 为 CUDA 侧直通单跳)"
+      textColor: "252824"
+      backgroundFill: "E7E0D4"
+      fontFace: "Arial"
+      fontSize: 10
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e39-text"
+    elementType: text
+    bounds: [28, 510, 760, 12]
+    content:
+      text: "teardown: close_link 失败 → 保活到进程退出 (kProcessExitRequired) · 复用队列须 stop + 重新 prepare"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 8
+      fontWeight: "normal"
+      textAlign: "left"
+  - elementId: "e40-text"
+    elementType: text
+    bounds: [884, 508, 48, 14]
+    content:
+      text: "p1/3"
+      textColor: "252824"
+      backgroundFill: "F0EAE0"
+      fontFace: "Arial"
+      fontSize: 9
+      fontWeight: "normal"
+      textAlign: "left"
