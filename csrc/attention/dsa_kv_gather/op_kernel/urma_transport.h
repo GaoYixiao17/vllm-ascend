@@ -31,11 +31,16 @@ __aicore__ inline void WaitGatherQueue(__gm__ const Params* p, __gm__ Queue* q, 
     bool fatal = false;
     for (; ready < fetch; ++ready) {
       const uint32_t word = cqe.GetValue(ready * 16);
-      if (!complete(word, consumer, 14)) break;
+      if (!complete(word, consumer, kCqShift)) break;
       ++consumer;
       --remaining;
       if (status(word) || substatus(word)) {
         if (!error) error = -int32_t(0x10000 + (status(word) << 8) + substatus(word));
+        // Forensics: park the rejected CQE and the consumer position so the
+        // host dump can see exactly which completion the remote refused.
+        q->reserved[4] = word;
+        q->reserved[5] = cqe.GetValue(ready * 16 + 1);
+        q->reserved[6] = consumer;
         fatal = true;
         break;
       }
@@ -55,7 +60,7 @@ __aicore__ inline void WaitGatherQueue(__gm__ const Params* p, __gm__ Queue* q, 
     }
   }
   if (!remaining && retired != q->sequence && !error) error = -56;
-  st_dev(consumer & 0xffffff, reinterpret_cast<__gm__ uint32_t*>(q->cq_db), 0);
+  st_dev(consumer & kPiMask, reinterpret_cast<__gm__ uint32_t*>(q->cq_db), 0);
   q->reserved[kCqConsumer] = consumer;
   q->reserved[kSqRetired] = retired;
   q->reserved[kPendingCq] = remaining;
@@ -195,7 +200,7 @@ class UrmaGather {
     produced += pending;
     cqPending += signals;
     pending = 0;
-    st_dev(produced & 0xffffff, reinterpret_cast<__gm__ uint32_t*>(q->sq_db), 0);
+    st_dev(produced & kPiMask, reinterpret_cast<__gm__ uint32_t*>(q->sq_db), 0);
     Save();
   }
 

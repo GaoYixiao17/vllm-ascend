@@ -829,7 +829,8 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
                      "KVIO_DEBUG_PARAMS read=%u lanes=%u window=%u capacity=%u "
                      "n=%lld rest=%lld regions=%u tpn=%u remote_bytes=%llu "
                      "interval=%u inflight=%u q[%u]=[sq=%llx cq=%llx "
-                     "sq_db=%llx cq_db=%llx seq=%u r0=%u r1=%u r2=%u r3=%u]\n",
+                     "sq_db=%llx cq_db=%llx seq=%u r0=%u r1=%u r2=%u r3=%u "
+                     "r4=%u r5=%u r6=%u]\n",
                      read, p.lanes, p.window, p.capacity, (long long)counts[0],
                      (long long)counts[1], p.region_count, unsigned(p.tpn),
                      (unsigned long long)p.remote_bytes, p.completion_interval,
@@ -840,7 +841,8 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
                      (unsigned long long)qs[lane].cq_db,
                      qs[lane].sequence, qs[lane].reserved[0],
                      qs[lane].reserved[1], qs[lane].reserved[2],
-                     qs[lane].reserved[3]);
+                     qs[lane].reserved[3], qs[lane].reserved[4],
+                     qs[lane].reserved[5], qs[lane].reserved[6]);
     }
     void* args[] = {c->args[read]};
     URMA_CALL(rtKernelLaunch(&c->transfer_stub, c->lanes, args, sizeof(args),
@@ -872,9 +874,38 @@ extern "C" int kvio_urma_submit(void* opaque, void* stream, unsigned read,
         const uint32_t retired = q.reserved[kSqRetired];
         std::fprintf(stderr,
                      "KVIO_DEBUG_DUMP read=%u lane=%u produced=%u consumed=%u "
-                     "retired=%u err=%u pending=%u\n",
+                     "retired=%u err=%u pending=%u r4=%x r5=%x r6=%x\n",
                      read, lane, produced, consumed, retired,
-                     q.reserved[kQueueError], q.reserved[kPendingCq]);
+                     q.reserved[kQueueError], q.reserved[kPendingCq],
+                     q.reserved[4], q.reserved[5], q.reserved[6]);
+        if (read == 1 && !lane && p.offsets && p.lengths) {
+          std::fprintf(stderr, "KVIO_ARCHIVE addr offsets=%llx lengths=%llx\n",
+                       (unsigned long long)p.offsets, (unsigned long long)p.lengths);
+          /* Diagnostic archive dump (12-10): once the SQ wraps to its second
+           * ring the transfer kernel mirrors posted SQEs into offsets[] and
+           * drained CQEs into lengths[] (32 windows x 16 entries each). Print
+           * each window's word0s so the second-ring rejection pattern is
+           * visible without touching the jetty's special ring mapping. */
+          std::vector<uint32_t> sq_arch(32 * 256), cq_arch(32 * 256);
+          URMA_CALL(aclrtMemcpy(sq_arch.data(), sq_arch.size() * 4,
+                                reinterpret_cast<void*>(p.offsets), sq_arch.size() * 4,
+                                ACL_MEMCPY_DEVICE_TO_HOST));
+          URMA_CALL(aclrtMemcpy(cq_arch.data(), cq_arch.size() * 4,
+                                reinterpret_cast<void*>(p.lengths), cq_arch.size() * 4,
+                                ACL_MEMCPY_DEVICE_TO_HOST));
+          for (unsigned w = 0; w < 32; ++w) {
+            bool any = false;
+            for (unsigned i = 0; i < 256; ++i) any = any || sq_arch[w * 256 + i] || cq_arch[w * 256 + i];
+            if (!any) continue;
+            std::fprintf(stderr, "KVIO_ARCHIVE w=%02u sqe_w0:", w);
+            for (unsigned i = 0; i < 16; ++i)
+              std::fprintf(stderr, " %08x", sq_arch[w * 256 + i * 16]);
+            std::fprintf(stderr, "\nKVIO_ARCHIVE w=%02u cqe_w0:", w);
+            for (unsigned i = 0; i < 16; ++i)
+              std::fprintf(stderr, " %08x", cq_arch[w * 256 + i * 16]);
+            std::fprintf(stderr, "\n");
+          }
+        }
         if (!q.sq || !q.cq) continue;
         auto dump = [&](const char* tag, uint64_t ring, uint32_t index) {
           /* The SQ/CQ ring VAs belong to the jetty's DMA-mapped device
@@ -968,6 +999,29 @@ extern "C" int kvio_urma_gather(void* opaque, void* stream, const GatherCall* ca
     // One publisher avoids replicated status scans and any intra-kernel global
     // barrier. Its strided copy loop also handles larger ready/table buffers.
     URMA_CALL(rtKernelLaunch(&c->finish_gather_stub, 1, &args, sizeof(args), nullptr, stream));
+    if (const char* dbg = std::getenv("KVIO_DEBUG_DUMP"); dbg && *dbg) {
+      /* The logical gather shares the read/write channel queues, so its
+       * progress must be visible too when triaging CQE-status failures
+       * (-67072) that only appear on the gather path. Counters only: ring
+       * memory lives in the jetty's special mapping and segfaults from host. */
+      URMA_CALL(aclrtSynchronizeStream(static_cast<aclrtStream>(stream)));
+      Params p{};
+      URMA_CALL(aclrtMemcpy(&p, sizeof(p), c->args[gather_channel], sizeof(p),
+                            ACL_MEMCPY_DEVICE_TO_HOST));
+      std::vector<Queue> qs(p.lanes);
+      URMA_CALL(aclrtMemcpy(qs.data(), qs.size() * sizeof(Queue),
+                            reinterpret_cast<void*>(p.queues),
+                            qs.size() * sizeof(Queue), ACL_MEMCPY_DEVICE_TO_HOST));
+      for (unsigned lane = 0; lane < p.lanes && lane < 8; ++lane) {
+        const Queue& q = qs[lane];
+        std::fprintf(stderr,
+                     "KVIO_DEBUG_GATHER ch=%u lane=%u produced=%u consumed=%u "
+                     "retired=%u err=%u pending=%u\n",
+                     gather_channel, lane, q.sequence, q.reserved[kCqConsumer],
+                     q.reserved[kSqRetired], q.reserved[kQueueError],
+                     q.reserved[kPendingCq]);
+      }
+    }
     return 0;
   } catch (const std::exception& e) {
     message(error, length, e.what());

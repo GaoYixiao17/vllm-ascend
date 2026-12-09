@@ -41,7 +41,9 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
   if (*error || *latch) return;
   if (n < 0 || uint64_t(n) > p->capacity || count[1] || !p->window || p->window > kMaxWindow) {
     *error = -54;
+    q->reserved[6] = 0x01000000;  // error-site tag: param check
     flush(reinterpret_cast<__gm__ uint32_t*>(error));
+    flush(reinterpret_cast<__gm__ uint32_t*>(q));
     return;
   }
   if (!n) return;
@@ -65,8 +67,11 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
   for (unsigned k = 0; k < 4; ++k) r.eid[k] = p->eid[k];
   flush(reinterpret_cast<__gm__ uint32_t*>(q));
   if (q->reserved[kPendingCq] || q->reserved[kSqRetired] != q->sequence) {
-    *error = -56; flush(reinterpret_cast<__gm__ uint32_t*>(error)); return;
+    q->reserved[6] = 0x02000000;  // error-site tag: queue state check
+    *error = -56; flush(reinterpret_cast<__gm__ uint32_t*>(error)); flush(reinterpret_cast<__gm__ uint32_t*>(q)); return;
   }
+  // Error-site tagging: every error write below marks q->reserved[6] with
+  // (site << 24) | consumed so the host dump identifies the failing path.
   uint32_t consumed = q->reserved[kCqConsumer], produced = q->sequence;
   uint32_t index = lane;
   uint64_t done = 0;
@@ -102,15 +107,44 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
           uint64_t(bytes) > p->remote_bytes ||
           uint64_t(remote) > p->remote_bytes - uint64_t(bytes)) {
         *error = -53;
+        q->reserved[6] = 0x04000000 | index;  // error-site tag: descriptor check
         break;
       }
       const uint64_t remaining = uint64_t(bytes) - done;
       r.bytes = request_bytes(remaining, r.read);
       r.local = regions[mr].address + uint64_t(offset) + done;
       r.remote = p->remote + uint64_t(remote) + done;
+      /* hcomm UbConnLite reference (CANN pkg_inc ub_conn_lite.h): the producer
+       * index is a u16 counter (u16 pi{0}); sqeBbIdx carries that 16-bit PI
+       * and the owner bit flips once per full 2^16 PI ring, NOT per SQ-ring
+       * wrap. This stack previously used produced mod kSqDepth for pi and
+       * bit12 of produced for owner, which coincided with the 16-bit PI only
+       * in the first SQ ring (0..4095); at produced==4096 the rewound
+       * sqeBbIdx read as PI regression and the remote jetty rejected the WQE
+       * (-67072) or dropped it (-55) — the real G>=15 wall (aivs=8 lanes put
+       * it at 8*4096 total WQEs). SQE slots are still physical kSqDepth
+       * entries: the hardware indexes the SQ by sqeBbIdx mod sqDepth. */
+      /* fix7 (NIDS cross-check): NIDS' AIV-direct path (NIDS include/device/
+       * udma_ops_real_impl.hpp:250) hard-codes sqeBbIdx = 0 — the CPU umdk
+       * sqe_bb_idx = pi semantics do NOT apply to an AIV-pushed SQ ring; the
+       * hardware locates the PI from the unmasked doorbell instead (SQE slots
+       * are indexed by curHead % depth). Writing produced & 0xffff here makes
+       * the field rewind exactly at the second ring, where the remote began
+       * refusing WQEs (-67072 status 6; rejected pi 4096..4111). */
       r.pi = 0;
-      r.pi = produced & (kSqDepth - 1);
-      r.owner = 1 ^ ((produced >> kSqShift) & 1);
+      // fix6 probe: keep the 16-bit PI in sqeBbIdx/doorbells (no regression at
+      // the SQ wrap), but flip the owner bit per physical SQ ring (4096).
+      // fix5 (owner per 2^16 PI ring) still hit -67072 at G12; the hardware
+      // indexes the SQ slot mod sqDepth and may key the slot owner on the
+      // physical wrap rather than the 2^16 PI wrap.
+      /* fix8 probe: r4=0x06000002 re-read per umdk map[HW][SUB] (NIDS
+       * 0804/UB_CQE_LOC_ACCESS_ERR_ANALYSIS.md §1.3): main status 0x06 + sub
+       * 0x00 = UDMA_JETTY_WORK_REQUEST_FLUSH (WR flush), NOT the URMA enum 6
+       * REM_UNSUPPORTED_REQ_ERR. The hardware flushed some WQEs right after
+       * the SQ second ring starts — a classic invalid-WQE flush. fix6 flips
+       * owner at every 4096 ring; probe owner held constant across the wrap
+       * to test whether the flip itself is what the hardware rejects. */
+      r.owner = 1;
       const Wqe w = encode(r);
       // Stage contiguous SQEs in UB and publish once per window.
       for (unsigned k = 0; k < 16; ++k)
@@ -136,8 +170,25 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
     }
     // SQ writes must finish before the producer doorbell is visible.
     PipeBarrier<PIPE_ALL>();
-    st_dev(produced & 0xffffff, reinterpret_cast<__gm__ uint32_t*>(q->sq_db),
-           0);
+    /* Diagnostic archive (12-10): once the SQ enters its second ring, copy
+     * each posted window's SQEs (64B each) into p->offsets (host-readable
+     * after the round; offsets/lengths are consumed before launch) and each
+     * drained batch of CQEs into p->lengths, capped at 512 entries each. */
+    if (produced > kSqDepth && p->read) {
+      const uint32_t rel = (produced - posted - kSqDepth) >> 4;
+      auto asq = reinterpret_cast<__gm__ uint32_t*>(p->offsets);
+      q->reserved[6] |= (1u << 28);  // archived-flag probe
+      if (rel < 32) {
+        GlobalTensor<uint32_t> dst;
+        dst.SetGlobalBuffer(asq + uint64_t(rel) * 256, posted * 16);
+        DataCopy(dst, sqe, posted * 16);
+        PipeBarrier<PIPE_ALL>();
+      }
+    }
+    /* fix7 (NIDS cross-check): NIDS' AIV-direct path (NIDS include/device/
+     * udma_ops_real_impl.hpp:326) rings the SQ doorbell with the FULL 32-bit
+     * curHead, never a 16-bit mask — the hardware PI is the unmasked value. */
+    st_dev(produced, reinterpret_cast<__gm__ uint32_t*>(q->sq_db), 0);
     // Drain all published requests even if a later descriptor was invalid.
     // No next window is issued after any CQ error; a timeout poisons context.
     uint32_t completed = 0, idle_polls = 0;
@@ -154,12 +205,35 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
           reinterpret_cast<__gm__ uint32_t*>(q->cq + uint64_t(first) * 64), fetch * 16);
       DataCopy(cqe, cq, fetch * 16);
       PipeBarrier<PIPE_ALL>();
+      if (produced > kSqDepth && p->read) {
+        const uint32_t wrel = (consumed >> 4) - (kSqDepth >> 4);
+        auto acq = reinterpret_cast<__gm__ uint32_t*>(p->lengths);
+        if (wrel < 32) {
+          GlobalTensor<uint32_t> dst;
+          dst.SetGlobalBuffer(acq + uint64_t(wrel) * 256, fetch * 16);
+          DataCopy(dst, cqe, fetch * 16);
+          PipeBarrier<PIPE_ALL>();
+        }
+      }
       uint32_t ready = 0;
       for (; ready < fetch; ++ready) {
         const uint32_t dw0 = cqe.GetValue(ready * 16);
-        if (!complete(dw0, consumed, 14)) break;
-        if (status(dw0) || substatus(dw0))
-          *error = -int32_t(0x10000 + (status(dw0) << 8) + substatus(dw0));
+        if (!complete(dw0, consumed & kPiMask, kCqShift)) break;
+        if (status(dw0) || substatus(dw0)) {
+          /* Diagnostic probe v2 (12-10): do NOT poison on status CQEs. r4
+           * keeps the last status dw0; r5 low16 latches the FIRST flush
+           * consumer position (count proved variable: 5 with aivs=1, 15 with
+           * 8 lanes — position matters more than count), r5 high16 keeps the
+           * CQE word1 upper half, r6 keeps the LAST status consumer. */
+          q->reserved[4] = dw0;
+          // r5 = FULL CQE word1 of the FIRST flush: low16 = entryIdx (the
+          // hardware-written WQE sequence — NIDS diag notes entryIdx is the
+          // 16-bit WQE bb count, the authoritative identity of the flushed
+          // WQE), high16 = localNumL (firmware global counter).
+          if (!(q->reserved[5] & 0xffffu) || !q->reserved[5])
+            q->reserved[5] = cqe.GetValue(ready * 16 + 1);
+          q->reserved[6] = 0x05000000 | consumed;
+        }
         // Retire the consumed CQE's phase bit before the slot can be
         // re-consumed. The hardware phase repeats every 2*kRingDepth
         // completions, so an unmodified two-ring-old CQE left in this slot
@@ -182,6 +256,7 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       if (ready) idle_polls = 0;
       else if (++idle_polls == 100000) {
         *error = -55;
+        q->reserved[6] = 0x06000000 | consumed;  // error-site tag: CQ idle timeout
         q->sequence = produced;
         q->reserved[kCqConsumer] = consumed;
         flush(reinterpret_cast<__gm__ uint32_t*>(q));
@@ -190,8 +265,9 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
       }
     }
     q->reserved[kSqRetired] = produced;
-    st_dev(consumed & 0xffffff, reinterpret_cast<__gm__ uint32_t*>(q->cq_db),
-           0);
+    /* fix7: NIDS masks the CQ doorbell to 24 bits (:686), not 16. */
+    st_dev(consumed & 0xFFFFFFu,
+           reinterpret_cast<__gm__ uint32_t*>(q->cq_db), 0);
   }
   q->sequence = produced;
   q->reserved[kCqConsumer] = consumed;
