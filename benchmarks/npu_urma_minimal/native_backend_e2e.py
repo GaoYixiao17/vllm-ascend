@@ -377,10 +377,10 @@ def run(args):
             offset = 0
             for plane, width in enumerate(widths):
                 size = pages * page * width * dtype.itemsize
-                raw = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
-                source.append(raw.view(dtype).reshape(pages, page, 1, width).to("npu"))
+                datum = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
+                source.append(datum.view(dtype).reshape(pages, page, 1, width).to("npu"))
                 remote_offset.append(offset)
-                expected_remote[offset : offset + size] = raw.numpy().tobytes()
+                expected_remote[offset : offset + size] = datum.numpy().tobytes()
                 offset += size
             backend = NativeUrmaStorage(
                 ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1, native_config=config
@@ -601,8 +601,8 @@ def run(args):
             offset = 0
             for plane, width in enumerate(widths):
                 size = pages * page * width * dtype.itemsize
-                raw = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
-                source.append(raw.view(dtype).reshape(pages, page, 1, width).to("npu"))
+                datum = ((torch.arange(size, dtype=torch.int32) * 17 + plane * 29 + 11) % 251).to(torch.uint8)
+                source.append(datum.view(dtype).reshape(pages, page, 1, width).to("npu"))
                 offset += size
             backend = NativeUrmaStorage(
                 ["model.layers.0"], [local[0]], [local[1]], [geometry[0]], [geometry[1]], 1, native_config=config

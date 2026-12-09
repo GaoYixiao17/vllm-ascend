@@ -66,6 +66,14 @@ int main(int argc, char** argv) {
         attr.ub.eidIndex = selected->eidIndex; attr.ub.eid = selected->eid;
         CALL(RaCtxInit(&cfg, &attr, &ctx));
         DevBaseAttr caps{}; CALL(RaGetDevBaseAttr(ctx, &caps));
+        std::printf("PRIORITY_TABLE_BEGIN\n");
+        for (unsigned i = 0; i < MAX_PRIORITY_CNT; ++i) {
+            const auto& slot = caps.ub.priorityInfo[i];
+            std::printf("PRIORITY slot=%u SL=%u rtp=%u ctp=%u utp=%u raw=0x%x\n",
+                i, slot.SL, slot.tpType.bs.rtp, slot.tpType.bs.ctp,
+                slot.tpType.bs.utp, slot.tpType.value);
+        }
+        std::printf("PRIORITY_TABLE_END\n");
         HccpTokenId token{};
         CALL(RaCtxTokenIdAlloc(ctx, &token, &token_handle));
         // Configuration observed through the public RA API on this firmware.

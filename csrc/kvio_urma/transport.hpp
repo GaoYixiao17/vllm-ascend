@@ -36,7 +36,12 @@ struct Params {
   uint32_t eid[4];
   uint32_t segment, tpn, capacity, region_count, lanes, read, window;
   uint32_t completion_interval = 16, max_inflight = 2048;
-  uint32_t reserved_config[2] = {};
+  /* WQE token injection (diagnostic): hcomm's reference WQE always carries
+   * tokenEn=1 with rmtTokenValue/SGE tokenId filled, while this stack leaves
+   * both zero and WRITE still completes. READ (op 6) WQEs are suspected to be
+   * silently dropped without them (-55). Zero keeps the historical wire
+   * behavior; KVIO_WQE_LOCAL_TOKEN / KVIO_WQE_REMOTE_TOKEN inject values. */
+  uint32_t local_token = 0, remote_token = 0;
 };
 static_assert(sizeof(Params) == 160, "native ABI5 parameter layout changed");
 }  // namespace native_urma

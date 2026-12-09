@@ -769,6 +769,10 @@ extern "C" int kvio_urma_bind(void* opaque, const uint64_t* pointers,
     c->base.capacity = capacity;
     for (unsigned i = 0; i < 8; ++i)
       require(pointers[i], "null native descriptor pointer");
+    if (const char* lt = std::getenv("KVIO_WQE_LOCAL_TOKEN"); lt && *lt)
+      c->base.local_token = static_cast<uint32_t>(std::strtoul(lt, nullptr, 0));
+    if (const char* rt = std::getenv("KVIO_WQE_REMOTE_TOKEN"); rt && *rt)
+      c->base.remote_token = static_cast<uint32_t>(std::strtoul(rt, nullptr, 0));
     for (unsigned read = 0; read < 2; ++read) {
       auto p = c->base;
       p.read = read;
@@ -924,7 +928,16 @@ extern "C" int kvio_urma_gather(void* opaque, void* stream, const GatherCall* ca
     URMA_CALL(aclrtGetDevice(&device));
     require(device == int32_t(c->device), "native context device changed");
     GatherCall args = *call;
-    args.params = reinterpret_cast<uint64_t>(c->args[1]);
+    /* KVIO_GATHER_AS_WRITE=1: A/B diagnostic — run the logical gather on the
+     * read=0 (write) Params snapshot instead of read=1. The gather then moves
+     * bytes in the wrong direction, but a CQE still proves the gather plumbing
+     * (SQ/CQ/doorbell/tpn) is sound and isolates whether READ (op 6) WQEs are
+     * the ones being silently dropped (-55). Debug-only; never set in prod. */
+    unsigned gather_channel = 1;
+    if (const char* ab = getenv("KVIO_GATHER_AS_WRITE")) {
+        if (*ab == '1') gather_channel = 0;
+    }
+    args.params = reinterpret_cast<uint64_t>(c->args[gather_channel]);
     require(args.slots && args.sources && args.logical_io && args.logical_error && args.ready_template && args.ready &&
                 args.physical_table && args.counters,
             "logical gather requires live device buffers");

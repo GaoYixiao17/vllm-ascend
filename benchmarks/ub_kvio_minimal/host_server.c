@@ -1885,9 +1885,25 @@ int main(int argc, char **argv) {
     urma_jfr_cfg_t rc = {.depth = 16, .trans_mode = URMA_TM_RM, .max_sge = 1, .jfc = cq};
     urma_jfr_t *rq = urma_create_jfr(ctx, &rc); CHECK(rq);
     urma_jetty_cfg_t jc = {0}; jc.flag.bs.share_jfr = 1; jc.shared.jfr = rq;
+    /* UMC_JFS_PRIORITY: select the ubcore priority slot used when creating
+     * the jetty's JFS. The slot -> (SL, tp_type) mapping comes from the
+     * driver table (/sys/class/ubcore/<dev>/priority/priority<i>/) and the
+     * default 0 maps to a CTP/SL0 slot on the ASU4 udma1 layout, while the
+     * RTP resources live in slots >= 2 (SL1). The NPU-side kvio stack picks
+     * its slot from the HCCP priorityInfo table (all-RTP, SL7 on npu6), so
+     * this knob is the only way to move the server TP onto a different SL
+     * when diagnosing an SL/slot-mismatched data plane (WQE silently
+     * dropped, permanently empty CQ, kernel -55). */
+    unsigned jfs_priority = 0;
+    {
+        const char *prio_env = getenv("UMC_JFS_PRIORITY");
+        if (prio_env != NULL && *prio_env != '\0')
+            jfs_priority = (unsigned)strtoul(prio_env, NULL, 10);
+    }
     jc.jfs_cfg = (urma_jfs_cfg_t){.depth = 16, .trans_mode = URMA_TM_RM,
-        .priority = 0, .max_sge = 1, .max_rsge = 1, .rnr_retry = 7,
+        .priority = jfs_priority, .max_sge = 1, .max_rsge = 1, .rnr_retry = 7,
         .err_timeout = 12, .jfc = cq};
+    tlog("jfs priority slot = %u (UMC_JFS_PRIORITY)", jfs_priority);
     urma_jetty_t *jetty = urma_create_jetty(ctx, &jc); CHECK(jetty);
     unsigned char *buf = NULL;
     CHECK(posix_memalign((void **)&buf, 4096, cap) == 0); memset(buf, 0xa5, cap);
@@ -1917,7 +1933,12 @@ int main(int argc, char **argv) {
     urma_seg_t *exported = NULL; uint32_t exported_size = 0;
     CHECK(urma_get_seg_ctx(mr, &exported, &exported_size) == 0);
     CHECK(exported_size > 0 && exported_size <= 128);
-    unsigned char qp[64] = {0}; uint32_t mode = URMA_TM_RM;
+    /* qp_key[24..27] carries HCCP trans_mode, whose numeric space is
+     * RM=1/RC=2 (design note "trans_mode 枚举两套"). The openEuler urma
+     * header this file compiles against has URMA_TM_RM==0; embedding it
+     * verbatim is the documented historical accident that makes the
+     * client's RaCtxQpImport fail with rc=528101 (trans_mode invalid). */
+    unsigned char qp[64] = {0}; uint32_t mode = 1; /* HCCP RM */
     memcpy(qp, &jetty->jetty_id, 24); memcpy(qp + 24, &mode, 4);
     memcpy(g_qp_key, qp, sizeof g_qp_key);
     FILE *f = fopen(argv[4], "w"); CHECK(f);
@@ -2203,6 +2224,13 @@ static void send_desc(unsigned long long tp_handle, urma_jetty_t *jetty,
     char key_hex[2 * 128 + 1] = {0}, qp_hex[2 * 64 + 1] = {0},
          eid_hex[2 * 16 + 1] = {0};
     static const char digits[] = "0123456789abcdef";
+    /* B-stack contract: the DESC wire carries exactly the exported
+     * urma_seg_t (g_mem_key_size bytes, 48B today) — the native client
+     * (endpoint.hpp parse_desc_line) derives mem_key.size from this length
+     * and verifies it equals sizeof(urma_seg_t). Printing the zero-padded
+     * full 128B array (an earlier A-stack/umc compatibility attempt) breaks
+     * that check; the umc static-config parser must instead learn to accept
+     * the real exported size. */
     for (uint32_t i = 0; i < g_mem_key_size; ++i) {
         key_hex[2 * i] = digits[g_mem_key[i] >> 4];
         key_hex[2 * i + 1] = digits[g_mem_key[i] & 15];

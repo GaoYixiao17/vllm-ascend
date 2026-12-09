@@ -618,6 +618,7 @@ def main():
             f"            remote_size: {server_size}\n"
             + (f"    peer_tp_handle: {peer_tp_handle}\n" if peer_tp_handle else ""))
         print(f"endpoint bootstrap: DESC over control plane -> {generated}", flush=True)
+        import shutil as _sh; _sh.copy(generated, "/tmp/last_endpoint_debug.yaml")
         ok = ub_kv_ops.ub_init(
             local_ip=args.local_ip, remote_ips=[args.server_ip], port=args.port,
             qp_num=args.qp_num, phy_id=args.device, stripe_count=256,

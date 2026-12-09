@@ -57,6 +57,9 @@ __aicore__ inline void transfer(__gm__ const Params* p, const GatherCall& gather
   auto cqe = sqe[kMaxWindow * 16];
   Request r{};
   r.tpn = p->tpn;
+  r.local_token = p->local_token;
+  r.remote_token = p->remote_token;
+  r.token_enabled = (p->local_token || p->remote_token) ? 1 : 0;
   r.remote_segment = p->segment;
   r.read = p->read;
   for (unsigned k = 0; k < 4; ++k) r.eid[k] = p->eid[k];

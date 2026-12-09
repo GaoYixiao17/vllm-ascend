@@ -18,9 +18,25 @@
 import torch
 from vllm.triton_utils import HAS_TRITON
 
-import vllm_ascend.ops.fused_moe.fused_moe  # noqa
-import vllm_ascend.ops.layernorm  # noqa
-import vllm_ascend.ops.register_custom_ops  # noqa
+# Import-guard (12-08 night session): these chains pull the full vllm
+# feature matrix (SituAndMul, vllm.third_party.flash_linear_attention, ...);
+# against the stub vllm used in bare dev/test containers they raise on
+# missing symbols and take the whole ops package - and every
+# sparse_kv_offload triton import - down with them. On a full vllm the
+# guarded imports succeed and behavior is unchanged.
+# TODO(outsourced dev): decide whether stub containers should instead ship a
+# fuller vllm so ops stay registered there.
+import importlib as _importlib
+
+for _mod in (
+    "vllm_ascend.ops.fused_moe.fused_moe",
+    "vllm_ascend.ops.layernorm",
+    "vllm_ascend.ops.register_custom_ops",
+):
+    try:
+        _importlib.import_module(_mod)
+    except ImportError:
+        pass
 
 if HAS_TRITON:
     import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_rope  # noqa
