@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Persistent, stream-ordered A5 URMA transport. No CPU WR or mock fallback."""
 
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,6 +59,15 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
 
         self._ops = ubc_kv_ops
         self._context = ubc_kv_ops.create_context(config.kvio_urma_library)
+        # Process-exit safety net: the device-side HCCP ctx is burned (until
+        # an npu-smi reset) whenever the process exits without RaCtxDeinit.
+        # vllm's shutdown path force-kills EngineCore after a short grace
+        # window, so a -55 poisoned engine can die before Python teardown
+        # reaches close(). Registering at interpreter exit returns the ctx
+        # in every non-SIGKILL exit path.
+        import atexit
+
+        atexit.register(self._atexit_close)
         self.logical_gather_enabled = getattr(config, "kvio_urma_fused_gather", False)
         ws = self.workspace
         self._workspace_tensors = [
@@ -314,3 +324,16 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             # cleanup ownership for explicit retry. Never reset/finalize caller ACL.
             self._ops.aiv_destroy(self._context)
             super().close(synchronize=False)
+
+    def _atexit_close(self):
+        if self._closed or self._context is None:
+            return
+        print(
+            "[kvio_urma] atexit: releasing URMA context (HCCP ctx safety net)",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            self.close(synchronize=False)
+        except Exception as error:  # best effort: never block interpreter exit
+            print(f"[kvio_urma] atexit close failed: {error!r}", file=sys.stderr, flush=True)
