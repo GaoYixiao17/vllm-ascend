@@ -18,6 +18,90 @@
 三方的共同形状:**CPU host 建链**(umdk/HCCP/DOCA 对象)→ **加速器设备码手写/内联 WQE** →
 **敲门铃** → **轮询 CQ**。差异在 WQE 是谁写的、门铃怎么敲、CQ 怎么轮。
 
+### 0.1 两套传输的"远程"语义(先读这个,别再混淆)
+
+MFlashKV 不是一套代码两种用法,是**两套互斥的传输**,远程语义完全不同:
+
+| | **verbs / CUDA**(GPU) | **URMA / Ascend**(NPU) |
+|---|---|---|
+| 谁写 WQE | GPU warp 内联写 mlx5 verbs WQE | AIV 手写 16 字 UDMA WQE |
+| 敲谁的门铃 | **本机 RoCEv2 NIC**(`doca_gpu_dev_verbs_submit`) | 本机 CPU URMA 设备的 UDMA 引擎(`st_dev`) |
+| 跨机? | **是,跨主机**——RoCEv2 网络到 **SSD 主机** | **否,同主机**——"target 和 CPU URMA 设备必须在本机"(ascend.hpp 注释 / README.md) |
+| 对端代码 | `target/transport_verbs.h`(内核 verbs target:QP/GID/MR/ib_post_send) | `target/transport_urma.h`(内核段导出:ubcore_register_seg) |
+| 证据 | DESIGN.md:20 "RoCEv2 to a target on the SSD host";README.md:16 | target/README.md:19 "CPU URMA device that exports all target segments **on the Ascend host**" |
+
+> 注意:即使跨机,GPU 也只敲**本地网卡**的门铃;真正跨网络的是**网卡对网卡**(RoCEv2 RC QP)。
+> Ascend 变体的"远端段"是**同一台机器**上 CPU 侧导出的段,没有网卡、没有网络。
+
+### 0.2 跨机流程图(verbs/CUDA 变体)
+
+```mermaid
+flowchart LR
+    subgraph init["发起机 (GPU 主机)"]
+        G["GPU warp<br/>构造 mlx5 verbs WQE<br/>(MLX5_OPCODE_RDMA_READ/WRITE)"]
+        NIC1["本机 RoCEv2 NIC<br/>doca_gpu_dev_verbs_submit 敲门铃"]
+    end
+    subgraph net["RoCEv2 网络 (RC QP)"]
+        N["跨主机: NIC 对 NIC"]
+    end
+    subgraph ssd["SSD 主机"]
+        NIC2["RoCEv2 NIC"]
+        VT["verbs target 内核模块<br/>transport_verbs.h<br/>QP/GID/MR/门铃转发"]
+        NVME["NVMe 控制器"]
+        SLOT["数据槽 (DRAM 或 HBM)<br/>MR 注册段"]
+        SSD["SSD 介质"]
+    end
+
+    G -->|"① 内联写 WQE"| NIC1
+    NIC1 -->|"② 敲本地网卡门铃"| N
+    N -->|"③ RDMA_WRITE NVMe 命令 → 远端 SQ 段"| NIC2
+    N -->|"④ RDMA_WRITE 门铃(4B, fence) → 远端 BAR 段"| NIC2
+    NIC2 -->|"⑤ 命令投递"| VT
+    VT -->|"⑥ 通知控制器消费"| NVME
+    NVME -->|"⑦ DMA: 介质 → 数据槽"| SSD
+    NVME -->|"⑧ DMA 完成 → 数据槽就绪"| SLOT
+    NIC2 -. "⑨ RDMA_READ 数据槽 → GPU HBM (fetch_ready)" .-> N
+    N -. "⑩ 完成 → 远端 CQ 段" .-> NIC1
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant G as GPU warp (发起机)
+    participant N1 as 本机 RoCEv2 NIC
+    participant N2 as SSD 主机 NIC
+    participant V as verbs target 内核
+    participant C as NVMe 控制器
+    participant S as SSD 介质
+
+    G->>G: prepare_sgl(): 构造 RDMA WQE<br/>(命令/门铃/数据三类)
+    G->>N1: doca_gpu_dev_verbs_submit (敲网卡门铃)
+    N1->>N2: RoCEv2 RC QP: RDMA_WRITE 命令 → 远端 SQ 段
+    N1->>N2: RoCEv2 RC QP: RDMA_WRITE 门铃(4B, FENCE)
+    N2->>V: 收包 → QP 完成
+    V->>C: 门铃转发 → 控制器消费 SQ 命令
+    C->>S: 介质 DMA → 数据槽 (SSD 主机 DRAM/HBM)
+    C-->>V: 完成 → 写远端 CQ 段
+    G->>N1: enqueue: RDMA_READ 远端 CQ 前缀
+    G->>G: poll_one_cq_at / consume_cq (phase 校验)
+    G->>N1: enqueue: RDMA_READ 数据槽 → GPU HBM (fetch_ready)
+    G->>N1: RDMA_WRITE CQ 门铃 (整组退役)
+```
+
+对应的调用栈就是本文 **§1**(CUDA 侧 `batch_kernels.cu` → `rdma.cuh` → `doca_gpu_dev_verbs_*`)
+和 **§1.3**(对端 `transport_verbs.h`:`ib_alloc_pd/ib_create_qp/rdma_resolve_ip/ib_post_send`)。
+跨机图(真实图像):`figures/mflashkv_verbs_cross_host.png`。
+
+### 0.3 三套拓扑一句话对照
+
+| 传输 | 发起侧 | 数据槽在哪 | 跨机? | 数据跳数 |
+|---|---|---|---|---|
+| MFlashKV **verbs/CUDA**(hbm=0) | GPU warp(DOCA) | **SSD 主机** DRAM | ✅ 跨主机(RoCEv2) | 2(NVMe DMA→DRAM 槽→RDMA_READ→GPU) |
+| MFlashKV **verbs/CUDA**(hbm=1) | GPU warp(DOCA) | **SSD 主机** GPU HBM(DMA-BUF) | ✅ 跨主机(RoCEv2) | 1(NVMe peer-DMA 直写 HBM) |
+| MFlashKV **URMA/Ascend** | NPU AIV(UDMA) | **本机** CPU DRAM | ❌ 同主机 | 2(NVMe DMA→DRAM 槽→UDMA READ→HBM) |
+| **KVIO UB-G**(我们) | NPU AIV(UDMA) | **ASU 主机** 远端段 | ✅ 跨主机(URMA 链路, §3) | 1(NPU/HBM→ASU 直通) |
+
+
 ---
 
 ## 1. MFlashKV CUDA 读路径(rdma 变体)
