@@ -1501,6 +1501,15 @@ class SparseKVOffloadConfig:
     kvio_urma_kernel: str = ""
     kvio_urma_device: str = "udmac0d1e2"
     kvio_urma_aivs: int = 64
+    # UB-G wire bootstrap: dynamic NDESC/DESC exchange over this OOB control
+    # server. Replaces kvio_urma_endpoint, whose imported transport point goes
+    # stale once the exporting session tears down (server unimport policy) and
+    # drains every WQE into a dead jetty as -55. Requires kvio_urma_wire_port.
+    kvio_urma_wire_server: str = ""
+    kvio_urma_wire_port: int = 0
+    # Optional fabric EID to announce instead of the jetty's read-back EID
+    # (the server's TP table keys on the NPU's fabric EID pair).
+    kvio_urma_wire_local_ip: str = ""
     # "turbo_lookup" uses up to 16K slots and an independent Maintain op.
     lookup_backend: Literal["cpu", "turbo_lookup", "fused_lookup_update"] = "turbo_lookup"
     # Select the attention consumer independently of KV prefetch settings.
@@ -1535,8 +1544,13 @@ class SparseKVOffloadConfig:
     @model_validator(mode="after")
     def _validate_values(self):
         if self.transfer_backend == "kvio":
-            if not all((self.kvio_urma_endpoint, self.kvio_urma_library, self.kvio_urma_kernel)):
-                raise ValueError("Native KVIO requires kvio_urma_endpoint, kvio_urma_library and kvio_urma_kernel")
+            wire = bool(self.kvio_urma_wire_server)
+            if wire and not self.kvio_urma_wire_port:
+                raise ValueError("Native KVIO wire bootstrap requires kvio_urma_wire_port")
+            if not wire and not self.kvio_urma_endpoint:
+                raise ValueError("Native KVIO requires kvio_urma_endpoint or kvio_urma_wire_server")
+            if not all((self.kvio_urma_library, self.kvio_urma_kernel)):
+                raise ValueError("Native KVIO requires kvio_urma_library and kvio_urma_kernel")
             if self.kvio_urma_aivs not in (1, 2, 4, 8, 16, 32, 64):
                 raise ValueError("Native KVIO AIV count must be a power of two from 1 to 64")
             if self.prefetch_indexshare_kv or self.enable_prefetch_with_hidden_states:

@@ -47,6 +47,22 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         bootstrap = getattr(config, "kvio_urma_bootstrap", None)
         if bootstrap is not None and not callable(bootstrap):
             raise ValueError("kvio_urma_bootstrap must be callable(local_eid) -> DESC line")
+        # Engine wire mode: the config names the OOB control server instead of
+        # an endpoint file (which goes stale once the exporting session tears
+        # down and its TP is unimported). The explicit callable contract used
+        # by e2e keeps precedence and never sees this overlay.
+        self._wire_connection = None
+        wire_server = getattr(config, "kvio_urma_wire_server", "")
+        if bootstrap is None and wire_server:
+            from .kvio_wire import KVWireControlConnection, WireConfigOverlay
+
+            self._wire_connection = KVWireControlConnection(
+                wire_server,
+                getattr(config, "kvio_urma_wire_port", 0),
+                local_ip=getattr(config, "kvio_urma_wire_local_ip", "") or None,
+            )
+            config = WireConfigOverlay(config, self._wire_connection)
+            bootstrap = self._wire_connection.bootstrap
         for field in ("kvio_urma_library", "kvio_urma_kernel"):
             if not Path(getattr(config, field)).is_file():
                 raise ValueError(f"Native URMA requires an existing {field}")
@@ -139,6 +155,9 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             # Failed close retains the custom-class context and its registered
             # tensors; the extension never silently frees unknown in-flight MRs.
             ubc_kv_ops.aiv_destroy(self._context)
+            if self._wire_connection is not None:
+                self._wire_connection.close()
+                self._wire_connection = None
             raise
 
     def _require_open(self):
@@ -323,6 +342,9 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
             # C API stops QPs before releasing registrations, and retains failed
             # cleanup ownership for explicit retry. Never reset/finalize caller ACL.
             self._ops.aiv_destroy(self._context)
+            if self._wire_connection is not None:
+                self._wire_connection.close()
+                self._wire_connection = None
             super().close(synchronize=False)
 
     def _atexit_close(self):
