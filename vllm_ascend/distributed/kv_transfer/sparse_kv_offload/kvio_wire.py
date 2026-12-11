@@ -17,11 +17,23 @@ import tempfile
 class KVWireControlConnection:
     """One OOB control connection carrying the two bootstrap phases."""
 
-    def __init__(self, server, port, *, transport=None, local_ip=None, timeout=30.0):
+    # host_server's RaSocket wire framing: a 192-byte whitelist tag followed
+    # by a 64-byte physical device id must precede any control command, or the
+    # server parks the connection in raw mode and never answers HELLO.
+    _RAS_TAG = b"kvio-smoke"
+    _RAS_TAG_SIZE = 192
+    _RAS_DEV_ID_SIZE = 64
+
+    def __init__(self, server, port, *, device_id, transport=None, local_ip=None, timeout=30.0):
         self.server = server
         self.port = int(port)
         self._local_ip = local_ip
         self._connection = socket.create_connection((server, self.port), timeout=timeout)
+        frame = bytearray(self._RAS_TAG_SIZE + self._RAS_DEV_ID_SIZE)
+        frame[: len(self._RAS_TAG)] = self._RAS_TAG
+        digits = str(device_id).encode()
+        frame[self._RAS_TAG_SIZE : self._RAS_TAG_SIZE + len(digits)] = digits
+        self._connection.sendall(bytes(frame))
         self._raw = self._connection.makefile("rwb", buffering=0)
         # Cooperative-teardown negotiation; an old server answering ERROR is
         # tolerated — every later reply check stays strict.

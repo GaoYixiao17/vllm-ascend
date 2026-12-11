@@ -56,9 +56,12 @@ class KVIOPrimitiveURMA(KVIODescriptorPlanner):
         if bootstrap is None and wire_server:
             from .kvio_wire import KVWireControlConnection, WireConfigOverlay
 
+            import ubc_kv_ops
+
             self._wire_connection = KVWireControlConnection(
                 wire_server,
                 getattr(config, "kvio_urma_wire_port", 0),
+                device_id=ubc_kv_ops.physical_device_id(torch.npu.current_device()),
                 local_ip=getattr(config, "kvio_urma_wire_local_ip", "") or None,
             )
             config = WireConfigOverlay(config, self._wire_connection)
