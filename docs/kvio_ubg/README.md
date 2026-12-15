@@ -11,6 +11,7 @@
 | 文档 | 是什么 | 什么时候用 |
 |---|---|---|
 | **ASU4_TP_LEAK_DOSSIER.md** | ASU4 内核 TP 对象泄漏的根因定案 + 对质战卡 + 升级诉求 + 行为验收探针。表项泄漏(E2-E6)为铁证;ENOMEM 的配额成分为未证推定(12-13 重定性,§8.6) | **给驱动/ASU 团队提升级诉求、验收升级效果** |
+| **HCCP_HCOMM_SUPERPOD_UBC_CODE_ANALYSIS.md** | 开源 LingquLab/hcomm(master 627f3d1)的 SuperPod + UB-C 建联代码分析:1825 实名(A3/910_93/950)、rank table `super_pod_list` 解析校验、TpMgr 查 TP(RaGetTpInfoListAsync 异步轮询+引用计数)、jetty 创建/import 状态机(ccu_conn)、HCCP rs_ub URMA 全家桶、协议选择(UB_CTP/UB_TP/RTP);含与我们 KVIO UB-G 的同构对照表 | 评估 1825+RoCE/UB-C 生态、对标我们建联层、TP 生命周期设计参考 |
 | **CODE_CALL_FLOW.md** | **代码调用流程专项(调用栈级)**:以 MiniMax 开源代码为基准,把 MFlashKV CUDA / Ascend 与我们自己的 NPU 算子侧 + umdk/HCCP 驱动侧的调用栈逐层画出(mermaid + 缩进式调用栈,全部标注 `文件:行`);含三方对照表和代码位置速查 | 追"谁调用谁"、代码评审、给新人讲实现路径 |
 | **MFLASHKV_VS_KVIO_UBG_PROTOCOL_ANALYSIS.md** | 外部参照 MiniMax-AI/MFlashKV(HEAD d9abc9d)与 KVIO UB-G B 栈的协议栈流程对照:双方分层/数据流 mermaid+ASCII 图、AIV 手写 WQE 传输驱动、预取与 overlap 专项分析(CQ-first + ready 位图分组取页)、可落地建议。真实图像版见 `figures/*.svg|*.png`;**可编辑 PPTX 版**(原生形状,可拖拽修改)见 `figures/kvio-protocol-flow.pptx`;**draw.io 可编辑矢量版**见 `figures/kvio-protocol-flow.drawio`(用 diagrams.net 或桌面 draw.io 打开,方块/箭头/文字全部可拖改),源工程在 `figures/kvio-flow-pptd/`(PPTD v2,改 `.page` 后 `pptd_check`/`pptd_render` 重新出片) | 架构评审、向外部解释我方方案、预取优化设计参考、**需要二次改图时用 PPTX 或 drawio** |
 | DEFECT2_GET_TP_LIST_POISONING.md | 缺陷二(unimport 后同进程 get_tp_list 毒化)的上游证据链、C1/C2/C3 候选模型、errno/dmesg 判别决策树、升级实验规则。头部有 12-13 状态更新(deactivate 窗口机制、反例实测) | 机理档案;诊断"unimport 后查询失败"类问题时先读头部更新 |
