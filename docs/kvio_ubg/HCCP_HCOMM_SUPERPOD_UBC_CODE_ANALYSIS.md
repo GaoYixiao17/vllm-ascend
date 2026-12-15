@@ -1,6 +1,9 @@
 # HCCP / hcomm SuperPod + UB-C 建联代码分析
 
 > 调查日期:2026-12-13。对象:LingquLab/hcomm(GitHub master,HEAD `627f3d1`,已拉最新确认无新提交)。
+> **定位说明(2026-12-13 补)**:本文的重心是 **SuperPod 拓扑编排 + framework/next 的 TpMgr/CCU 建链**。
+> 如果你找的是 **"A5 上 RoCE 网口跑 UB 协议(不走 PCIe verbs 直驱)"**,那是另一条链 ——
+> **UBOE(UB Over Ethernet)**,详见 [HCCP_HCOMM_UBOE_A5_ROCE_CODE_ANALYSIS.md](HCCP_HCOMM_UBOE_A5_ROCE_CODE_ANALYSIS.md)。
 > 目的:回答"开源 HCCP/hcomm 里有没有支持 **SuperPod**(1825/Atlas 950 代)**+ RoCE 建联**、**基于 UB-C** 的代码",
 > 把流程、代码位置、功能、分支逐层钉死。所有行号对着 checkout 实测,可直接跳转。
 
