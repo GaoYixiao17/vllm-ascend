@@ -12,7 +12,7 @@
 | 问题 | 答案 |
 |---|---|
 | 有 SuperPod 支持吗? | **有,一等公民**:rank table `super_pod_list` → 拓扑发现 → 校验 → 算法分层,全链路 |
-| 有 "1825" 字样吗? | **没有字面量**。对应实名是 `A3` / `Ascend910_93` / `DEV_TYPE_910_93` / `DEV_TYPE_950`(Atlas 950 SuperPod 硬件类型,ut_topo_info.cc:768) |
+| 有 "1825" 字样吗? | **没有字面量**。1825 是 **A5 PoD 的 RoCE 网卡**(CPU/NPU 经 UB-C 连它,OS 栈在其上)——仓内 NIC 支持列表写的是上代 `cx6, 1822`(ra_host.c:54/125);机型实名是 `A3`/`Ascend910_93`/`DEV_TYPE_910_93`/`DEV_TYPE_950`(Atlas 950 SuperPod,ut_topo_info.cc:768)。1825 的 UB/RoCE 链路详见 UBOE 文档 |
 | 有 UB-C 建联吗? | **有**:`UB_CTP`(pod 内 UB-C)/ `UB_TP`(RTP,跨机 RoCE 型)两条协议路径,URMA jetty 全套 |
 | 1825+RoCE 建联? | **有等价物**:跨 SuperPod 走 `RTP`(UB_TP,RoCE 网络),pod 内走 `CTP`(UB_CTP);传输实现是 URMA(urma API),不是传统 verbs RoCE |
 

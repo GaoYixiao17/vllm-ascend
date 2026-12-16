@@ -10,10 +10,28 @@
 |---|---|
 | 有"基于 UB 而非 PCIe verbs 直驱访问 RoCE"的代码吗? | **有,实名 `UBOE`(UB Over Ethernet)**:枚举、连接工厂、TP 查询、TP 属性、jetty import 全链独立分支 |
 | 机型 | A5 = `DEV_TYPE_950`/`Ascend910_95`/V950 入口(仓内 A3=910_93,A5=910_95/950;`rtsq_a5.cc`、注释"A5 ub error 类型"实证) |
+| 1825 是什么 | **网卡**(A5 PoD 的 RoCE NIC),不是机型。仓内 NIC 支持列表写的是 `cx6, 1822`(ra_host.c:54/125)——1822 上代,1825 为 A5 代,**开源树无 "1825" 字面量** |
 | UBOE 在网络分层的位置 | **scale-out(集群级)层,与 UBG 同层,与 legacy ROCE(verbs)并列**:`0 mesh, 1 scaleup, 2 UBOE/UBG, 3 ROCE`(product_pod.c:36) |
 | 和 PCIe verbs RoCE 的关系 | 二选一:`LinkProtocol::ROCE → CreateRdmaConn`(verbs 直驱,老路);`LinkProtocol::UBOE → CreateUbConn`(URMA/UB,新路)。**同一张 RoCE 网,两种访问语义** |
 | RoCE 属性怎么进 UB | UBOE 建联时**直接往 TP(transport point)里写 IPv4 sip/dip、查 SMAC/DMAC**;urma 拥塞控制枚举全是 RoCE 算法(DCQCN/LDCP/CAQM/HC3) |
 | EID 从哪来 | **IPv4 地址查 EID**(`UboeIpv4ToEid`,带缓存)—— UBOE 的地址体系从 IPv4 出发 |
+
+### 0.5 硬件架构定位:A5 PoD 中的 1825(用户提供线索 × 仓内证据,2026-12-13 对质)
+
+用户提供的硬件模型:**CPU 和 NPU 都通过 UB-C 总线(而非 PCIe)连接到 1825 网卡;1825 上支持 RoCE 与 UBOE 两种协议,对外接标准 RoCE;整个 OS 栈跑在 1825 上(含 HCCP/urma 服务),暴露给 CPU/NPU 使用;用于 hcomm 集合并行。**
+
+逐条对质(仓内证据):
+
+| 线索 | 仓内证据 | 判定 |
+|---|---|---|
+| CPU/NPU 经 **UB-C** 连 1825(非 PCIe) | ① 950 代际"**超平面使用 Unified Bus 总线组网**"(topo_addr_info/README.md:5);② urma 传输枚举**只有 `URMA_TRANSPORT_UB`**(urma_types.h:325-329,无 verbs/IB 传输——PCIe verbs 直驱在新架构不存在);③ 950 上 host 侧建 QP 也全走 `Ra*`(HCCP)而非本地 ibverbs:host_rdma_connection.cc:38-44 **强制 `DEV_TYPE_950`,否则 NOT_SUPPORT**,用 `RaCreateCompChannel/HrtRaCreateQpWithCq` | ✅ 结构吻合("CPU 用 UB-C 直连"这半句是硬件事实,仓内无直接语句) |
+| 1825 支持 **RoCE + UBOE** | LinkProtocol 两者并存(见 §1.1);NIC 支持列表 `cx6, 1822`(ra_host.c:54/125,1822=上代,1825=A5 代) | ✅ |
+| **对外标准 RoCE** | UBOE 的 TpAttr 全是标准以太网 L2/L3 参数(IPv4 sip/dip、SMAC/DMAC、vlan/dscp/ttl,dev_ub_connection.cc:941-946)+ 拥塞控制全 RoCE 族(DCQCN/LDCP,urma_types.h:337-348)→ 标准交换机可路由;**UB↔RoCE 帧转换在 1825 固件里,仓内不可见** | ✅ 兼容 |
+| **OS 栈在 1825 上** | 正是 HCCP"管控面"位置:TP 是**向管控面异步申请**的(tp_mgr.cc"向管控面申请 tp handle",reqHandle 轮询);`rdma_service/`(rs_*.c + liburma dlsym + 每产品 jetty 实现)即跑在 NIC OS 上的服务进程;CPU/NPU 侧进程经 `Ra*` RPC 访问 | ✅ 结构吻合(daemon 部署属 CANN/固件,开源树只含服务端实现) |
+| **如何暴露给 CPU/NPU** | ① NPU:HAL 枚举 UB 实体——`HalGetUBEntityList`(product_pod.c:195)得 UE 列表,**EID 编码 FE 号/端口/IO die**(eid_util.c:60-87,`fe = raw[7]>>5`),NIC 的功能即一个 FE,配 urma 对象模型(seg/token/jetty);② CPU:HCCL 进程 → `Ra*` 客户端(ra_host.c)→ 1825 上的 HCCP daemon → urma;控制面消息走 NIC 的 TCP(vnic:`SOCKET_VNIC_IP_INFOS` opcode 55,adapter_hccp.cc:88) | ✅ 两层暴露:URMA 用户态对象 + HCCP 管控 RPC |
+| 寻址(代码里最关键的一条) | **level 0(mesh)/1(CLOS)地址 = EID;level 2(UBOE scale-out)地址 = IP**(topo_addr_info/README.md:35-37)——NIC 以 IP 呈现但仍用 URMA/EID 语义访问,`UboeIpv4ToEid` 即 IP↔EID 桥 | ✅ "1825 挂 UB-C、对外 IP 网"的代码表达 |
+
+**端到端语义收拢**:CPU/NPU —UB-C/URMA→ 1825(自带 OS:HCCP daemon + urma/ubcore)—— 标准 RoCE→ 外部交换机。仓内能证到 NIC 侧的最后一层是 `Ra*` RPC 与 TpAttr 以太网参数;wire 上 UB↔RoCE 转换在 1825 固件,开源树看不到。
 
 三层结构:
 
