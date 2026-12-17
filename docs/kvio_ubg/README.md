@@ -11,6 +11,7 @@
 | 文档 | 是什么 | 什么时候用 |
 |---|---|---|
 | **ASU4_TP_LEAK_DOSSIER.md** | ASU4 内核 TP 对象泄漏的根因定案 + 对质战卡 + 升级诉求 + 行为验收探针。表项泄漏(E2-E6)为铁证;ENOMEM 的配额成分为未证推定(12-13 重定性,§8.6) | **给驱动/ASU 团队提升级诉求、验收升级效果** |
+| **HCCP_NDA_UB_DIRECT_QUEUE_CODE_ANALYSIS.md** | **NDA 通道(RoCE 队列直通 NPU 内存)**:libibv_extend.so 私有 verbs 扩展全解——零基础原理(doorbell/DMA/verbs 模型/用户态内核态切换)、QBUF_DMA_MODE_INDEP_UB + DB_MAP_MODE_UB_RES + 回调注入分配器三旋钮、**SVM 兄弟绑定**(DlHalMemBindSibling host↔AICPU)与 **UB 段注册**(DlHalMemRegUbSegment)内存底座、vendor 0x19E5 分岔、CQ 创建链、三张时序图(初始化/CQ 创建/数据面 host 零参与);含经典 verbs/NDA/B 栈三方对照 | **学驱动/体系结构基础**、理解 NDA 直通原理、B 栈未来设备内存队列设计参考 |
 | **HCCP_HCOMM_UBOE_A5_ROCE_CODE_ANALYSIS.md** | **A5(950 代)上 RoCE 网口跑 UB 协议的建联代码**:UBOE(UB Over Ethernet)三套枚举、网络层级(UBOE/UBG 同层 scale-out)、RmaConnManager 工厂分岔(UBOE vs verbs ROCE)、DevUbUboeConnection 状态机、**UBOE 专属 TP 属性写读(IPv4 sip/dip + SMAC/DMAC)**、IPv4→EID 桥、flag.uboe TP 查询、urma RoCE 拥塞控制(DCQCN/LDCP);含 verbs vs UBOE 对照与 B 栈同构表 | **查"A5 走 RoCE 但用 UB 而非 PCIe verbs"的官方实现**、跨 RoCE 口 UB-G 设计参考 |
 | **HCCP_HCOMM_SUPERPOD_UBC_CODE_ANALYSIS.md** | 开源 LingquLab/hcomm(master 627f3d1)的 SuperPod + UB-C 建联代码分析:1825 实名(A3/910_93/950)、rank table `super_pod_list` 解析校验、TpMgr 查 TP(RaGetTpInfoListAsync 异步轮询+引用计数)、jetty 创建/import 状态机(ccu_conn)、HCCP rs_ub URMA 全家桶、协议选择(UB_CTP/UB_TP/RTP);含与我们 KVIO UB-G 的同构对照表 | 评估 1825+RoCE/UB-C 生态、对标我们建联层、TP 生命周期设计参考 |
 | **CODE_CALL_FLOW.md** | **代码调用流程专项(调用栈级)**:以 MiniMax 开源代码为基准,把 MFlashKV CUDA / Ascend 与我们自己的 NPU 算子侧 + umdk/HCCP 驱动侧的调用栈逐层画出(mermaid + 缩进式调用栈,全部标注 `文件:行`);含三方对照表和代码位置速查 | 追"谁调用谁"、代码评审、给新人讲实现路径 |
